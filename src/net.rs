@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // All packet processing is safe Rust. The driver supplies a completed Ethernet frame.
 const fn ipv4(hex: &str) -> [u8; 4] {
     let bytes = hex.as_bytes();

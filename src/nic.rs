@@ -4,8 +4,8 @@ use core::mem::size_of;
 use core::{
     arch::{asm, x86_64::_rdtsc},
     hint::spin_loop,
-    ptr::{addr_of_mut, read_volatile, write_volatile},
-    sync::atomic::{fence, Ordering},
+    ptr::{read_volatile, write_volatile},
+    sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering, Ordering::Relaxed},
 };
 
 const I350: u32 = 0x15218086;
@@ -31,43 +31,64 @@ const DONE: u32 = 1;
 // Both advanced descriptors have a buffer address and two 32-bit words.
 // RX writeback replaces these with packet metadata; TX writeback sets DD.
 #[repr(C)]
-#[derive(Clone, Copy)]
 struct Descriptor {
-    buffer: u64,
-    lower: u32,
-    upper: u32,
+    buffer: AtomicU64,
+    lower: AtomicU32,
+    upper: AtomicU32,
 }
-const EMPTY: Descriptor = Descriptor {
-    buffer: 0,
-    lower: 0,
-    upper: 0,
-};
-const _: () = assert!(size_of::<Descriptor>() == 16);
+impl Descriptor {
+    const fn empty() -> Self {
+        Self {
+            buffer: AtomicU64::new(0),
+            lower: AtomicU32::new(0),
+            upper: AtomicU32::new(0),
+        }
+    }
+    fn prepare_rx(&self, buffer: &Packet) {
+        self.buffer.store(buffer.as_ptr() as u64, Relaxed);
+        self.lower.store(0, Relaxed);
+        self.upper.store(0, Relaxed);
+    }
+}
+const _: () = assert!(
+    size_of::<Descriptor>() == 16
+        && core::mem::offset_of!(Descriptor, lower) == 8
+        && core::mem::offset_of!(Descriptor, upper) == 12
+);
+type Packet = [AtomicU8; BUFFER];
 #[repr(align(128))]
 struct Ring([Descriptor; SLOTS]);
 #[repr(align(4096))]
-struct Buffers([[u8; BUFFER]; SLOTS]);
-static mut RX: Ring = Ring([EMPTY; SLOTS]);
-static mut TX: Ring = Ring([EMPTY; SLOTS]);
-static mut RECEIVED: Buffers = Buffers([[0; BUFFER]; SLOTS]);
-static mut SENDING: Buffers = Buffers([[0; BUFFER]; SLOTS]);
+struct Buffers([Packet; SLOTS]);
+static RX: Ring = Ring([const { Descriptor::empty() }; SLOTS]);
+static TX: Ring = Ring([const { Descriptor::empty() }; SLOTS]);
+static RECEIVED: Buffers = Buffers([const { [const { AtomicU8::new(0) }; BUFFER] }; SLOTS]);
+static SENDING: Buffers = Buffers([const { [const { AtomicU8::new(0) }; BUFFER] }; SLOTS]);
 
-unsafe fn pci(device: u32, offset: u32) -> u32 {
+fn pci(device: u32, offset: u32) -> u32 {
     let result: u32;
-    asm!("out dx,eax",in("dx") 0xcf8u16,in("eax") device|offset,options(nostack,preserves_flags));
-    asm!("in eax,dx",in("dx") 0xcfcu16,out("eax") result,options(nostack,preserves_flags));
+    // SAFETY: the sole boot CPU has ring-zero access to the standard PCI selector/data ports.
+    unsafe {
+        asm!("out dx,eax","mov dx, 0xcfc","in eax,dx",inout("dx") 0xcf8u16=>_, inout("eax") device|offset=>result,options(nostack,preserves_flags));
+    }
     result
+}
+fn ticks() -> u64 {
+    // SAFETY: both supported x86-64 processors provide the time-stamp counter.
+    unsafe { _rdtsc() }
 }
 struct Port(*mut u32);
 impl Port {
     fn read(&self, offset: usize) -> u32 {
+        // SAFETY: offsets are aligned NIC registers inside the validated BAR0.
         unsafe { read_volatile(self.0.wrapping_add(offset / 4)) }
     }
     fn write(&self, offset: usize, val: u32) {
+        // SAFETY: same mapping as read; only this driver programs the controller.
         unsafe { write_volatile(self.0.wrapping_add(offset / 4), val) }
     }
-    fn queue(&self, base: usize, ring: *mut Descriptor) {
-        let addr = ring as u64;
+    fn queue(&self, base: usize, ring: &Ring) {
+        let addr = ring.0.as_ptr() as u64;
         self.write(base, addr as u32);
         self.write(base + 4, (addr >> 32) as u32);
         self.write(base + 8, size_of::<Ring>() as u32);
@@ -79,7 +100,7 @@ impl Port {
             spin_loop();
         }
     }
-    unsafe fn open() -> Option<(Self, [u8; 6])> {
+    fn open() -> Option<(Self, [u8; 6])> {
         let (device, id) = (0..256 * 32).find_map(|slot| {
             let device = (1 << 31) | (slot << 11);
             let id = pci(device, 0);
@@ -90,8 +111,12 @@ impl Port {
             return None;
         }
         let port = Self((bar & !15) as usize as *mut u32);
-        let command = pci(device, 4) as u16 | 0x406; // MMIO, bus master, disable INTx
-        asm!("out dx,ax",in("dx") 0xcfcu16,in("ax") command,options(nostack,preserves_flags));
+        // Enable MMIO and bus mastering, and disable INTx.
+        let command = pci(device, 4) as u16 | 0x406;
+        // SAFETY: pci(device, 4) selected this controller’s command register.
+        unsafe {
+            asm!("out dx,ax",in("dx") 0xcfcu16,in("ax") command,options(nostack,preserves_flags));
+        }
         const CTRL: usize = 0;
         const IMC: usize = 0xd8;
         const RESET: u32 = 1 << 26;
@@ -100,8 +125,8 @@ impl Port {
         port.write(TCTL, 0);
         port.write(CTRL, port.read(CTRL) | RESET);
         port.read(8); // flush the posted reset before waiting for auto-load
-        let start = _rdtsc();
-        while _rdtsc().wrapping_sub(start) < 300_000_000 {
+        let start = ticks();
+        while ticks().wrapping_sub(start) < 300_000_000 {
             spin_loop();
         }
         while port.read(CTRL) & RESET != 0 {
@@ -130,28 +155,23 @@ impl Port {
     }
 }
 
-pub unsafe fn run() -> ! {
+pub(super) fn run() -> ! {
     let Some((port, mac)) = Port::open() else {
         crate::cpu::halt()
     };
-    let rx = addr_of_mut!(RX.0).cast::<Descriptor>();
-    let tx = addr_of_mut!(TX.0).cast::<Descriptor>();
-    let received = addr_of_mut!(RECEIVED.0).cast::<[u8; BUFFER]>();
-    let sending = addr_of_mut!(SENDING.0).cast::<[u8; BUFFER]>();
+    // DMA storage contains only atomic integers. Never lend device-owned memory
+    // to the packet parser. Stage each completed frame in ordinary CPU-owned RAM.
+    let mut scratch = [0u8; BUFFER];
     for slot in 0..SLOTS {
-        rx.add(slot).write_volatile(Descriptor {
-            buffer: received.add(slot) as u64,
-            ..EMPTY
-        });
-        tx.add(slot).write_volatile(Descriptor {
-            buffer: sending.add(slot) as u64,
-            upper: DONE,
-            ..EMPTY
-        });
+        RX.0[slot].prepare_rx(&RECEIVED.0[slot]);
+        TX.0[slot]
+            .buffer
+            .store(SENDING.0[slot].as_ptr() as u64, Relaxed);
+        TX.0[slot].upper.store(DONE, Relaxed);
     }
     port.write(SRRCTL, ENABLE | (BUFFER as u32 / 1024)); // single-buffer advanced RX
-    port.queue(TXQ, tx);
-    port.queue(RXQ, rx);
+    port.queue(TXQ, &TX);
+    port.queue(RXQ, &RX);
     port.write(TIPG, (6 << 20) | (8 << 10) | 10); // interpacket gap timings
     port.write(TCTL, (64 << 12) | (15 << 4) | 0xa); // enable TX and pad short packets
     port.write(RCTL, (1 << 26) | (1 << 15) | 2); // strip CRC, accept broadcasts, enable RX
@@ -159,27 +179,29 @@ pub unsafe fn run() -> ! {
     port.write(RXQ + TAIL, (SLOTS - 1) as u32);
     let (mut ri, mut ti) = (0, 0);
     loop {
-        let r = rx.add(ri);
-        let status = read_volatile(&raw const (*r).lower);
+        let r = &RX.0[ri];
+        let status = r.lower.load(Relaxed);
         if status & DONE == 0 {
             spin_loop();
             continue;
         }
         fence(Ordering::SeqCst);
-        let length = (read_volatile(&raw const (*r).upper) & 0xffff) as usize;
+        let length = (r.upper.load(Relaxed) & 0xffff) as usize;
         // A completed, single-descriptor frame with no receive errors.
         if status & RX_END_OF_PACKET != 0 && status & RX_FRAME_ERRORS == 0 && length <= BUFFER {
-            let packet = &mut (&mut *received.add(ri))[..length];
+            let packet = &mut scratch[..length];
+            for (byte, dma) in packet.iter_mut().zip(&RECEIVED.0[ri]) {
+                *byte = dma.load(Relaxed);
+            }
             if let Some(count) = crate::net::reply(packet, &mac) {
-                let t = tx.add(ti);
-                if read_volatile(&raw const (*t).upper) & DONE != 0 {
-                    core::ptr::copy_nonoverlapping(
-                        packet.as_ptr(),
-                        sending.add(ti).cast::<u8>(),
-                        count,
-                    );
-                    write_volatile(&raw mut (*t).lower, TX_DATA_EOP_FCS_REPORT | count as u32); // data, EOP, FCS, report status
-                    write_volatile(&raw mut (*t).upper, (count as u32) << 14); // PAYLEN
+                let t = &TX.0[ti];
+                if t.upper.load(Relaxed) & DONE != 0 {
+                    for (byte, dma) in packet[..count].iter().zip(&SENDING.0[ti]) {
+                        dma.store(*byte, Relaxed);
+                    }
+                    t.lower
+                        .store(TX_DATA_EOP_FCS_REPORT | count as u32, Relaxed);
+                    t.upper.store((count as u32) << 14, Relaxed);
                     fence(Ordering::SeqCst);
                     ti = (ti + 1) % SLOTS;
                     port.write(TXQ + TAIL, ti as u32);
@@ -187,10 +209,7 @@ pub unsafe fn run() -> ! {
             }
         }
         // Restore the original DMA address after RX writeback, then release the slot.
-        r.write_volatile(Descriptor {
-            buffer: received.add(ri) as u64,
-            ..EMPTY
-        });
+        r.prepare_rx(&RECEIVED.0[ri]);
         fence(Ordering::SeqCst);
         port.write(RXQ + TAIL, ri as u32);
         ri = (ri + 1) % SLOTS;

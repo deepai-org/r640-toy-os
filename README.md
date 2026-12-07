@@ -24,11 +24,30 @@ initializes the processor and RAM and assigns the PCI BAR before boot.
 | [net.rs](src/net.rs) · `reply` | Reads the Ethernet type to distinguish ARP from IPv4. Inside IPv4, the protocol selects ICMP or UDP. The function edits the received frame in place and returns its reply length, or `None` to discard it. |
 
 For example, follow a UDP `ping` through the loop in `src/nic.rs`. The NIC fills
-a receive buffer and marks its descriptor done. `reply` changes the
+a receive buffer and marks its descriptor done. The driver copies the frame
+into a CPU-owned scratch buffer before `reply` changes the
 payload to `pong`, addresses the reply to the sender, and updates the IPv4
 checksum. If a transmit slot is free, the driver copies the reply into that
 slot and advances the transmit tail to notify the NIC. It then returns the
 receive slot to the NIC, ready for the next frame.
+
+## Unsafe Rust inventory
+
+| Source | Operations requiring an unsafe block |
+|---|---|
+| [Loader](src/main.rs) | Dereference the firmware tables, call `handle_protocol`, dereference the loaded-image interface, disable the watchdog, retrieve the memory map, exit boot services, enter the kernel. |
+| [CPU](src/cpu.rs) | Call the assembly halt routine, call the assembly stack and page-table handoff, load the interrupt descriptor table with `lidt`. |
+| [NIC](src/nic.rs) | Read PCI configuration space, write the PCI command register, read the timestamp counter during reset, read and write memory-mapped registers. |
+
+The two unsafe functions are the firmware entry point and the CPU handoff.
+Two mutable statics provide the firmware memory-map buffer and kernel stack.
+The crate requires explicit blocks for unsafe operations even inside unsafe
+functions. The packet parser forbids unsafe Rust.
+
+Descriptors and DMA packet buffers use atomic integers. Correctness still
+requires coherent identity DMA, a single controlling CPU, and observing the
+device's completion and ownership rules. A 2 KiB stack buffer and one extra
+receive-side copy keep device memory out of the parser's mutable slices.
 
 ## Build and test
 

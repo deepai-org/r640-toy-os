@@ -1,8 +1,6 @@
+use core::arch::{asm, global_asm};
 use core::mem::{size_of, size_of_val};
-use core::{
-    arch::{asm, global_asm},
-    ptr::addr_of_mut,
-};
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 global_asm!(include_str!("../entry.S"), options(att_syntax));
 extern "win64" {
@@ -12,6 +10,7 @@ extern "win64" {
 }
 
 pub fn halt() -> ! {
+    // SAFETY: every caller runs at ring zero; this assembly routine never returns.
     unsafe { fault_halt() }
 }
 
@@ -23,67 +22,54 @@ struct TableRegister {
 const _: () = assert!(size_of::<TableRegister>() == 10);
 
 #[repr(align(16))]
-struct Stack([u8; 32 * 1024]);
-static mut STACK: Stack = Stack([0; 32 * 1024]);
+struct Stack {
+    _bytes: [u8; 32 * 1024],
+}
+static mut STACK: Stack = Stack {
+    _bytes: [0; 32 * 1024],
+};
 // Null, readable kernel code, writable kernel data.
 static GDT: [u64; 3] = [0, 0x00af9b000000ffff, 0x00cf93000000ffff];
-static mut GDTR: TableRegister = TableRegister { limit: 0, base: 0 };
-
+// SAFETY: caller must have exited boot services with a valid identity-mapped root.
 pub unsafe fn enter(root: *const u64) -> ! {
-    GDTR = TableRegister {
+    // LGDT copies this operand before changing CR3; only GDT itself must persist.
+    let gdtr = TableRegister {
         limit: (size_of_val(&GDT) - 1) as u16,
         base: GDT.as_ptr() as u64,
     };
-    enter_kernel(
-        root,
-        addr_of_mut!(STACK.0).cast::<u8>().add(size_of::<Stack>()),
-        &raw const GDTR,
-    )
+    let top = (&raw mut STACK)
+        .cast::<u8>()
+        .wrapping_add(size_of::<Stack>());
+    // SAFETY: top is one past the aligned static stack, and entry.S uses the Win64 ABI.
+    unsafe { enter_kernel(root, top, &gdtr) }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Gate {
-    low: u16,
-    selector: u16,
-    ist: u8,
-    flags: u8,
-    middle: u16,
-    high: u32,
-    reserved: u32,
-}
-impl Gate {
-    const fn interrupt(handler: u64) -> Self {
-        Self {
-            low: handler as u16,
-            selector: 8,
-            ist: 0,
-            flags: 0x8e,
-            middle: (handler >> 16) as u16,
-            high: (handler >> 32) as u32,
-            reserved: 0,
-        }
-    }
-}
-static mut IDT: [Gate; 256] = [Gate {
-    low: 0,
-    selector: 0,
-    ist: 0,
-    flags: 0,
-    middle: 0,
-    high: 0,
-    reserved: 0,
-}; 256];
+// A long-mode interrupt gate is two 64-bit words. The CPU only reads them
+// after LIDT, and this single boot CPU never modifies them thereafter.
+static IDT: [[AtomicU64; 2]; 256] = [const { [const { AtomicU64::new(0) }; 2] }; 256];
 
 #[no_mangle]
-unsafe extern "win64" fn kernel() -> ! {
-    let idt = &mut *addr_of_mut!(IDT);
-    idt.fill(Gate::interrupt(fault_halt as *const () as u64));
-    idt[2] = Gate::interrupt(ignore_nmi as *const () as u64);
+extern "win64" fn kernel() -> ! {
+    for (vector, gate) in IDT.iter().enumerate() {
+        let handler = if vector == 2 {
+            ignore_nmi as *const ()
+        } else {
+            fault_halt as *const ()
+        } as u64;
+        // Offset bits 0..15 and 16..31 surround CS=8 and interrupt-gate attributes.
+        gate[0].store(
+            (handler & 0xffff) | (8 << 16) | (0x8e << 40) | ((handler & 0xffff0000) << 32),
+            Relaxed,
+        );
+        gate[1].store(handler >> 32, Relaxed);
+    }
     let register = TableRegister {
-        limit: (size_of_val(idt) - 1) as u16,
-        base: idt.as_ptr() as u64,
+        limit: (size_of_val(&IDT) - 1) as u16,
+        base: IDT.as_ptr() as u64,
     };
-    asm!("lidt [{}]", in(reg) &register, options(readonly,nostack,preserves_flags));
+    // SAFETY: ring zero, fully initialized gates, permanent backing storage.
+    unsafe {
+        asm!("lidt [{}]", in(reg) &register, options(readonly,nostack,preserves_flags));
+    }
     crate::nic::run()
 }
