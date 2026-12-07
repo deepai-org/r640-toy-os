@@ -50,7 +50,8 @@ def resolve_guest_mac(link):
     arp = (
         b"\xff" * 6
         + host
-        + bytes.fromhex("08060001080006040001")
+        + struct.pack("!HHHBBH", 0x0806, 1, 0x0800, len(host), len(host_ip), 1)
+        # EtherType ARP, Ethernet hardware, IPv4, address sizes, request.
         + host
         + host_ip
         + bytes(6)
@@ -74,14 +75,15 @@ def resolve_guest_mac(link):
 
 def check_udp_reply(link, guest):
     nonce = secrets.token_bytes(16)
-    udp = struct.pack("!HHHH", 12345, 6400, 28, 0) + b"ping" + nonce
+    payload = b"ping" + nonce
+    udp = struct.pack("!HHHH", 12345, 6400, 8 + len(payload), 0) + payload
     ip = struct.pack(
         "!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 1, 0, 64, 17, 0, host_ip, guest_ip
     )
     ip = ip[:10] + struct.pack("!H", checksum(ip)) + ip[12:]
     send_packet(link, guest + host + b"\x08\0" + ip + udp)
     packet = frame(link)
-    assert packet[:12] == host + guest and packet[42:62] == b"bare" + nonce
+    assert packet[:12] == host + guest and packet[42 : 42 + len(payload)] == b"bare" + nonce
 
 
 with tempfile.TemporaryDirectory() as temp, socket.socket() as listener:

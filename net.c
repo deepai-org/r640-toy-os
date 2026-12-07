@@ -1,10 +1,11 @@
 // One untagged IPv4 LAN. Replies use the sender's Ethernet next hop.
 #include "toy.h"
 
-const u8 address[4] = {TOY_IPV4 >> 24, TOY_IPV4 >> 16 & 255, TOY_IPV4 >> 8 & 255,
-                       TOY_IPV4 & 255};
+static const u8 address[4] = {TOY_IPV4 >> 24, TOY_IPV4 >> 16 & 255, TOY_IPV4 >> 8 & 255,
+                              TOY_IPV4 & 255};
 u8 mac[6];
 // Byte offsets in the wire headers. Multi-byte fields are big endian.
+enum { ETH_IPV4 = 0x0800, ETH_ARP = 0x0806, PROTO_ICMP = 1, PROTO_UDP = 17, TOY_PORT = 6400 };
 enum { ETH_TYPE = 12, ETH_HEADER = 14 };
 enum {
     ARP_PROTOCOL = 2,
@@ -68,9 +69,11 @@ unsigned build_reply(u8 *frame, unsigned frame_size)
 {
     if (frame_size < ETH_HEADER + IPV4_HEADER + UDP_HEADER)
         return 0;
-    if (read_be16(frame + ETH_TYPE) == 0x0806) {
+    u16 ether_type = read_be16(frame + ETH_TYPE);
+    if (ether_type == ETH_ARP) {
         u8 *arp = frame + ETH_HEADER;
-        if (read_be16(arp) != 1 || read_be16(arp + ARP_PROTOCOL) != 0x800 ||
+        // Ethernet hardware type 1; 6-byte MAC and 4-byte IP; operation 1 requests a mapping.
+        if (read_be16(arp) != 1 || read_be16(arp + ARP_PROTOCOL) != ETH_IPV4 ||
             read_be16(arp + ARP_ADDR_SIZES) != 0x0604 || read_be16(arp + ARP_OPERATION) != 1 ||
             !bytes_equal(arp + ARP_TARGET_IP, address, 4))
             return 0;
@@ -84,29 +87,31 @@ unsigned build_reply(u8 *frame, unsigned frame_size)
     }
     u8 *ip = frame + ETH_HEADER, *payload = ip + IPV4_HEADER;
     unsigned ip_length = read_be16(ip + IP_LENGTH);
-    if (read_be16(frame + ETH_TYPE) != 0x800 || ip[0] != 0x45 || ip_length < 28 ||
+    // 0x45 means IPv4 with a five-word header. Reject fragments (MF or nonzero offset).
+    if (ether_type != ETH_IPV4 || ip[0] != 0x45 || ip_length < IPV4_HEADER + UDP_HEADER ||
         ip_length > frame_size - ETH_HEADER || (read_be16(ip + IP_FRAGMENT) & 0x3fff) ||
         !bytes_equal(ip + IP_DEST, address, 4) || checksum(ip, IPV4_HEADER))
         return 0;
     // An echo reply keeps the identifier, sequence number and caller data.
-    if (ip[IP_PROTOCOL] == 1) {
+    if (ip[IP_PROTOCOL] == PROTO_ICMP) {
         if (read_be16(payload) != 0x0800 || checksum(payload, ip_length - IPV4_HEADER))
             return 0;
         write_be16(payload, 0);
         write_be16(payload + 2, 0);
         write_be16(payload + 2, checksum(payload, ip_length - IPV4_HEADER));
-    } else if (ip[IP_PROTOCOL] == 17) {
+    } else if (ip[IP_PROTOCOL] == PROTO_UDP) {
         unsigned udp_length = read_be16(payload + 4);
-        if (read_be16(payload + 2) != 6400 || udp_length != ip_length - IPV4_HEADER ||
-            udp_length < 12 || !bytes_equal(payload + UDP_HEADER, (const u8 *)"ping", 4))
+        if (read_be16(payload + 2) != TOY_PORT || udp_length != ip_length - IPV4_HEADER ||
+            udp_length < UDP_HEADER + 4 ||
+            !bytes_equal(payload + UDP_HEADER, (const u8 *)"ping", 4))
             return 0;
-        if (udp_length == 12)
+        if (udp_length == UDP_HEADER + 4)
             memcpy(payload + UDP_HEADER, "pong", 4);
         else
             memcpy(payload + UDP_HEADER, "bare", 4); // Echo the remaining challenge bytes.
         // Reply to the original source port.
         write_be16(payload + 2, read_be16(payload));
-        write_be16(payload, 6400);
+        write_be16(payload, TOY_PORT);
         write_be16(payload + 6, 0); // IPv4 permits zero UDP checksum.
     } else
         return 0;

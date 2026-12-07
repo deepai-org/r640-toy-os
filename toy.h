@@ -10,7 +10,7 @@ typedef uint64_t u64;
 #ifndef TOY_IPV4
 #define TOY_IPV4 0x0a00020f
 #endif
-extern const u8 address[4];
+void fault_halt(void) NORETURN;
 extern u8 mac[6];
 void kernel(void) NORETURN;
 void enter_kernel(u64 root) NORETURN;

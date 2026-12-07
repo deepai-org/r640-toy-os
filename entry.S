@@ -7,7 +7,7 @@ enter_kernel:
     lea stack_top(%rip), %rsp
     lea gdt(%rip), %rax
     sub $16, %rsp
-    movw $23, (%rsp)
+    movw $(gdt_end-gdt-1), (%rsp)
     movq %rax, 2(%rsp)
     lgdt (%rsp)
     // A far return loads CS with the new GDT code selector (entry 1).
@@ -32,22 +32,23 @@ segments_ready:
     // Reserve the caller-provided shadow space required by the x64 C ABI.
     sub $32, %rsp
     call kernel
-halt:
+.globl fault_halt
+fault_halt:
     cli
     hlt
-    jmp halt
+    jmp fault_halt
 .globl ignore_nmi
 ignore_nmi:
     iretq
-.globl fault_halt
-fault_halt:
-    jmp halt
 .p2align 3
 gdt:
-    .quad 0, 0x00af9b000000ffff, 0x00cf93000000ffff
+    .quad 0                       // Selector 0: required null descriptor
+    .quad 0x00af9b000000ffff      // Selector 8: ring-0, readable 64-bit code
+    .quad 0x00cf93000000ffff      // Selector 16: ring-0, writable data
+gdt_end:
 .bss
 .p2align 4
-    .space 32768
+    .space 32 * 1024   // Kernel stack, growing downward
 stack_top:
 
 // Explicit section layout keeps the hardware tables physically page-aligned.
@@ -58,4 +59,4 @@ pml4: .space 4096
 .globl pdpt
 pdpt: .space 4096
 .globl directories
-directories: .space 32768
+directories: .space 8 * 4096  // Eight page directories

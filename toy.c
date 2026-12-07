@@ -5,21 +5,30 @@
 extern u64 pml4[512], pdpt[512], directories[8][512];
 static u8 memory_map[256 * 1024] ALIGNED(16);
 static unsigned directories_used;
+enum {
+    PAGE_PRESENT = 1,
+    PAGE_WRITE = 2,
+    PAGE_WRITE_THROUGH = 8,
+    PAGE_CACHE_DISABLE = 16,
+    PAGE_LARGE = 128
+};
+#define GIB (1ULL << 30)
 
 // Identity-map a GiB with 2 MiB pages. MMIO windows are uncached.
 static int map_gib(unsigned index)
 {
-    if (index >= 512)
-        return 0;
     if (pdpt[index])
         return 1;
-    if (directories_used == 8)
+    if (directories_used == sizeof(directories) / sizeof(directories[0]))
         return 0;
     u64 *directory = directories[directories_used++];
-    pdpt[index] = (u64)directory | 3;
+    pdpt[index] = (u64)directory | PAGE_PRESENT | PAGE_WRITE;
     for (unsigned i = 0; i < 512; ++i) {
         u64 base = ((u64)index << 30) + ((u64)i << 21);
-        directory[i] = base | 0x83 | (base >= 0x80000000 && base < 0x100000000 ? 0x18 : 0);
+        u64 flags = PAGE_PRESENT | PAGE_WRITE | PAGE_LARGE;
+        if (base >= 2 * GIB && base < 4 * GIB)
+            flags |= PAGE_CACHE_DISABLE | PAGE_WRITE_THROUGH;
+        directory[i] = base | flags;
     }
     return 1;
 }
@@ -40,12 +49,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE handle, EFI_SYSTEM_TABLE *system)
     for (unsigned i = 0; i < 4; i++)
         map_gib(i);
     u64 start = (u64)image->ImageBase, end = start + image->ImageSize;
-    if (end < start || end > (1ULL << 39))
+    if (end < start || end > sizeof(pdpt) / sizeof(pdpt[0]) * GIB)
         return EFI_UNSUPPORTED;
     for (unsigned i = start >> 30; i <= (end - 1) >> 30; i++)
         if (!map_gib(i))
             return EFI_UNSUPPORTED;
-    pml4[0] = (u64)pdpt | 3;
+    pml4[0] = (u64)pdpt | PAGE_PRESENT | PAGE_WRITE;
     status = boot->SetWatchdogTimer(0, 0, 0, NULL);
     if (EFI_ERROR(status))
         return status;
