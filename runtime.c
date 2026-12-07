@@ -31,10 +31,7 @@ void kernel(void)
         u64 addr = (u64)(i == 2 ? ignore_nmi : fault_halt);
         idt[i] = (struct gate){addr, 8, 0, 0x8e, addr >> 16, addr >> 32, 0};
     }
-    struct __attribute__((packed)) {
-        u16 limit;
-        u64 base;
-    } idtr = {sizeof(idt) - 1, (u64)idt};
+    struct table_register idtr = {sizeof(idt) - 1, (u64)idt};
     __asm__ volatile("lidt %0" ::"m"(idtr));
     run_nic();
 }

@@ -13,7 +13,16 @@ typedef uint64_t u64;
 void fault_halt(void) NORETURN;
 extern u8 mac[6];
 void kernel(void) NORETURN;
-void enter_kernel(u64 root) NORETURN;
+// LGDT and LIDT both consume a 16-bit size-minus-one and a 64-bit address.
+#pragma pack(push, 1)
+struct table_register {
+    u16 limit;
+    u64 base;
+};
+#pragma pack(pop)
+_Static_assert(offsetof(struct table_register, base) == 2 && sizeof(struct table_register) == 10,
+               "x86 descriptor-table register layout");
+void enter_kernel(u64 root, void *stack_top, const struct table_register *gdtr) NORETURN;
 void run_nic(void) NORETURN;
 // Edit a received Ethernet frame in place. Zero means discard; otherwise send
 // exactly the returned byte count. The caller owns the packet buffer.

@@ -1,5 +1,6 @@
 // Polling, single-port driver for the Intel I350 and QEMU's 82576.
 #include "toy.h"
+#include <stdatomic.h>
 
 // I350 register offsets are bytes from PCI BAR0; the controller uses 32-bit registers.
 enum {
@@ -73,7 +74,7 @@ static u32 read_reg(u32 offset)
 }
 static void fence(void)
 {
-    __asm__ volatile("mfence" ::: "memory");
+    atomic_thread_fence(memory_order_seq_cst); // Clang x86-64 emits MFENCE for this build.
 }
 static void relax(void)
 {

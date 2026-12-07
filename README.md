@@ -18,7 +18,7 @@ initializes the processor and RAM and assigns the PCI BAR before boot.
 | Read in this order | What to look for |
 |---|---|
 | [toy.c](toy.c) · `efi_main` | An identity map gives each mapped virtual address the same physical address. The loader builds the map while firmware services are available. A successful `ExitBootServices` is the last firmware call. |
-| [entry.S](entry.S) · `enter_kernel` | The CPU moves to the kernel stack, reloads its segment descriptors, switches address spaces with CR3, and calls C. This file also reserves aligned storage for the page tables. |
+| [entry.S](entry.S) · `enter_kernel` | The CPU moves to the kernel stack, reloads its segment descriptors, switches address spaces with CR3, and calls C. The loader supplies the stack, page tables, and segment descriptors as C objects. |
 | [runtime.c](runtime.c) · `kernel` | Installs the interrupt descriptor table. Maskable interrupts stay off; the main loop checks the NIC directly. The two short memory routines stand in for libc. |
 | [nic.c](nic.c) · `run_nic` | Finds the Intel controller, resets it, and gives it two circular lists of descriptors. Each descriptor points to a packet buffer that the device can read or write directly (DMA). |
 | [net.c](net.c) · `build_reply` | Reads the Ethernet type to distinguish ARP from IPv4. Inside IPv4, the protocol selects ICMP or UDP. The function edits the received frame in place and returns its reply length, or zero to discard it. |
