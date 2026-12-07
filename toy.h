@@ -15,6 +15,8 @@ extern u8 mac[6];
 void kernel(void) NORETURN;
 void enter_kernel(u64 root) NORETURN;
 void run_nic(void) NORETURN;
-unsigned reply(u8 *frame, unsigned length);
+// Edit a received Ethernet frame in place. Zero means discard; otherwise send
+// exactly the returned byte count. The caller owns the packet buffer.
+unsigned build_reply(u8 *frame, unsigned length);
 void *memcpy(void *dst, const void *src, size_t n);
 void *memset(void *dst, int v, size_t n);

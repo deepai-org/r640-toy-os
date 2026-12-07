@@ -1,67 +1,120 @@
 // One untagged IPv4 LAN. Replies use the sender's Ethernet next hop.
 #include "toy.h"
 
-const u8 address[4] = {TOY_IPV4 >> 24, TOY_IPV4 >> 16 & 255,
-                       TOY_IPV4 >> 8 & 255, TOY_IPV4 & 255};
+const u8 address[4] = {TOY_IPV4 >> 24, TOY_IPV4 >> 16 & 255, TOY_IPV4 >> 8 & 255,
+                       TOY_IPV4 & 255};
 u8 mac[6];
-static u16 word(const u8 *p) { return (u16)(p[0] << 8 | p[1]); }
-static void put(u8 *p, u16 x) { p[0] = x >> 8; p[1] = x; }
-static int equal(const u8 *a, const u8 *b, unsigned n)
+// Byte offsets in the wire headers. Multi-byte fields are big endian.
+enum { ETH_TYPE = 12, ETH_HEADER = 14 };
+enum {
+    ARP_PROTOCOL = 2,
+    ARP_ADDR_SIZES = 4,
+    ARP_OPERATION = 6,
+    ARP_SENDER_MAC = 8,
+    ARP_SENDER_IP = 14,
+    ARP_TARGET_MAC = 18,
+    ARP_TARGET_IP = 24,
+    ARP_SIZE = 28
+};
+enum {
+    IP_LENGTH = 2,
+    IP_FRAGMENT = 6,
+    IP_TTL = 8,
+    IP_PROTOCOL = 9,
+    IP_CHECKSUM = 10,
+    IP_SOURCE = 12,
+    IP_DEST = 16,
+    IPV4_HEADER = 20,
+    UDP_HEADER = 8
+};
+
+static u16 read_be16(const u8 *p)
 {
-    while (n--) if (*a++ != *b++) return 0;
+    return (u16)(p[0] << 8 | p[1]);
+}
+static void write_be16(u8 *p, u16 x)
+{
+    p[0] = x >> 8;
+    p[1] = x;
+}
+static int bytes_equal(const u8 *a, const u8 *b, unsigned n)
+{
+    while (n--)
+        if (*a++ != *b++)
+            return 0;
     return 1;
 }
+// Internet checksum: add network-order words, fold carries, then complement.
 static u16 checksum(const u8 *p, unsigned n)
 {
     u32 sum = 0;
-    while (n >= 2) { sum += word(p); p += 2; n -= 2; }
-    if (n) sum += *p << 8;
-    while (sum >> 16) sum = (sum & 65535) + (sum >> 16);
+    while (n >= 2) {
+        sum += read_be16(p);
+        p += 2;
+        n -= 2;
+    }
+    if (n)
+        sum += *p << 8;
+    while (sum >> 16)
+        sum = (sum & 65535) + (sum >> 16);
     return (u16)~sum;
 }
-static void ethernet(u8 *p)
+static void address_reply_frame(u8 *p)
 {
-    memcpy(p, p+6, 6);
-    memcpy(p+6, mac, 6);
+    memcpy(p, p + 6, 6);
+    memcpy(p + 6, mac, 6);
 }
-unsigned reply(u8 *f, unsigned n)
+unsigned build_reply(u8 *frame, unsigned frame_size)
 {
-    if (n < 42) return 0;
-    if (word(f+12) == 0x0806) {
-        u8 *a = f+14;
-        if (word(a) != 1 || word(a+2) != 0x800 || word(a+4) != 0x0604 ||
-            word(a+6) != 1 || !equal(a+24,address,4)) return 0;
-        memcpy(a+18,a+8,10);
-        put(a+6,2);
-        memcpy(a+8,mac,6);
-        memcpy(a+14,address,4);
-        ethernet(f);
-        return 42;
+    if (frame_size < ETH_HEADER + IPV4_HEADER + UDP_HEADER)
+        return 0;
+    if (read_be16(frame + ETH_TYPE) == 0x0806) {
+        u8 *arp = frame + ETH_HEADER;
+        if (read_be16(arp) != 1 || read_be16(arp + ARP_PROTOCOL) != 0x800 ||
+            read_be16(arp + ARP_ADDR_SIZES) != 0x0604 || read_be16(arp + ARP_OPERATION) != 1 ||
+            !bytes_equal(arp + ARP_TARGET_IP, address, 4))
+            return 0;
+        // The requester becomes the target. MAC and IPv4 occupy ten adjacent bytes.
+        memcpy(arp + ARP_TARGET_MAC, arp + ARP_SENDER_MAC, 10);
+        write_be16(arp + ARP_OPERATION, 2);
+        memcpy(arp + ARP_SENDER_MAC, mac, 6);
+        memcpy(arp + ARP_SENDER_IP, address, 4);
+        address_reply_frame(frame);
+        return ETH_HEADER + ARP_SIZE;
     }
-    u8 *ip = f+14, *body = ip+20;
-    unsigned len = word(ip+2);
-    if (word(f+12) != 0x800 || ip[0] != 0x45 || len < 28 || len > n-14 ||
-        (word(ip+6) & 0x3fff) || !equal(ip+16,address,4) || checksum(ip,20)) return 0;
-    if (ip[9] == 1) {
-        if (word(body) != 0x0800 || checksum(body,len-20)) return 0;
-        put(body,0);
-        put(body+2,0);
-        put(body+2,checksum(body,len-20));
-    } else if (ip[9] == 17) {
-        unsigned ulen = word(body+4);
-        if (word(body+2) != 6400 || ulen != len-20 || ulen < 12 ||
-            !equal(body+8,(const u8 *)"ping",4)) return 0;
-        if (ulen == 12) memcpy(body+8,"pong",4);
-        else memcpy(body+8,"bare",4); // Echo the remaining challenge bytes.
-        put(body+2,word(body));
-        put(body,6400);
-        put(body+6,0); // IPv4 permits zero UDP checksum.
-    } else return 0;
-    memcpy(ip+16,ip+12,4);
-    memcpy(ip+12,address,4);
-    ip[8] = 64;
-    put(ip+10,0);
-    put(ip+10,checksum(ip,20));
-    ethernet(f);
-    return 14+len;
+    u8 *ip = frame + ETH_HEADER, *payload = ip + IPV4_HEADER;
+    unsigned ip_length = read_be16(ip + IP_LENGTH);
+    if (read_be16(frame + ETH_TYPE) != 0x800 || ip[0] != 0x45 || ip_length < 28 ||
+        ip_length > frame_size - ETH_HEADER || (read_be16(ip + IP_FRAGMENT) & 0x3fff) ||
+        !bytes_equal(ip + IP_DEST, address, 4) || checksum(ip, IPV4_HEADER))
+        return 0;
+    // An echo reply keeps the identifier, sequence number and caller data.
+    if (ip[IP_PROTOCOL] == 1) {
+        if (read_be16(payload) != 0x0800 || checksum(payload, ip_length - IPV4_HEADER))
+            return 0;
+        write_be16(payload, 0);
+        write_be16(payload + 2, 0);
+        write_be16(payload + 2, checksum(payload, ip_length - IPV4_HEADER));
+    } else if (ip[IP_PROTOCOL] == 17) {
+        unsigned udp_length = read_be16(payload + 4);
+        if (read_be16(payload + 2) != 6400 || udp_length != ip_length - IPV4_HEADER ||
+            udp_length < 12 || !bytes_equal(payload + UDP_HEADER, (const u8 *)"ping", 4))
+            return 0;
+        if (udp_length == 12)
+            memcpy(payload + UDP_HEADER, "pong", 4);
+        else
+            memcpy(payload + UDP_HEADER, "bare", 4); // Echo the remaining challenge bytes.
+        // Reply to the original source port.
+        write_be16(payload + 2, read_be16(payload));
+        write_be16(payload, 6400);
+        write_be16(payload + 6, 0); // IPv4 permits zero UDP checksum.
+    } else
+        return 0;
+    memcpy(ip + IP_DEST, ip + IP_SOURCE, 4);
+    memcpy(ip + IP_SOURCE, address, 4);
+    ip[IP_TTL] = 64;
+    write_be16(ip + IP_CHECKSUM, 0);
+    write_be16(ip + IP_CHECKSUM, checksum(ip, IPV4_HEADER));
+    address_reply_frame(frame);
+    return ETH_HEADER + ip_length;
 }

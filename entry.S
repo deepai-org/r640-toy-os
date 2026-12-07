@@ -10,6 +10,7 @@ enter_kernel:
     movw $23, (%rsp)
     movq %rax, 2(%rsp)
     lgdt (%rsp)
+    // A far return loads CS with the new GDT code selector (entry 1).
     pushq $8
     lea segments_ready(%rip), %rax
     pushq %rax
@@ -22,10 +23,13 @@ segments_ready:
     xor %eax, %eax
     mov %ax, %fs
     mov %ax, %gs
+    // Clear global-page enable to flush old global translations; CR3 then
+    // selects the kernel identity map. RIP and RSP keep their addresses.
     mov %cr4, %rax
     btr $7, %rax
     mov %rax, %cr4
     mov %rcx, %cr3
+    // Reserve the caller-provided shadow space required by the x64 C ABI.
     sub $32, %rsp
     call kernel
 halt:
