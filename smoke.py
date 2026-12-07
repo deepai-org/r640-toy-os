@@ -1,48 +1,90 @@
-"""Boot an EFI image over an isolated PXE LAN and query it from the host."""
+"""PXE boot via virtio, then probe the kernel's separate 82576 NIC on an isolated L2 link."""
 from pathlib import Path
+import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 
 image = Path(sys.argv[1]).resolve(strict=True)
-firmware = Path("/usr/share/OVMF")
-with tempfile.TemporaryDirectory() as temp:
+firmware = Path('/usr/share/OVMF')
+host = bytes.fromhex('020000000001')
+host_ip = socket.inet_aton('10.0.2.2')
+guest_ip = socket.inet_aton('10.0.2.15')
+
+def checksum(data):
+    data += bytes(len(data) % 2)
+    n = sum(struct.unpack(f'!{len(data)//2}H', data))
+    while n >> 16:
+        n = (n >> 16) + (n & 65535)
+    return 65535-n
+
+def send_packet(link, data):
+    data = data.ljust(60, b'\0')
+    link.sendall(struct.pack('!I', len(data)) + data)
+
+def receive(link, n):
+    data = bytearray()
+    while len(data) < n:
+        chunk = link.recv(n-len(data))
+        if not chunk:
+            raise EOFError('QEMU network disconnected')
+        data.extend(chunk)
+    return bytes(data)
+
+def frame(link):
+    n, = struct.unpack('!I',receive(link,4))
+    return receive(link,n)
+
+with tempfile.TemporaryDirectory() as temp, socket.socket() as listener:
     root = Path(temp)
-    shutil.copy(image, root / "toy.efi")
-    variables = root / "vars.fd"
-    shutil.copy(firmware / "OVMF_VARS_4M.fd", variables)
-    with socket.socket(type=socket.SOCK_DGRAM) as client:
-        client.bind(("127.0.0.1", 0))
-        with socket.socket(type=socket.SOCK_DGRAM) as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-        client.settimeout(1)
-        serial = root / "console.log"
-        vm = subprocess.Popen([
-            "qemu-system-x86_64", "-machine", "q35", "-m", "256", "-nodefaults",
-            "-display", "none", "-serial", f"file:{serial}", "-boot", "order=n",
-            "-drive", f"if=pflash,format=raw,readonly=on,file={firmware}/OVMF_CODE_4M.fd",
-            "-drive", f"if=pflash,format=raw,file={variables}",
-            "-device", "virtio-net-pci,netdev=lan,romfile=",
-            "-netdev", f"user,id=lan,tftp={root},bootfile=toy.efi,hostfwd=udp:127.0.0.1:{port}-:6400"
-        ])
-        try:
-            deadline = time.monotonic() + 120
-            while time.monotonic() < deadline and vm.poll() is None:
-                client.sendto(b"ping", ("127.0.0.1", port))
-                try:
-                    reply, peer = client.recvfrom(64)
-                except socket.timeout:
-                    continue
-                if reply == b"pong" and peer == ("127.0.0.1", port):
-                    print("PXE boot succeeded; UDP ping returned pong.")
+    shutil.copy(image, root/'toy.efi')
+    variables = root/'vars.fd'
+    shutil.copy(firmware/'OVMF_VARS_4M.fd', variables)
+    listener.bind(('127.0.0.1',0))
+    listener.listen(1)
+    listener.settimeout(10)
+    port = listener.getsockname()[1]
+    vm = subprocess.Popen([
+        'qemu-system-x86_64','-machine','q35','-m','256','-nodefaults',
+        '-display','none','-serial',f'file:{root}/console.log','-boot','order=n',
+        '-drive',f'if=pflash,format=raw,readonly=on,file={firmware}/OVMF_CODE_4M.fd',
+        '-drive',f'if=pflash,format=raw,file={variables}',
+        '-device','virtio-net-pci,netdev=boot,romfile=',
+        '-netdev',f'user,id=boot,tftp={root},bootfile=toy.efi',
+        '-device','igb,netdev=test,romfile=',
+        '-netdev',f'socket,id=test,connect=127.0.0.1:{port}',
+    ])
+    try:
+        link,_ = listener.accept()
+        with link:
+            link.settimeout(.5)
+            arp = (b'\xff'*6 + host + bytes.fromhex('08060001080006040001') +
+                   host + host_ip + bytes(6) + guest_ip)
+            guest = None
+            deadline = time.monotonic()+90
+            while time.monotonic()<deadline:
+                send_packet(link,arp)
+                try: packet = frame(link)
+                except socket.timeout: continue
+                if packet[12:14]==b'\x08\x06' and packet[20:22]==b'\0\2' and packet[28:32]==guest_ip:
+                    guest = packet[22:28]
                     break
-            else:
-                raise SystemExit(serial.read_text(errors="replace")[-4000:] or "No guest response")
-        finally:
-            if vm.poll() is None:
-                vm.terminate()
-            vm.wait()
+            if guest is None: raise RuntimeError('no ARP reply')
+            nonce=secrets.token_bytes(16)
+            udp=struct.pack('!HHHH',12345,6400,28,0)+b'ping'+nonce
+            ip=struct.pack('!BBHHHBBH4s4s',0x45,0,20+len(udp),1,0,64,17,0,host_ip,guest_ip)
+            ip=ip[:10]+struct.pack('!H',checksum(ip))+ip[12:]
+            send_packet(link,guest+host+b'\x08\0'+ip+udp)
+            packet=frame(link)
+            assert packet[:12]==host+guest and packet[42:62]==b'bare'+nonce
+            print('Verified PXE boot, native ARP, and UDP challenge on separate Intel NIC.')
+    except Exception:
+        print((root/'console.log').read_text(errors='replace')[-1000:],file=sys.stderr)
+        raise
+    finally:
+        vm.terminate()
+        vm.wait()

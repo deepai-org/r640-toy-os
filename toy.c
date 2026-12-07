@@ -1,46 +1,51 @@
-// Firmware-hosted x86-64 toy OS. Boot directly via UEFI IPv4 PXE.
+// Only this translation unit knows about EFI.
 #include <efi.h>
-#include <efipxebc.h>
+#include "toy.h"
 
-static EFI_GUID loaded_image = EFI_LOADED_IMAGE_PROTOCOL_GUID;
-static EFI_GUID pxe_protocol = EFI_PXE_BASE_CODE_PROTOCOL_GUID;
+extern u64 pml4[512], pdpt[512], directories[8][512];
+static u8 map[256 * 1024] ALIGNED(16);
+static unsigned used;
 
-EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system)
+// Identity-map a GiB with 2 MiB pages. MMIO windows are uncached.
+static int map_gib(unsigned index)
 {
-    EFI_BOOT_SERVICES *boot = system->BootServices;
-    EFI_LOADED_IMAGE *loader;
-    EFI_PXE_BASE_CODE_PROTOCOL *pxe;
-    EFI_STATUS status = boot->HandleProtocol(image, &loaded_image, (void **)&loader);
-    if (EFI_ERROR(status))
-        return status;
-    status = boot->HandleProtocol(loader->DeviceHandle, &pxe_protocol, (void **)&pxe);
-    if (EFI_ERROR(status))
-        return status;
-    if (!pxe->Mode->Started || pxe->Mode->UsingIpv6)
-        return EFI_NOT_READY;
+    if (index >= 512) return 0;
+    if (pdpt[index]) return 1;
+    if (used == 8) return 0;
+    u64 *pd = directories[used++];
+    pdpt[index] = (u64)pd | 3;
+    for (unsigned i = 0; i < 512; ++i) {
+        u64 base = ((u64)index << 30) + ((u64)i << 21);
+        pd[i] = base | 0x83 | (base >= 0x80000000 && base < 0x100000000 ? 0x18 : 0);
+    }
+    return 1;
+}
 
-    static EFI_PXE_BASE_CODE_IP_FILTER filter = { .Filters = EFI_PXE_BASE_CODE_IP_FILTER_STATION_IP };
-    status = pxe->SetIpFilter(pxe, &filter);
-    if (EFI_ERROR(status))
-        return status;
-    status = boot->SetWatchdogTimer(0, 0, 0, NULL);
-    if (EFI_ERROR(status))
-        return status;
-    system->ConOut->OutputString(system->ConOut, L"Toy OS ready on UDP 6400\r\n");
+EFI_STATUS EFIAPI efi_main(EFI_HANDLE handle, EFI_SYSTEM_TABLE *system)
+{
+    EFI_BOOT_SERVICES *bs = system->BootServices;
+    EFI_LOADED_IMAGE *image;
+    EFI_GUID loaded = EFI_LOADED_IMAGE_PROTOCOL_GUID;
+    EFI_STATUS s = bs->HandleProtocol(handle, &loaded, (void **)&image);
+    if (EFI_ERROR(s)) return s;
+    memset(pml4, 0, sizeof(pml4));
+    memset(pdpt, 0, sizeof(pdpt));
+    used = 0;
+    for (unsigned i = 0; i < 4; i++) map_gib(i);
+    u64 start = (u64)image->ImageBase, end = start + image->ImageSize;
+    if (end < start || end > (1ULL << 39)) return EFI_UNSUPPORTED;
+    for (unsigned i = start >> 30; i <= (end - 1) >> 30; i++)
+        if (!map_gib(i)) return EFI_UNSUPPORTED;
+    pml4[0] = (u64)pdpt | 3;
+    s = bs->SetWatchdogTimer(0, 0, 0, NULL);
+    if (EFI_ERROR(s)) return s;
     for (;;) {
-        EFI_IP_ADDRESS peer, local = pxe->Mode->StationIp;
-        UINT16 port = 6400, peer_port = 0;
-        UINT8 message[4];
-        UINTN size = sizeof(message);
-        status = pxe->UdpRead(pxe, EFI_PXE_BASE_CODE_UDP_OPFLAGS_ANY_SRC_IP |
-                              EFI_PXE_BASE_CODE_UDP_OPFLAGS_ANY_SRC_PORT,
-                              &local, &port, &peer, &peer_port, NULL, NULL, &size, message);
-        if (status == EFI_SUCCESS && size == 4 && message[0] == 'p' &&
-            message[1] == 'i' && message[2] == 'n' && message[3] == 'g') {
-            message[1] = 'o';
-            pxe->UdpWrite(pxe, 0, &peer, &peer_port, NULL, &local, &port,
-                          NULL, NULL, &size, message);
-        }
-        boot->Stall(1000);
+        UINTN size = sizeof(map), key, stride;
+        UINT32 version;
+        s = bs->GetMemoryMap(&size, (EFI_MEMORY_DESCRIPTOR *)map, &key, &stride, &version);
+        if (EFI_ERROR(s)) return s;
+        s = bs->ExitBootServices(handle, key);
+        if (s == EFI_SUCCESS) enter_kernel((u64)pml4);
+        if (s != EFI_INVALID_PARAMETER) return s;
     }
 }

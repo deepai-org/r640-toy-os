@@ -1,33 +1,63 @@
-# R640 network toy
+# R640 toy OS
 
-A freestanding x86-64 C program for UEFI IPv4 PXE. It takes over after
-the firmware loads it, keeps the firmware network driver running, and
-answers the four bytes `ping` with `pong` on UDP port 6400. It has no
-disk, Linux kernel, libc, shell, scheduler or independent device drivers.
-It stays in UEFI boot services for its entire lifetime.
+A diskless x86-64 kernel in C, tested on a Dell PowerEdge R640. It answers
+ARP, IPv4 ICMP echo, and UDP port 6400. The original firmware-hosted
+version is available at tag `v0.1.0`.
 
-Build with Docker from this directory:
+UEFI downloads the executable and starts its loader. The loader gets the
+memory map, calls `ExitBootServices`, and enters the kernel only on success.
+The kernel installs its own stack, GDT, page tables and IDT, discovers the
+NIC through PCI configuration space, resets it, and programs its RX/TX DMA
+rings. All executable code, tables and packet buffers belong to this image.
+There is no initrd, OS filesystem, firmware network protocol, UEFI runtime
+call or other resident software dependency after handoff. The platform still
+initializes the processor and RAM and assigns the PCI BAR before boot.
+
+## Build and test
+
+Build the default QEMU image in Docker:
 
     docker buildx build --output type=local,dest=out .
 
-Test on an isolated network on a Linux host with Python 3, QEMU x86 and
-OVMF installed:
+On a Linux host with Python 3, QEMU x86 (with the igb device), and OVMF:
 
     python3 smoke.py out/toy.efi
 
-For hardware testing, serve the EFI file directly as the UEFI IPv4 PXE
-boot filename for one selected NIC MAC in a maintenance window. Keep the
-router's DHCP lease/reservation. The loader uses the already-started PXE
-protocol on the device that loaded it. A USB boot or an iPXE chainload
-can expose a different device handle. This unsigned image needs firmware
-that permits it. Restore that NIC's usual PXE selection before
-resetting the test machine. The program never writes disks or boot variables.
+The VM boots via a virtio PXE adapter. The test sends ARP and a fresh UDP
+challenge over a **separate** Intel 82576 adapter. Only the native driver
+can answer on that link.
 
-From a machine that can reach the guest's LAN address:
+## Physical machine
 
-    python3 -c 'import socket,sys; s=socket.socket(type=socket.SOCK_DGRAM); s.settimeout(2); s.connect((sys.argv[1],6400)); s.send(b"ping"); print(s.recv(4))' SERVER_LAN_IP
+Use the first port of a supported Intel I350 copper NIC (8086:1521).
+The driver uses PCI segment zero, function zero, a 32-bit MMIO aperture
+and identity DMA. It runs one core, polls one queue and uses untagged
+Ethernet. It does not configure an IOMMU or negotiate DHCP.
 
-Expected reply: `b'pong'`. This is an application-level UDP probe.
+Choose an unused IPv4 address reserved for that MAC on the test LAN. Build
+it into the image as a 32-bit number in network order. For example, for
+192.0.2.10:
 
-Verified on a physical Dell PowerEdge R640 and under QEMU/OVMF. The
-image tested on hardware was 2,560 bytes.
+    docker buildx build --build-arg TOY_IPV4=0xc000020a --output type=local,dest=out .
+
+Direct UEFI IPv4 PXE can load `out/toy.efi` with Secure Boot disabled or
+a suitable trusted signature. Select it for the test port only and restore
+the normal PXE selection after download. The running kernel stays active
+until reset. The default build uses 10.0.2.15 for the isolated emulator.
+
+## Verify from another machine
+
+Run `ping SERVER_IP` for ICMP. On UDP 6400, four bytes `ping` return `pong`.
+A longer datagram beginning with `ping` returns `bare` followed by the
+original suffix. The following probe checks that a fresh nonce comes back:
+
+    python3 - SERVER_IP <<'PY'
+    import secrets, socket, sys
+    with socket.socket(type=socket.SOCK_DGRAM) as s:
+        s.settimeout(3)
+        s.connect((sys.argv[1], 6400))
+        nonce = secrets.token_bytes(16)
+        s.send(b'ping' + nonce)
+        assert s.recv(64) == b'bare' + nonce
+        print('Bare-metal challenge passed')
+    PY
