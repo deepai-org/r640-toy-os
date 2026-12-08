@@ -33,11 +33,11 @@ pub fn enabled() -> bool {
 static LAUNCH_STACK: AtomicU64 = AtomicU64::new(0);
 static LAUNCH_INDEX: AtomicU64 = AtomicU64::new(0);
 static LOW: AtomicU64 = AtomicU64::new(0);
-static IDS: [AtomicU32; 4] = [const { AtomicU32::new(u32::MAX) }; 4];
+static IDS: [AtomicU32; 5] = [const { AtomicU32::new(u32::MAX) }; 5];
 static ARRIVED: AtomicU32 = AtomicU32::new(0);
 #[repr(align(4096))]
 struct Stack([AtomicU8; 256 * 1024]);
-static STACKS: [Stack; 3] = [const { Stack([const { AtomicU8::new(0) }; 256 * 1024]) }; 3];
+static STACKS: [Stack; 4] = [const { Stack([const { AtomicU8::new(0) }; 256 * 1024]) }; 4];
 
 pub fn choose(madt: &[u8]) -> Option<()> {
     let smt = __cpuid_count(0xb, 0);
@@ -46,7 +46,7 @@ pub fn choose(madt: &[u8]) -> Option<()> {
         return None;
     }
     let bsp = smt.edx;
-    let mut ids = [bsp; 4];
+    let mut ids = [bsp; 5];
     for n in 1..ids.len() {
         let cross = n == 2 && option_env!("SMP") == Some("cross");
         let mut entries = madt.get(44..)?;

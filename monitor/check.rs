@@ -14,31 +14,36 @@ use memory::{Ept, Ram, DMA, ENTRY, PAGE, STACK_TOP};
 
 #[test]
 fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
-    static RAM: [Ram; 4] = [const { Ram::new() }; 4];
-    let images: [&[u8]; 4] = [
+    static RAM: [Ram; 5] = [const { Ram::new() }; 5];
+    let images: [&[u8]; 5] = [
         include_bytes!(concat!(env!("GUEST_DIR"), "/app.elf")),
         include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")),
         include_bytes!(concat!(env!("GUEST_DIR"), "/driver.elf")),
         include_bytes!(concat!(env!("GUEST_DIR"), "/web.elf")),
+        include_bytes!(env!("LINUX_HTTPD")),
     ];
     for (i, role) in [
         channel::Role::App,
         channel::Role::Kernel,
         channel::Role::Nic,
         channel::Role::Web,
+        channel::Role::Linux,
     ]
     .into_iter()
     .enumerate()
     {
         let mut ept = Ept::new();
+        assert_eq!(RAM[i].physical(0) % PAGE as u64, 0);
         let dma = ept.init(&RAM[i], role, images[i]).unwrap();
         for (dir, perms) in channel::Direction::ALL.into_iter().zip([
-            [0, 1, 3, 0],
-            [0, 3, 1, 0],
-            [1, 3, 0, 0],
-            [3, 1, 0, 0],
-            [0, 3, 0, 1],
-            [0, 1, 0, 3],
+            [0, 1, 3, 0, 0],
+            [0, 3, 1, 0, 0],
+            [1, 3, 0, 0, 0],
+            [3, 1, 0, 0, 0],
+            [0, 3, 0, 1, 0],
+            [0, 1, 0, 3, 0],
+            [0, 1, 0, 0, 0],
+            [0, 3, 0, 0, 0],
         ]) {
             assert_eq!(ept.permissions(dir.address()), perms[i]);
         }
@@ -61,11 +66,22 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             ept.permissions(channel::TEST_REPORT),
             u64::from(role == channel::Role::Kernel && option_env!("APP_FAULT_TEST") == Some("1"))
         );
-        assert_eq!(ept.permissions(ENTRY), 5);
+        assert_eq!(ept.permissions(RAM[i].start(role).0 as usize), 5);
         assert_eq!(ept.permissions(STACK_TOP - PAGE), 3);
         assert_eq!(ept.permissions(0), 0);
         for addr in (0..STACK_TOP).step_by(PAGE) {
             assert_ne!(ept.permissions(addr) & 6, 6, "writable executable page");
+        }
+        if role == channel::Role::Linux {
+            assert_eq!(ept.permissions(ENTRY), 1); // read-only ELF and program headers
+            assert!(!RAM[i].user_range(ENTRY, 1, true));
+            assert!(!RAM[i].user_range(0x1000, 1, false));
+            assert!(!RAM[i].user_range(usize::MAX, 2, false));
+            assert!(!RAM[i].user_range(STACK_TOP - 1, 2, true));
+            assert!(RAM[i].user_range(STACK_TOP - 32, 32, true));
+            for direction in channel::Direction::ALL {
+                assert!(!RAM[i].user_range(direction.address(), 1, false));
+            }
         }
         assert_eq!(ept.permissions(DMA), if i == 2 { 3 } else { 0 });
         assert_eq!(ept.permissions(DMA + dma), 0);

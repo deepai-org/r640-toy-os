@@ -1,7 +1,7 @@
 use super::fields::*;
 use crate::cpu::{cr4, msr, write_msr, MsrRead, MsrWrite};
 // Intel SDM vol. 3, VMCS field encodings and VM-entry checks. Single physical CPU.
-use super::memory::{Table, ENTRY, GDT, STACK_TOP, TSS};
+use super::memory::{Table, GDT, TSS};
 use core::arch::{asm, global_asm};
 type Gprs = [u64; 15];
 type Fx = [u8; 512];
@@ -185,6 +185,7 @@ impl Hardware {
 }
 pub struct Cpu {
     pub regs: Registers,
+    pub linux: super::linux::Process,
     vmcs: Table,
     launched: bool,
     pub alive: bool,
@@ -193,6 +194,7 @@ impl Cpu {
     pub const fn new() -> Self {
         Self {
             regs: Registers::new(),
+            linux: super::linux::Process::new(),
             vmcs: Table::empty(),
             launched: false,
             alive: false,
@@ -226,7 +228,7 @@ impl Cpu {
     }
 }
 
-pub use vmcs::advance;
+pub use vmcs::{advance, linux_fs, resume_syscall};
 mod vmcs {
     use super::*;
     fn write(field: u64, val: u64) -> Option<()> {
@@ -237,7 +239,7 @@ mod vmcs {
         (bad == 0).then_some(())
     }
     impl Cpu {
-        pub fn init(&mut self, hw: &Hardware, ept: u64) -> Option<()> {
+        pub fn init(&mut self, hw: &Hardware, ept: u64, start: (u64, u64)) -> Option<()> {
             self.alive = true;
             self.regs.fx[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
             self.regs.fx[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
@@ -336,8 +338,8 @@ mod vmcs {
                 (CR0_SHADOW, guest_cr0),
                 (CR4_SHADOW, guest_cr4 & !(1 << 13)),
                 (GUEST_DR7, 0x400),
-                (GUEST_RSP, STACK_TOP as u64 - 8),
-                (GUEST_RIP, ENTRY as u64),
+                (GUEST_RSP, start.1),
+                (GUEST_RIP, start.0),
                 (GUEST_RFLAGS, 2),
                 (GUEST_GDTR_BASE, GDT as u64),
                 (GUEST_IDTR_BASE, 0),
@@ -368,6 +370,12 @@ mod vmcs {
     const QUANTUM: u64 = 64000;
     pub(super) fn reload_timer() -> Option<()> {
         write(PREEMPTION_TIMER, QUANTUM)
+    }
+    pub fn linux_fs(base: u64) -> Option<()> {
+        write(GUEST_ES_BASE + 2 * 4, base)
+    }
+    pub fn resume_syscall(next: u64) -> Option<()> {
+        write(GUEST_RIP, next)
     }
     pub fn advance() -> Option<()> {
         write(

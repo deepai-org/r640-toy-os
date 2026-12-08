@@ -1,14 +1,14 @@
 # R640 toy OS
 
 A freestanding Rust hypervisor for a diskless Dell PowerEdge R640. UEFI PXE
-loads one executable containing the monitor and four independently linked
+loads one executable containing the monitor and five independently linked
 x86-64 guests. After exiting boot services, the monitor takes control of the
-boot CPU, enters Intel VMX root mode, and starts all four guests in VMX
-non-root mode at CPL3. Only the monitor runs at ring 0. By default the NIC, kernel, UDP app and HTTP task each run
+boot CPU, enters Intel VMX root mode, and starts all five guests in VMX
+non-root mode at CPL3. Only the monitor runs at ring 0. By default the NIC, kernel, UDP app and both HTTP tasks each run
 on a dedicated physical core on the boot socket. Use `--build-arg SMP=0`
 to time-share one core or `--build-arg SMP=cross` to place the UDP app across a socket boundary
 from the kernel. The monitor selects enabled ACPI processors using CPUID
-topology, excludes SMT siblings, and starts three secondary cores after
+topology, excludes SMT siblings, and starts four secondary cores after
 firmware exit. Each core owns its VMXON region, host stack, GDT, TSS and
 active VMCS. Unsupported placement fails during startup.
 
@@ -16,6 +16,7 @@ active VMCS. Unsupported placement fails during startup.
 |---|---|---|
 | Application | Decide how to answer UDP port 6400 | Receives an opaque request ID, payload length, and four-byte prefix. Returns the ID and four replacement bytes. |
 | HTTP task | Serve `GET /` and `GET /echo/<token>` on TCP port 80 | Receives HTTP bytes and an opaque request ID from the kernel. Its only writable IPC page is the HTTP response page. |
+| Linux HTTP process | Serve HTTP on port 8080 using static musl | Has private code, data and stack. Only the syscall proxy can access its socket IPC pages. |
 | Kernel | Ethernet, ARP, IPv4, ICMP, UDP, and a TCP listener | Owns the TCP connection state and routes application bytes to the corresponding task. |
 | NIC driver | Poll the I350 rings and manage packet buffers | Exclusive use of function zero’s RX/TX queues and one kernel endpoint. The monitor performs register writes. |
 
@@ -52,6 +53,44 @@ the LAN and over WireGuard checked the root body, fresh nonce echoes, a request
 split across two TCP writes, and the 404 and 405 responses. ICMP and the
 existing UDP application passed on the same boot. Run `python3 smoke.py SERVER_IP`
 to repeat the service checks.
+
+## Static Linux executable on port 8080
+
+The Docker build emits `httpd`, a static x86-64 Linux ELF, alongside
+`toy.efi`. The monitor embeds those same ELF bytes. The [server](linux/httpd.rs)
+links to musl startup and POSIX socket functions. It contains no toy IPC code
+or operating-system detection. On x86-64 Linux, run `./httpd` as an ordinary
+user. On either system run `python3 smoke.py SERVER_IP --linux-only`.
+
+The loader maps static ELF load segments with separate code and data rights,
+enters at the ELF entry point and supplies a Linux initial stack with argv,
+empty envp and a small auxiliary vector. Virtualization keeps the task at CPL3.
+With guest SYSCALL disabled, the monitor intercepts invalid-opcode exits,
+recognizes the two syscall bytes only in executable private pages, reads the
+Linux register arguments, and resumes at the next instruction. Other invalid
+instructions retain the normal fault policy.
+
+The [syscall proxy](monitor/linux.rs) copies bounded buffers after checking
+permissions on every private page. It forwards `socket`, `bind`, `listen`,
+`accept`, `read`, `write` and `close` over the existing mailbox transport to
+the [kernel socket service](guest/sockets.rs). The kernel owns the descriptors
+and TCP state. A waiting accept or read yields the Linux vCPU. The monitor
+also supports musl’s `ARCH_SET_FS`, single-thread `set_tid_address`, and process
+exit. Unknown calls return `-ENOSYS`.
+
+This ABI supports the statically linked server built here. It has one IPv4
+stream listener bound to wildcard port 8080 and one accepted connection.
+Reads can return partial data. Writes buffer at most 512 bytes per response
+and flush on close. There is no dynamic loader, filesystem, allocator syscall
+or general Linux process environment.
+
+**Hardware verification.** The 9,272-byte `httpd` with SHA-256
+`44db7f0de42120bfe1afcfb0a232b1ddd75758233dcf4df30a5de36e72d033e5`
+ran on a physical R640 under Linux 6.8 as UID 1000. The exact same file
+was embedded in the dedicated-core EFI image and served port 8080 on that
+machine after PXE boot. Both runs passed the root body, random echo, split
+request, 404 and 405 checks. The toy OS run also passed the native HTTP,
+UDP and ICMP checks.
 
 ## Isolation
 
@@ -126,7 +165,7 @@ Choose an unused IPv4 address reserved for the NIC MAC. This example uses 192.0.
     docker buildx build --build-arg TOY_IPV4=0xc000020a --output type=local,dest=out .
 
 Docker cross-compiles the guests, tests their actual ELF layouts and channel
-permissions, then builds the monitor. The only output is `out/toy.efi`.
+permissions, then builds the monitor. The outputs are `out/toy.efi` and `out/httpd`.
 The default address is 10.0.2.15. Select the EFI image for **only the test
 machine's PXE MAC**. Once the transfer completes, restore the normal PXE selection. The
 system stays in RAM until reset.
@@ -218,14 +257,15 @@ in the monitor. The current device assignment is static at boot.
 
 ### Unsafe Rust audit
 
-At this revision the repository has 43 explicit Rust `unsafe` blocks by source
-location. Of these, 42 are used by the production configuration and one only
+At this revision the repository has 45 explicit Rust `unsafe` blocks by source
+location. Of these, 44 are used by the production configuration and one only
 by the privileged-instruction fault diagnostic. There are no mutable statics.
 This inventory excludes assembly files, linker scripts and
 dependencies.
 
 | Boundary | Blocks | Operations |
 |---|---:|---|
+| Linux executable | 2 | Unprivileged calls to static musl and panic exit |
 | Firmware entry and handoff | 7 | Firmware table and protocol access, boot-service calls, transition to the monitor |
 | Platform discovery and PCI | 9 | Construct ECAM, ACS, BAR and DRHD windows, PCI configuration ports, configuration-table slice, ACPI root acquisition |
 | Firmware ACPI memory | 1 | Make a byte slice after validating the physical range against a firmware descriptor |

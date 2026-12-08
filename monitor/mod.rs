@@ -3,21 +3,22 @@ use super::{channel, fields, interrupt, memory, nic, nic_abi, platform, vmx, vtd
 use channel::Role;
 use core::sync::atomic::Ordering::Relaxed;
 use memory::{Ept, Ram, Table};
-const ROLES: [Role; 4] = [Role::App, Role::Kernel, Role::Nic, Role::Web];
-const IMAGES: [&[u8]; 4] = [
+const ROLES: [Role; 5] = [Role::App, Role::Kernel, Role::Nic, Role::Web, Role::Linux];
+const IMAGES: [&[u8]; 5] = [
     include_bytes!(concat!(env!("GUEST_DIR"), "/app.elf")),
     include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")),
     include_bytes!(concat!(env!("GUEST_DIR"), "/driver.elf")),
     include_bytes!(concat!(env!("GUEST_DIR"), "/web.elf")),
+    include_bytes!(env!("LINUX_HTTPD")),
 ];
-static EPTS: [core::sync::atomic::AtomicU64; 4] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 4];
-static RAM: [Ram; 4] = [const { Ram::new() }; 4];
+static EPTS: [core::sync::atomic::AtomicU64; 5] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 5];
+static RAM: [Ram; 5] = [const { Ram::new() }; 5];
 struct Monitor {
     vmxon: Table,
     tss: vmx::HostTss,
-    cpus: [vmx::Cpu; 4],
-    epts: [Ept; 4],
+    cpus: [vmx::Cpu; 5],
+    epts: [Ept; 5],
     domain: vtd::Domain,
 }
 // Leave room in the former EFI map for page alignment and nested monitor calls.
@@ -28,8 +29,8 @@ pub fn run() -> ! {
     let mut monitor = Monitor {
         vmxon: Table::empty(),
         tss: vmx::HostTss::new(),
-        cpus: [const { vmx::Cpu::new() }; 4],
-        epts: [const { Ept::new() }; 4],
+        cpus: [const { vmx::Cpu::new() }; 5],
+        epts: [const { Ept::new() }; 5],
         domain: vtd::Domain::new(),
     };
     monitor.start();
@@ -54,7 +55,7 @@ impl Monitor {
                 core::sync::atomic::Ordering::Release,
             );
             if !crate::smp::enabled() || role == Role::Nic {
-                self.cpus[i].init(&hw, self.epts[i].pointer())?;
+                self.cpus[i].init(&hw, self.epts[i].pointer(), RAM[i].start(role))?;
             }
         }
         self.domain.install(
@@ -67,6 +68,7 @@ impl Monitor {
             crate::smp::launch(1)?;
             crate::smp::launch(2)?;
             crate::smp::launch(3)?;
+            crate::smp::launch(4)?;
         }
         platform::command(true);
         let mut device = nic::Device::open(bar)?;
@@ -86,7 +88,26 @@ impl Monitor {
 }
 
 fn step(cpu: &mut vmx::Cpu, role: Role, device: Option<&mut nic::Device>) -> Option<()> {
+    let ram = &RAM[4];
+    if role == Role::Linux && !cpu.linux.ready(ram, &mut cpu.regs.gpr[0]) {
+        return Some(());
+    }
     let (reason, ring3) = cpu.run()?;
+    if role == Role::Linux
+        && ring3
+        && reason == 0
+        && vmx::read(fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0306
+    {
+        let rip = usize::try_from(vmx::read(fields::GUEST_RIP)?).ok()?;
+        if ram.is_syscall(rip) {
+            let next = rip.checked_add(2)? as u64;
+            cpu.regs.gpr[2] = next; // RCX and R11 are clobbered by Linux SYSCALL.
+            cpu.regs.gpr[10] = vmx::read(fields::GUEST_RFLAGS)?;
+            vmx::resume_syscall(next)?;
+            cpu.alive = cpu.linux.call(ram, &mut cpu.regs.gpr)?;
+            return Some(());
+        }
+    }
     const CPUID_EXIT: u64 = 10;
     if ring3 && reason == CPUID_EXIT && role == Role::Nic && cpu.regs.gpr[0] as u32 == nic_abi::LEAF
     {
@@ -128,7 +149,7 @@ fn step(cpu: &mut vmx::Cpu, role: Role, device: Option<&mut nic::Device>) -> Opt
     Some(())
 }
 pub fn ap(index: usize) -> ! {
-    let i = [1, 0, 3][index - 1]; // APs run kernel, UDP app, HTTP task respectively.
+    let i = [1, 0, 3, 4][index - 1]; // APs run the kernel, UDP app, native HTTP task, and Linux process.
     let gdt = crate::cpu::GDT_START.map(core::sync::atomic::AtomicU64::new);
     crate::cpu::load_gdt(&gdt);
     let mut vmxon = Table::empty();
@@ -136,7 +157,11 @@ pub fn ap(index: usize) -> ! {
     let mut cpu = vmx::Cpu::new();
     if let Some(hw) = vmx::Hardware::enable(&mut vmxon, &mut tss, &gdt) {
         if cpu
-            .init(&hw, EPTS[i].load(core::sync::atomic::Ordering::Acquire))
+            .init(
+                &hw,
+                EPTS[i].load(core::sync::atomic::Ordering::Acquire),
+                RAM[i].start(ROLES[i]),
+            )
             .is_some()
         {
             crate::smp::ready(index);

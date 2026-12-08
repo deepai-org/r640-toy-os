@@ -7,7 +7,8 @@ use crate::link::{
 // Fixed Ethernet, IPv4 and UDP headers, as validated by net::reply.
 const UDP_DATA: usize = 14 + 20 + 8;
 pub fn run() -> ! {
-    let mut tcp = crate::tcp::Server::new();
+    let mut tcp = crate::tcp::Server::new(80);
+    let mut sockets = crate::sockets::Sockets::new();
     let mut web = Link::web();
     let mut driver = Link::first();
     let mut app = Link::second();
@@ -19,7 +20,10 @@ pub fn run() -> ! {
     loop {
         if let Some(message) = driver.receive() {
             if let Some((mac, data)) = message.split_first_chunk::<MAC_BYTES>() {
-                if let Some(n) = tcp.receive(data, mac, &mut frame) {
+                if let Some(n) = tcp
+                    .receive(data, mac, &mut frame)
+                    .or_else(|| sockets.receive(data, mac, &mut frame))
+                {
                     if n != 0 {
                         driver.send(&frame[..n]);
                     }
@@ -57,6 +61,9 @@ pub fn run() -> ! {
                     }
                 }
             }
+        }
+        if let Some(n) = sockets.poll(&mut frame) {
+            driver.send(&frame[..n]);
         }
         if let Some(n) = tcp.poll(&mut web, &mut frame) {
             driver.send(&frame[..n]);

@@ -15,12 +15,12 @@ SECTIONS {
     .bss (NOLOAD) : { *(.bss .bss.* COMMON) } :data
     ASSERT(. <= 0x160000, "guest private image overlaps IPC mailboxes")
     .ipc 0x160000 (NOLOAD) : {
-        KEEP(*(.ipc.rx)) KEEP(*(.ipc.tx)) KEEP(*(.ipc.request)) KEEP(*(.ipc.response)) KEEP(*(.ipc.web_request)) KEEP(*(.ipc.web_response))
+        KEEP(*(.ipc.rx)) KEEP(*(.ipc.tx)) KEEP(*(.ipc.request)) KEEP(*(.ipc.response)) KEEP(*(.ipc.web_request)) KEEP(*(.ipc.web_response)) KEEP(*(.ipc.socket_call)) KEEP(*(.ipc.socket_return))
     } :NONE
     ASSERT(RX_PAGE == 0x160000 && TX_PAGE == 0x161000 &&
            REQUEST_PAGE == 0x162000 && RESPONSE_PAGE == 0x163000 &&
-           WEB_REQUEST == 0x164000 && WEB_RESPONSE == 0x165000 && SIZEOF(.ipc) == 0x6000, "IPC page layout mismatch")
-    .report 0x166000 (NOLOAD) : { KEEP(*(.ipc.report)) } :NONE
+           WEB_REQUEST == 0x164000 && WEB_RESPONSE == 0x165000 && SOCKET_CALL == 0x166000 && SOCKET_RETURN == 0x167000 && SIZEOF(.ipc) == 0x8000, "IPC page layout mismatch")
+    .report 0x168000 (NOLOAD) : { KEEP(*(.ipc.report)) } :NONE
     . = 0x180000;
     .dma (NOLOAD) : { *(.dma.rx_ring) rx_ring_end = .; *(.dma.tx_ring) tx_ring_end = .;
         . = ALIGN(4096); rx_start = .; *(.dma.rx)

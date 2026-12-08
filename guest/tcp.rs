@@ -8,7 +8,7 @@ use crate::net::{checksum, ADDRESS};
 const IP: usize = 14;
 const TCP: usize = IP + 20;
 const DATA: usize = TCP + 20;
-const PORT: u16 = 80;
+
 const FIN: u8 = 1;
 const SYN: u8 = 2;
 const RST: u8 = 4;
@@ -44,6 +44,8 @@ enum Phase {
 // HTTP bytes are the only network input delivered to the web task.
 pub struct Server {
     phase: Phase,
+    local_port: u16,
+    eof: bool,
     local_mac: [u8; 6],
     peer_mac: [u8; 6],
     peer_ip: [u8; 4],
@@ -56,9 +58,11 @@ pub struct Server {
     used: usize,
 }
 impl Server {
-    pub fn new() -> Self {
+    pub fn new(local_port: u16) -> Self {
         Self {
             phase: Phase::Idle,
+            local_port,
+            eof: false,
             local_mac: [0; 6],
             peer_mac: [0; 6],
             peer_ip: [0; 4],
@@ -87,7 +91,7 @@ impl Server {
         let sum = checksum(&p[IP..TCP]);
         p[IP + 10..IP + 12].copy_from_slice(&sum.to_be_bytes());
         let t = &mut p[TCP..];
-        t[..2].copy_from_slice(&PORT.to_be_bytes());
+        t[..2].copy_from_slice(&self.local_port.to_be_bytes());
         t[2..4].copy_from_slice(&self.port.to_be_bytes());
         t[4..8].copy_from_slice(&sequence.to_be_bytes());
         t[8..12].copy_from_slice(&self.rx.to_be_bytes());
@@ -120,7 +124,7 @@ impl Server {
             return None;
         }
         let t = p.get(TCP..IP + usize::from(word(p, IP + 2)))?;
-        if t.len() < 20 || word(t, 2) != PORT {
+        if t.len() < 20 || word(t, 2) != self.local_port {
             return None;
         }
         let hdr = usize::from(t[12] >> 4) * 4;
@@ -143,6 +147,7 @@ impl Server {
                 self.initial_rx = sequence;
                 self.rx = sequence.wrapping_add(1);
                 self.used = 0;
+                self.eof = false;
                 self.message[..TOKEN_BYTES].copy_from_slice(&self.token.to_le_bytes());
                 self.local_mac = *mac;
                 self.peer_mac.copy_from_slice(&p[6..12]);
@@ -207,6 +212,10 @@ impl Server {
         self.rx = self
             .rx
             .wrapping_add(bytes.len() as u32 + u32::from(flags & FIN != 0));
+        if self.local_port == 8080 {
+            self.eof |= flags & FIN != 0;
+            return self.emit(out, self.tx, ACK, &[]);
+        }
         if self.message[TOKEN_BYTES..TOKEN_BYTES + self.used]
             .windows(4)
             .any(|s| s == b"\r\n\r\n")
@@ -221,6 +230,28 @@ impl Server {
             return self.emit(out, self.tx, RST | ACK, &[]);
         }
         self.emit(out, self.tx, ACK, &[])
+    }
+    pub fn stream_id(&self) -> Option<u64> {
+        (self.phase == Phase::Reading).then_some(self.token)
+    }
+    pub fn stream_read(&mut self, out: &mut [u8]) -> Option<usize> {
+        if self.used == 0 && !self.eof && !out.is_empty() {
+            return None;
+        }
+        let n = out.len().min(self.used);
+        out[..n].copy_from_slice(&self.message[TOKEN_BYTES..TOKEN_BYTES + n]);
+        self.message
+            .copy_within(TOKEN_BYTES + n..TOKEN_BYTES + self.used, TOKEN_BYTES);
+        self.used -= n;
+        Some(n)
+    }
+    pub fn stream_close(&mut self, body: &[u8], out: &mut [u8]) -> Option<usize> {
+        self.message
+            .get_mut(TOKEN_BYTES..TOKEN_BYTES + body.len())?
+            .copy_from_slice(body);
+        self.used = body.len();
+        self.phase = Phase::Closing;
+        self.response(out)
     }
     pub fn poll(&mut self, web: &mut Link, out: &mut [u8]) -> Option<usize> {
         if self.phase == Phase::Dispatch && web.send(&self.message[..TOKEN_BYTES + self.used]) {

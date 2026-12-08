@@ -7,15 +7,15 @@ import socket
 import subprocess
 
 
-def check_http(address):
+def check_http(address, port=80, root=b"Hello from the R640 userspace HTTP task.\n"):
     nonce = secrets.token_hex(16)
     for method, path, status, body in [
-        ("GET", "/", 200, b"Hello from the R640 userspace HTTP task.\n"),
+        ("GET", "/", 200, root),
         ("GET", "/echo/" + nonce, 200, nonce.encode()),
         ("GET", "/missing", 404, b"Not found\n"),
         ("POST", "/", 405, b"GET only\n"),
     ]:
-        client = http.client.HTTPConnection(str(address), 80, timeout=5)
+        client = http.client.HTTPConnection(str(address), port, timeout=5)
         try:
             client.request(method, path)
             response = client.getresponse()
@@ -24,7 +24,7 @@ def check_http(address):
         finally:
             client.close()
     # Keep the header incomplete long enough to exercise TCP reassembly.
-    with socket.create_connection((str(address), 80), timeout=5) as sock:
+    with socket.create_connection((str(address), port), timeout=5) as sock:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.sendall(f"GET /echo/{nonce} HTTP/1.1\r\nHost: test\r\n".encode())
         sock.settimeout(0.2)
@@ -96,7 +96,12 @@ if __name__ == "__main__":
     diagnostics = parser.add_mutually_exclusive_group()
     diagnostics.add_argument("--ept-test", action="store_true", help="verify the hardware EPT write denial")
     diagnostics.add_argument("--fault-test", action="store_true", help="fault the application in a diagnostic image")
+    parser.add_argument("--linux-only", action="store_true", help="probe the static Linux server on port 8080 only")
     args = parser.parse_args()
+    if args.linux_only:
+        check_http(args.server, 8080, b"Hello from the static Linux HTTP server.\n")
+        raise SystemExit(0)
     check(args.server, args.fault_test, args.ept_test)
     check_http(args.server)
+    check_http(args.server, 8080, b"Hello from the static Linux HTTP server.\n")
     print("ICMP, UDP ping/pong, 67 fresh nonce echoes and invalid-prefix rejection passed")

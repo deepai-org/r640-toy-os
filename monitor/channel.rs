@@ -10,7 +10,7 @@ use core::sync::atomic::{
 pub const BASE: usize = 0x160000;
 // Diagnostic builds use a reserved byte of the request page as a harmless canary.
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
-pub const TEST_REPORT: usize = BASE + 6 * 4096;
+pub const TEST_REPORT: usize = BASE + 8 * 4096;
 pub const MAC_BYTES: usize = 6;
 const ETHERNET_HEADER: usize = 2 * MAC_BYTES + 2;
 pub const FRAME_CAPACITY: usize = 2048;
@@ -29,6 +29,7 @@ pub enum Role {
     Kernel,
     Nic,
     Web,
+    Linux,
 }
 #[derive(Clone, Copy)]
 pub enum Direction {
@@ -38,15 +39,19 @@ pub enum Direction {
     Response,
     WebRequest,
     WebResponse,
+    SocketCall,
+    SocketReturn,
 }
 impl Direction {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Rx,
         Self::Tx,
         Self::Request,
         Self::Response,
         Self::WebRequest,
         Self::WebResponse,
+        Self::SocketCall,
+        Self::SocketReturn,
     ];
     pub const fn address(self) -> usize {
         BASE + self as usize * 4096
@@ -57,6 +62,8 @@ impl Direction {
             Self::Tx | Self::Request | Self::WebRequest => Role::Kernel,
             Self::Response => Role::App,
             Self::WebResponse => Role::Web,
+            Self::SocketCall => Role::Linux,
+            Self::SocketReturn => Role::Kernel,
         }
     }
     pub const fn reverse(self) -> Self {
@@ -67,12 +74,16 @@ impl Direction {
             Self::Response => Self::Request,
             Self::WebRequest => Self::WebResponse,
             Self::WebResponse => Self::WebRequest,
+            Self::SocketCall => Self::SocketReturn,
+            Self::SocketReturn => Self::SocketCall,
         }
     }
     fn permits(self, size: usize) -> bool {
         match self {
             Self::Rx => ((MAC_BYTES + ETHERNET_HEADER)..=MAX_FRAME).contains(&size),
             Self::Tx => (ETHERNET_HEADER..=FRAME_CAPACITY).contains(&size),
+            Self::SocketCall => (32..=32 + WEB_LIMIT).contains(&size),
+            Self::SocketReturn => (8..=8 + WEB_LIMIT).contains(&size),
             Self::Request => size == REQUEST_BYTES,
             Self::Response => size == RESPONSE_BYTES,
             Self::WebRequest | Self::WebResponse => {

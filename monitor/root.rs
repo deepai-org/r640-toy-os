@@ -3,11 +3,13 @@ mod acpi;
 mod channel;
 mod fields;
 mod interrupt;
+mod linux;
 mod memory;
 mod nic;
 mod nic_abi;
 mod pcie;
 pub mod platform;
+mod socket_abi;
 mod vmx;
 mod vtd;
 

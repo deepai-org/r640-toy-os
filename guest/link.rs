@@ -25,6 +25,12 @@ pub static WEB_REQUEST: Page = Page::empty();
 #[link_section = ".ipc.web_response"]
 #[no_mangle]
 pub static WEB_RESPONSE: Page = Page::empty();
+#[link_section = ".ipc.socket_call"]
+#[no_mangle]
+pub static SOCKET_CALL: Page = Page::empty();
+#[link_section = ".ipc.socket_return"]
+#[no_mangle]
+pub static SOCKET_RETURN: Page = Page::empty();
 #[cfg(all(role = "kernel", app_fault_test))]
 #[link_section = ".ipc.report"]
 #[no_mangle]
@@ -43,6 +49,8 @@ impl Link {
             Direction::Response => &RESPONSE_PAGE,
             Direction::WebRequest => &WEB_REQUEST,
             Direction::WebResponse => &WEB_RESPONSE,
+            Direction::SocketCall => &SOCKET_CALL,
+            Direction::SocketReturn => &SOCKET_RETURN,
         };
         Self {
             endpoint: Endpoint {
@@ -63,6 +71,10 @@ impl Link {
         #[cfg(role = "driver")]
         let dir = Direction::Rx;
         Self::open(dir)
+    }
+    #[cfg(role = "kernel")]
+    pub fn sockets() -> Self {
+        Self::open(Direction::SocketReturn)
     }
     #[cfg(role = "kernel")]
     pub fn web() -> Self {

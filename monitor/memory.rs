@@ -1,22 +1,38 @@
 #![forbid(unsafe_code)]
 // Each guest owns its RAM. Only endpoint pages alias between guest EPTs.
 use super::channel::Role;
-use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 pub const PAGE: usize = 4096;
 pub const ENTRY: usize = 0x10_0000;
 use super::channel::{Direction, Page as Mailbox};
-static MAILBOXES: [Mailbox; 6] = [const { Mailbox::empty() }; 6];
+static MAILBOXES: [Mailbox; 8] = [const { Mailbox::empty() }; 8];
 pub const DMA: usize = 0x18_0000;
 pub const STACK_TOP: usize = 0x20_0000;
 pub const GDT: usize = 0x4000;
 pub const TSS: usize = 0x5000;
 
-#[repr(align(4096))]
-pub struct Ram([AtomicU8; STACK_TOP]);
+#[repr(C, align(4096))]
+pub struct Ram(
+    [AtomicU8; STACK_TOP],
+    [AtomicU8; STACK_TOP / PAGE],
+    AtomicUsize,
+);
+const LINUX_SP: usize = STACK_TOP - 256;
+pub fn socket_endpoint() -> super::channel::Endpoint<'static> {
+    super::channel::Endpoint {
+        outbound: Direction::SocketCall,
+        own: &MAILBOXES[Direction::SocketCall as usize],
+        peer: &MAILBOXES[Direction::SocketReturn as usize],
+    }
+}
 impl Ram {
     pub const fn new() -> Self {
-        Self([const { AtomicU8::new(0) }; STACK_TOP])
+        Self(
+            [const { AtomicU8::new(0) }; STACK_TOP],
+            [const { AtomicU8::new(0) }; STACK_TOP / PAGE],
+            AtomicUsize::new(0),
+        )
     }
     pub fn physical(&self, guest: usize) -> u64 {
         &self.0[guest] as *const AtomicU8 as u64
@@ -26,7 +42,32 @@ impl Ram {
             slot.store(*b, Relaxed);
         }
     }
-    #[cfg(test)]
+    pub fn start(&self, role: Role) -> (u64, u64) {
+        if role == Role::Linux {
+            (self.2.load(Relaxed) as u64, LINUX_SP as u64)
+        } else {
+            (ENTRY as u64, (STACK_TOP - 8) as u64)
+        }
+    }
+    pub fn user_range(&self, addr: usize, size: usize, write: bool) -> bool {
+        self.permitted(addr, size, if write { WRITE } else { READ })
+    }
+    fn permitted(&self, addr: usize, len: usize, perm: u64) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = addr.checked_add(len - 1) else {
+            return false;
+        };
+        addr >= ENTRY
+            && end < STACK_TOP
+            && (addr / PAGE..=end / PAGE).all(|p| self.1[p].load(Relaxed) & perm as u8 != 0)
+    }
+    pub fn is_syscall(&self, rip: usize) -> bool {
+        self.permitted(rip, 2, EXEC)
+            && self.0[rip].load(Relaxed) == 0x0f
+            && self.0[rip + 1].load(Relaxed) == 0x05
+    }
     pub fn read(&self, addr: usize, dst: &mut [u8]) {
         for (b, slot) in dst.iter_mut().zip(&self.0[addr..]) {
             *b = slot.load(Relaxed);
@@ -80,6 +121,7 @@ impl Ept {
                 return None;
             }
             *slot = ram.physical(page) | WB | perms;
+            ram.1[page / PAGE].store(perms as u8, Relaxed);
         }
         Some(())
     }
@@ -117,7 +159,8 @@ impl Ept {
         self.map(ram, STACK_TOP - 32 * 1024, STACK_TOP, READ | WRITE)?;
         if elf.get(..7)? != b"\x7fELF\x02\x01\x01"
             || u16_at(elf, 18)? != 62
-            || u64_at(elf, 24)? != ENTRY as u64
+            || u16_at(elf, 16)? != 2
+            || (role != Role::Linux && u64_at(elf, 24)? != ENTRY as u64)
         {
             return None;
         }
@@ -126,8 +169,12 @@ impl Ept {
             return None;
         }
         let mut dma_len = 0;
+        let mut phdr_address = None;
         for i in 0..usize::from(u16_at(elf, 56)?) {
             let h = elf.get(ph.checked_add(i * 56)?..)?.get(..56)?;
+            if matches!(u32_at(h, 0)?, 2 | 3) {
+                return None;
+            } // no dynamic loader
             if u32_at(h, 0)? != 1 {
                 continue;
             }
@@ -154,13 +201,66 @@ impl Ept {
             } else if addr < ENTRY || end > super::channel::BASE {
                 return None;
             }
-            self.map(ram, addr, end, perms)?;
+            let page = addr & !(PAGE - 1);
+            if role == Role::Linux {
+                if addr % PAGE != file % PAGE {
+                    return None;
+                }
+                let headers_end = ph.checked_add(usize::from(u16_at(elf, 56)?) * 56)?;
+                if file <= ph && headers_end <= file.checked_add(size)? {
+                    phdr_address = Some(addr + (ph - file));
+                }
+            } else if page != addr {
+                return None;
+            }
+            self.map(ram, page, end, perms)?;
             ram.write(addr, elf.get(file..file.checked_add(size)?)?);
         }
-        if self.ram.0[ENTRY / PAGE] & EXEC == 0 || (role == Role::Nic) != (dma_len > 0) {
+        let entry = usize::try_from(u64_at(elf, 24)?).ok()?;
+        if role == Role::Linux {
+            // Linux process entry: argc, argv, envp, then (tag,value) auxv pairs.
+            let name = STACK_TOP - 16;
+            ram.write(name, b"httpd\0");
+            for (i, value) in [
+                1,
+                name,
+                0,
+                0,
+                3,
+                phdr_address?,
+                4,
+                56,
+                5,
+                usize::from(u16_at(elf, 56)?),
+                6,
+                PAGE,
+                9,
+                entry,
+                11,
+                65534,
+                12,
+                65534,
+                13,
+                65534,
+                14,
+                65534,
+                0,
+                0,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                ram.word(LINUX_SP + 8 * i, value as u64);
+            }
+            ram.2.store(entry, Relaxed);
+        }
+        if !ram.permitted(entry, 1, EXEC) || (role == Role::Nic) != (dma_len > 0) {
             return None;
         }
         for direction in Direction::ALL {
+            if role == Role::Linux {
+                continue;
+            } // The syscall proxy alone accesses its endpoint.
             let perms = if role == direction.owner() {
                 READ | WRITE
             } else if role == direction.reverse().owner() {
