@@ -15,9 +15,10 @@ fetch nginx "$raw/jirutka/nginx-binaries/0d3ae6d7a521371a0da2cb08ef7fa8c70825c0e
 fetch redis-server "$gh/phlummox-dev/redis-static-binaries/releases/download/6.2.5.0/redis-server" f8514c1ec1aa7522dcc06e978385ab155872fb4fe264f3cefa2392d516c86a66
 fetch sqlite3.upx "$gh/CompuRoot/static-sqlite3/releases/download/3.46.1_01/sqlite3" 1b924069810732113d5fce16c75e75c04ce0f744bf9e35b986f4f68770170bd7
 static="$raw/ryanwoodsmall/static-binaries/668bee8770bb49622eaf121edfdb37e4b81edfdc/x86_64"
+fetch curl "$static/curl" 8005d926cb1330c52065f223cb2f857aac8860dcf240e1a383e5c56a6e6e0d8a
 fetch bash "$static/bash" 06151fdb74a7709dab7fba82991206f3824b1d01fb89e3599605f3a1186cd06b
 fetch dropbearmulti "$static/dropbearmulti" 481745ad4ef1abd8002282c285409d631b6f081b9192a635e1326e13d47ef798
 upx -d "$tmp/sqlite3.upx" -o "$tmp/sqlite3"
-for name in nginx redis-server sqlite3 bash dropbearmulti; do
+for name in nginx redis-server sqlite3 bash dropbearmulti curl; do
     install -m 755 "$tmp/$name" "$out/$name"
 done

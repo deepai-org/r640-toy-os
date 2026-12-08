@@ -216,6 +216,7 @@ impl Process {
         };
         // Normalize older x86-64 pathname syscalls used by static musl.
         let (nr, a, b, c, stat_flags) = match nr {
+            22 => (PIPE2, a, 0, 0, 0),
             2 => (OPENAT, -100i64 as u64, a, b, 0),
             READLINK | MKDIR => (nr, 0, a, 0, 0),
             4 => (NEWFSTATAT, -100i64 as u64, a, b, 0),
@@ -789,7 +790,7 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 51 | 63 | 83 | 89 | 228 | 257 | 262 | 293 => {
+                        2 | 4 | 5 | 22 | 51 | 63 | 83 | 89 | 228 | 257 | 262 | 293 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
                         16 => assert!(alive && regs[0] as i64 == -25),
