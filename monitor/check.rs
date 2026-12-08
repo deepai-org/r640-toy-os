@@ -220,7 +220,23 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert_eq!(entry(0x6000 + addr / PAGE * 8) & !4095, (addr + memory::LINUX_END) as u64);
                 assert!(ram.map_file(loader, 0, addr, PAGE, 7, true).is_err());
                 assert!(ram.map_file(loader, 0, values[9] as usize & !(PAGE - 1), PAGE, 3, true).is_err());
+                let alias = addr + memory::LINUX_END;
+                assert_eq!((ept.permissions(addr), ept.permissions(alias)), (1, 5));
+                assert_eq!(ept.permissions(alias - PAGE), 0);
+                assert!(ram.change_anonymous(addr, PAGE, Some(5)).is_err());
+                assert!(ram.discard(addr, PAGE).is_err());
+                ram.change_anonymous(addr, PAGE, Some(3)).unwrap();
+                assert_eq!((ept.permissions(addr), ept.permissions(alias)), (3, 0));
+                assert!(ram.user_range(addr, 1, true) && ram.write(addr, &[0x42]));
+                ram.change_anonymous(addr, PAGE, Some(1)).unwrap();
+                assert_eq!(entry(0x6000 + addr / PAGE * 8) & !4095, addr as u64);
+                assert_eq!(ept.permissions(alias), 0);
+                assert!(!ram.user_range(addr, 1, true));
+                assert_eq!(ram.map_file(loader, PAGE, addr, PAGE, 5, true), Ok(addr));
+                assert!(ram.read(addr, &mut first));
+                assert_eq!(first, loader[PAGE..PAGE + 8]);
                 ram.change_anonymous(addr, PAGE, None).unwrap();
+                assert_eq!(ept.permissions(alias), 0);
             }
             let floor = RAM[i].program_break(0);
             assert!(!RAM[i].user_range(floor, 1, true));

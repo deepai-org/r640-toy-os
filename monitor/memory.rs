@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // Each guest owns its RAM. Only endpoint pages alias between guest EPTs.
 use super::{channel::Role, jit};
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 pub mod workload { include!(env!("WORKLOAD_FILES")); }
 pub const PAGE: usize = 4096;
@@ -34,11 +34,50 @@ const USER_PTE: u64 = 0x67; // present, writable, user, accessed, dirty
 const STAGING_PTE: u64 = USER_PTE | (1 << 9); // software-owned marker
 
 const _: () = assert!(0x6000 + (LINUX_END / STACK_TOP) * PAGE <= JIT_PT);
+const FILE_BANKS: usize = if workload::FILES.is_empty() { 0 } else { LINUX_END / STACK_TOP };
+const _: () = assert!(!NODE || LINUX_END / STACK_TOP + FILE_BANKS <= jit::BASE / STACK_TOP);
+
+#[repr(C, align(4096))]
+struct LeafTable([AtomicU64; 512]);
+impl LeafTable {
+    const fn empty() -> Self { Self([const { AtomicU64::new(0) }; 512]) }
+}
+
+// Only the heap banks of an interpreted process use these EPT leaves.
+struct FileViews {
+    data: [LeafTable; FILE_BANKS],
+    exec: [LeafTable; FILE_BANKS],
+    active: AtomicBool,
+}
+impl FileViews {
+    const fn new() -> Self {
+        Self {
+            data: [const { LeafTable::empty() }; FILE_BANKS],
+            exec: [const { LeafTable::empty() }; FILE_BANKS],
+            active: AtomicBool::new(false),
+        }
+    }
+
+    fn protect(&self, page: usize, physical: u64, execute: bool) {
+        let bank = page / STACK_TOP;
+        let slot = page % STACK_TOP / PAGE;
+        let data = &self.data[bank].0[slot];
+        let exec = &self.exec[bank].0[slot];
+        if execute {
+            data.store(physical | WB | READ, Relaxed);
+            exec.store(physical | WB | READ | EXEC, Relaxed);
+        } else {
+            exec.store(0, Relaxed);
+            data.store(physical | WB | READ | WRITE, Relaxed);
+        }
+    }
+}
 #[repr(C, align(4096))]
 pub struct LinuxPages(
     [AtomicU8; LINUX_END - HIGH_BASE],
     [AtomicU8; JIT_BYTES],
     AtomicUsize,
+    FileViews,
 );
 impl LinuxPages {
     pub const fn new() -> Self {
@@ -46,6 +85,7 @@ impl LinuxPages {
             [const { AtomicU8::new(0) }; LINUX_END - HIGH_BASE],
             [const { AtomicU8::new(0) }; JIT_BYTES],
             AtomicUsize::new(0),
+            FileViews::new(),
         )
     }
 }
@@ -242,6 +282,18 @@ impl Ram {
         self.5.store(requested, Relaxed);
         requested
     }
+    fn file_views(&self) -> Option<&'static FileViews> {
+        self.3.map(|high| &high.3).filter(|v| v.active.load(Relaxed))
+    }
+
+    pub fn has_file_views(&self) -> bool { self.file_views().is_some() }
+
+    fn revoke_file_exec(&self, page: usize) {
+        if let (Some(views), Some(physical)) = (self.file_views(), self.physical(page)) {
+            views.protect(page, physical, false);
+        }
+    }
+
     fn anon_protection(&self, page: usize, prot: u8) {
         let pte = match prot {
             0 => 0,
@@ -269,6 +321,7 @@ impl Ram {
         [self.4.load(Relaxed), floor, free, largest]
     }
     pub fn map_anonymous(&self, len: usize, prot: u8) -> Result<usize, i32> {
+        if !matches!(prot, 0 | 1 | 3) { return Err(22); }
         let floor = self.5.load(Relaxed).next_multiple_of(PAGE);
         let size = len
             .checked_next_multiple_of(PAGE)
@@ -297,12 +350,17 @@ impl Ram {
         Err(12)
     }
     pub fn map_file(&self, data: &[u8], offset: usize, addr: usize, len: usize, prot: u8, fixed: bool) -> Result<usize, i32> {
-        if workload::FILES.is_empty() || !matches!(prot, 1 | 3 | 5) || offset % PAGE != 0 || offset >= data.len() { return Err(22); }
+        if !self.has_file_views() || !matches!(prot, 1 | 3 | 5) || offset % PAGE != 0 || offset >= data.len() { return Err(22); }
         let dest = if fixed { self.replace_anonymous(addr, len, 0)? } else { self.map_anonymous(len, 0)? };
         let size = len.checked_next_multiple_of(PAGE).ok_or(22)?;
         let source = &data[offset..];
         self.write(dest, &source[..source.len().min(size)]);
-        for page in (dest..dest + size).step_by(PAGE) { self.anon_protection(page, prot); }
+        for page in (dest..dest + size).step_by(PAGE) {
+            if prot == 5 {
+                self.file_views().ok_or(22)?.protect(page, self.physical(page).ok_or(12)?, true);
+            }
+            self.anon_protection(page, prot);
+        }
         Ok(dest)
     }
     // Linux MADV_DONTNEED on private anonymous pages discards their contents.
@@ -339,7 +397,7 @@ impl Ram {
             || end > self.limit()
             || !(addr..end)
                 .step_by(PAGE)
-                .all(|p| self.1[p / PAGE].load(Relaxed) & ANONYMOUS != 0)
+                .all(|p| self.1[p / PAGE].load(Relaxed) & (ANONYMOUS | EXEC as u8) == ANONYMOUS)
         {
             return Err(12);
         }
@@ -360,6 +418,7 @@ impl Ram {
         Ok(addr)
     }
     fn update_anonymous(&self, addr: usize, len: usize, prot: Option<u8>, zero: bool) -> Result<(), i32> {
+        if !matches!(prot, None | Some(0 | 1 | 3)) { return Err(22); }
         if addr % PAGE != 0 || len == 0 {
             return Err(22);
         }
@@ -377,6 +436,7 @@ impl Ram {
         {
             return Err(12);
         }
+        for page in pages.clone() { self.revoke_file_exec(page); }
         if zero {
             for byte in self.bytes(addr, end - addr).ok_or(12)? {
                 byte.store(0, Relaxed);
@@ -487,7 +547,8 @@ pub struct Ept {
     pointers: Table,
     low_directory: Table,
     ram: [Table; LINUX_END / STACK_TOP],
-    file_exec: [Table; if workload::FILES.is_empty() { 0 } else { LINUX_END / STACK_TOP }],
+    #[cfg(test)]
+    views: Option<&'static FileViews>,
     code: [Table; if NODE { 2 } else { 0 }],
 }
 const ANONYMOUS: u8 = 8; // Software ownership bit, never copied into an EPT entry.
@@ -502,7 +563,8 @@ impl Ept {
             pointers: Table::empty(),
             low_directory: Table::empty(),
             ram: [const { Table::empty() }; LINUX_END / STACK_TOP],
-            file_exec: [const { Table::empty() }; if workload::FILES.is_empty() { 0 } else { LINUX_END / STACK_TOP }],
+            #[cfg(test)]
+            views: None,
             code: [const { Table::empty() }; if NODE { 2 } else { 0 }],
         }
     }
@@ -690,12 +752,19 @@ impl Ept {
                 if heap < ram.limit() {
                     self.map(ram, heap, ram.limit(), READ | WRITE)?;
                     if interpreter.is_some() {
-                        for page in (heap..ram.limit()).step_by(PAGE) {
-                            let bank = page / STACK_TOP;
-                            let table = self.file_exec.get_mut(bank)?;
-                            self.low_directory.0[LINUX_END / STACK_TOP + bank] = table.addr() | 7;
-                            table.0[(page % STACK_TOP) / PAGE] = ram.physical(page)? | WB | READ | EXEC;
+                        let views = &ram.3?.3;
+                        for bank in heap / STACK_TOP..ram.limit() / STACK_TOP {
+                            let data = views.data.get(bank)?;
+                            let exec = views.exec.get(bank)?;
+                            for (leaf, &initial) in data.0.iter().zip(&self.ram[bank].0) {
+                                leaf.store(initial, Relaxed);
+                            }
+                            self.low_directory.0[bank] = data.0.as_ptr() as u64 | 7;
+                            self.low_directory.0[LINUX_END / STACK_TOP + bank] = exec.0.as_ptr() as u64 | 7;
                         }
+                        views.active.store(true, Relaxed);
+                        #[cfg(test)]
+                        { self.views = Some(views); }
                     }
                     for page in (heap..ram.limit()).step_by(PAGE) {
                         ram.word(0x6000 + page / PAGE * 8, 0);
@@ -941,6 +1010,16 @@ impl Ept {
         Some((leaf & !(PAGE as u64 - 1), leaf & 7))
     }
     pub fn permissions(&self, gpa: usize) -> u64 {
+        if let Some(views) = self.views {
+            let bank = gpa / STACK_TOP;
+            let tables = if gpa < LINUX_END { &views.data } else { &views.exec };
+            let slot = (gpa % LINUX_END) / STACK_TOP;
+            if let Some(table) = tables.get(slot) {
+                if self.low_directory.0.get(bank) == Some(&(table.0.as_ptr() as u64 | 7)) {
+                    return table.0[gpa % STACK_TOP / PAGE].load(Relaxed) & 7;
+                }
+            }
+        }
         if gpa < LINUX_END {
             self.ram[gpa / STACK_TOP].0[gpa % STACK_TOP / PAGE] & 7
         } else {

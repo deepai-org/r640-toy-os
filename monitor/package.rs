@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use super::memory::{workload::FILES, Ram};
 use super::socket_abi::{CLOSE, NEWFSTATAT, OPENAT, PREAD, READ, STAT_BYTES};
-use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicUsize, Ordering::{Acquire, AcqRel, Relaxed, Release}};
 
 // This range sits between the sibling filesystem and epoll descriptor ranges.
 const FIRST: usize = 24;
@@ -15,6 +15,17 @@ impl Descriptors {
             files: [const { AtomicUsize::new(0) }; 8],
             offsets: [const { AtomicUsize::new(0) }; 8],
         }
+    }
+
+    fn open(&self, index: usize) -> Result<usize, i32> {
+        // Reserve before initializing the cursor. Readers cannot resolve the
+        // reserved sentinel to a package entry.
+        let i = self.files.iter().position(|fd|
+            fd.compare_exchange(0, usize::MAX, AcqRel, Relaxed).is_ok()
+        ).ok_or(24)?;
+        self.offsets[i].store(0, Relaxed);
+        self.files[i].store(index + 1, Release);
+        Ok(FIRST + i)
     }
 }
 
@@ -46,21 +57,16 @@ pub fn syscall(ram: &Ram, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>>
         if c & !(0x80000 | 0x8000) != 0 {
             return Some(Err(13));
         }
-        let Some(i) = table.files.iter().position(|fd| fd.load(Relaxed) == 0) else {
-            return Some(Err(24));
-        };
-        table.offsets[i].store(0, Relaxed);
-        table.files[i].store(index + 1, Relaxed);
-        return Some(Ok(FIRST + i));
+        return Some(table.open(index));
     }
     let fd = if nr == 9 { e } else { a };
     let i = (fd as usize).checked_sub(FIRST)?;
     let entry = table.files.get(i)?;
-    let index = entry.load(Relaxed).checked_sub(1)?;
+    let index = entry.load(Acquire).checked_sub(1)?;
     let data = FILES.get(index)?.1;
     Some(match nr {
         CLOSE => {
-            entry.store(0, Relaxed);
+            entry.store(0, Release);
             Ok(0)
         }
         READ | PREAD => {
@@ -110,4 +116,28 @@ pub fn syscall(ram: &Ram, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>>
         9 => Err(22),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simultaneous_opens_get_distinct_descriptors() {
+        let table = Descriptors::new();
+        std::thread::scope(|scope| {
+            let shared = &table;
+            let workers: Vec<_> = (0..table.files.len())
+                .map(|index| scope.spawn(move || shared.open(index).unwrap()))
+                .collect();
+            let mut used = [false; 8];
+            for (index, worker) in workers.into_iter().enumerate() {
+                let slot = worker.join().unwrap() - FIRST;
+                assert!(!used[slot]);
+                used[slot] = true;
+                assert_eq!(table.files[slot].load(Acquire), index + 1);
+            }
+            assert_eq!(table.open(0), Err(24));
+        });
+    }
 }

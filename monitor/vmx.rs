@@ -47,6 +47,21 @@ pub fn read(field: u64) -> Option<u64> {
     }
     (bad == 0).then_some(val)
 }
+// Called on the entering logical CPU with the translation rendezvous held.
+// A core returning after a permission change may still cache the old leaves.
+pub fn invalidate_current_ept() -> Option<()> {
+    let descriptor = [read(EPT_POINTER)?, 0u64];
+    let failed: u8;
+    // SAFETY: VMX root mode, checked single-context support, and a readable
+    // 128-bit descriptor containing the selected VMCS's validated EPTP.
+    unsafe {
+        asm!("invept {kind}, [{desc}]", "setna {bad}",
+             kind = in(reg) 1usize, desc = in(reg) descriptor.as_ptr(),
+             bad = lateout(reg_byte) failed, options(nostack));
+    }
+    (failed == 0).then_some(())
+}
+
 fn fixed(value: u64, required: MsrRead, allowed: MsrRead) -> u64 {
     (value | msr(required)) & msr(allowed)
 }
@@ -115,6 +130,10 @@ impl Hardware {
         control(MsrRead::SecondaryControls, 1 << 1)?;
         let ept = msr(MsrRead::EptVpidCap);
         if ept & ((1 << 6) | (1 << 14)) != (1 << 6) | (1 << 14) {
+            return None;
+        }
+        const SINGLE_CONTEXT_INVEPT: u64 = (1 << 20) | (1 << 25);
+        if !super::memory::workload::FILES.is_empty() && ept & SINGLE_CONTEXT_INVEPT != SINGLE_CONTEXT_INVEPT {
             return None;
         }
         let features = core::arch::x86_64::__cpuid_count(7, 0).edx;

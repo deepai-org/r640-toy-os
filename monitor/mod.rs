@@ -259,6 +259,7 @@ fn step(
         if !threads.wait(|g| g.prepare(slot, &mut cpu.generation, ram, &mut cpu.regs))? {
             return Some(());
         }
+        if ram.has_file_views() { vmx::invalidate_current_ept()?; }
         cpu.run(changed_vm)?
     } else {
         cpu.run(changed_vm)?

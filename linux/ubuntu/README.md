@@ -32,3 +32,10 @@ file. Save the status report and run `python3 linux/ubuntu/verify.py grep REPORT
 (or `sed REPORT`) to check exact stdout, stderr and process exit status. For
 the negative control, remove the libpcre2 row from the staged payload's
 `files.list`, rebuild the grep image and run the verifier with `missing-pcre2`.
+
+Executable file mappings have per-page EPT permissions. While a page is
+executable, its ordinary EPT mapping is read-only and its executable alias is
+read/execute. Making it writable or unmapping it removes the executable alias.
+Only a fresh private mapping from package bytes can publish it again. Mapping
+changes run with peer vCPUs stopped. Each core invalidates this EPT context
+before entering the interpreted guest, including after an idle interval.
