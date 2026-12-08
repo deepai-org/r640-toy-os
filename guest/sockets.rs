@@ -328,6 +328,16 @@ impl Sockets {
                 3 => (2 | SOCK_NONBLOCK) as i64,
                 _ => -22,
             },
+            GETSOCKOPT if b == 1 && c == 3 => {
+                // SO_TYPE is SOCK_STREAM for all supported sockets, including a new listener.
+                if (fd == LISTENER && self.listener != Listener::Closed)
+                    || (fd == SHELL_FD && self.shell_fd)
+                    || self.streams.get(fd.wrapping_sub(CLIENT) as usize).is_some_and(|s| s.client.is_some()) {
+                    self.reply[8..12].copy_from_slice(&1i32.to_ne_bytes());
+                    copied = 4;
+                    0
+                } else { -9 }
+            }
             GETSOCKOPT if self.shell_fd && fd == SHELL_FD => {
                 self.reply[8..12].fill(0);
                 copied = 4;
@@ -427,7 +437,17 @@ impl Sockets {
                     self.streams[DIAL_SLOT].nonblocking = self.listener_nonblocking;
                     self.listener = Listener::Dialing;
                 }
-                -115
+                if self.streams[DIAL_SLOT].nonblocking {
+                    -115
+                } else {
+                    return self.wait_or_again(false);
+                }
+            }
+            CONNECT if outbound && !self.streams[DIAL_SLOT].nonblocking && body.is_empty() => {
+                let tcp = &self.streams[DIAL_SLOT].tcp;
+                if tcp.stream_id().is_some() { 0 }
+                else if tcp.reusable() { -111 }
+                else { return self.wait_or_again(false); }
             }
             CONNECT => -22,
             GETSOCKOPT if outbound => {

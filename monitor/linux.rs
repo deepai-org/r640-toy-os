@@ -603,7 +603,7 @@ impl Process {
                     None
                 }
             }
-            GETSOCKOPT if b == 1 && c == 4 => {
+            GETSOCKOPT if b == 1 && matches!(c, 3 | 4) => {
                 let (ptr, len) = (gpr[9] as usize, gpr[7] as usize);
                 let mut n = [0; 4];
                 if !ram.user_range(len, 4, true)

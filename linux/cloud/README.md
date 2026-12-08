@@ -123,3 +123,22 @@ ordinary SQLite Unix VFS and runs an integrity check. Its observed output:
 Read the output with `python3 linux/python/status.py "$R640" --files --threads`.
 This verifies process interruption and rollback while the RAM filesystem
 stays powered. Rebooting the machine discards both files.
+
+### Additional hardware test images
+
+Use the pinned amd64 binaries from `fetch.sh`. Build with the target's normal
+`TOY_IPV4`, `TOY_GATEWAY` and `LINUX_BIND` settings. The observations below
+can be collected from a diagnostic image built with `LINUX_DIAGNOSTIC=1`.
+
+| Executable | Mode | How to check the workload |
+|---|---|---|
+| `memcached` | Default, then `memcached-two` | Run `python3 linux/cloud/check-memcached.py HOST` for each image. Client B must finish while A's receive queue is stalled, then A must receive all sixteen 32 KiB values. |
+| `sqlite3` | `sqlite-contention` | Read `linux/python/status.py HOST --files --threads`. The reader must print `before=17`, report a locked database (SQLite code 5), then print `committed=42` and `ok` from the same process. |
+| `openssl` | `tls-server` | Boot on 192.168.1.9. The published OpenSSL CLI serves the 128 KiB fixture on port 8080 using `s_server -WWW`. |
+| `openssl` | `tls-client`, then `tls-client-wrong` | Boot on the other R640. Run `python3 linux/cloud/check-tls.py HOST` for the first image and repeat with `--wrong-hostname` for the second. |
+
+Generate the TLS material with `linux/cloud/make-tls-fixture.sh NEW_DIRECTORY`.
+Pass `--secret id=tls_identity,src=NEW_DIRECTORY/identity.pem` to the server
+Docker build and `--secret id=tls_ca,src=NEW_DIRECTORY/ca.pem` to both client
+builds. The server image contains its temporary private key. Keep that image
+local. Generate a new fixture for a later run when the certificate expires.
