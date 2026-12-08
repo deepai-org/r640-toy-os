@@ -268,15 +268,15 @@ in the monitor. The current device assignment is static at boot.
 
 ### Unsafe Rust audit
 
-At this revision the repository has 45 explicit Rust `unsafe` blocks by source
-location. Of these, 44 are used by the production configuration and one only
+At this revision the repository has 48 explicit Rust `unsafe` blocks by source
+location. Of these, 47 are used by the production configuration and one only
 by the privileged-instruction fault diagnostic. There are no mutable statics.
 This inventory excludes assembly files, linker scripts and
 dependencies.
 
 | Boundary | Blocks | Operations |
 |---|---:|---|
-| Linux executable | 2 | Unprivileged calls to static musl and panic exit |
+| Linux executable | 5 | Socket address, accept, borrowed read/write buffers, and owned descriptor close in the musl wrapper |
 | Firmware entry and handoff | 7 | Firmware table and protocol access, boot-service calls, transition to the monitor |
 | Platform discovery and PCI | 9 | Construct ECAM, ACS, BAR and DRHD windows, PCI configuration ports, configuration-table slice, ACPI root acquisition |
 | Firmware ACPI memory | 1 | Make a byte slice after validating the physical range against a firmware descriptor |

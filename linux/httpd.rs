@@ -1,25 +1,11 @@
 #![no_std]
 // A Linux program using the socket and I/O functions from static musl libc.
 // This crate has no dependency on the VMM, guest IPC, or toy kernel.
-use core::ffi::{c_int, c_void};
-#[repr(C)]
-struct SockAddrIn {
-    family: u16,
-    port: u16,
-    address: u32,
-    padding: [u8; 8],
-}
-extern "C" {
-    fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
-    fn bind(fd: c_int, address: *const SockAddrIn, length: u32) -> c_int;
-    fn listen(fd: c_int, backlog: c_int) -> c_int;
-    fn accept(fd: c_int, address: *mut c_void, length: *mut u32) -> c_int;
-    fn read(fd: c_int, data: *mut u8, length: usize) -> isize;
-    fn write(fd: c_int, data: *const u8, length: usize) -> isize;
-    fn close(fd: c_int) -> c_int;
-    fn _exit(status: c_int) -> !;
-}
+mod socket;
+use core::ffi::{c_char, c_int};
+use socket::Socket;
 
+#[forbid(unsafe_code)]
 fn respond(request: &[u8], out: &mut [u8]) -> Option<usize> {
     let line = request.split(|&c| c == b'\r').next()?;
     let mut parts = line.split(|&c| c == b' ');
@@ -72,57 +58,42 @@ fn respond(request: &[u8], out: &mut [u8]) -> Option<usize> {
 }
 
 #[no_mangle]
-pub extern "C" fn main() -> c_int {
-    // Port 8080 also permits a Linux account with no bind-service capability.
-    let address = SockAddrIn {
-        family: 2,
-        port: 8080u16.to_be(),
-        address: 0,
-        padding: [0; 8],
+pub extern "C" fn main(_: c_int, _: *mut *mut c_char, _: *mut *mut c_char) -> c_int {
+    serve()
+}
+
+#[forbid(unsafe_code)]
+fn serve() -> c_int {
+    let Some(listener) = Socket::listener(8080) else {
+        return 1;
     };
-    // SAFETY: Linux libc ABI, initialized sockaddr, live buffers of the supplied lengths.
-    unsafe {
-        let listener = socket(2, 1, 0);
-        if listener < 0
-            || bind(listener, &address, size_of::<SockAddrIn>() as u32) != 0
-            || listen(listener, 1) != 0
-        {
-            return 1;
-        }
-        loop {
-            let fd = accept(listener, core::ptr::null_mut(), core::ptr::null_mut());
-            if fd < 0 {
-                return 2;
-            }
-            let mut incoming = [0u8; 1024];
-            let mut size = 0;
-            while size < incoming.len() {
-                let dst = &mut incoming[size..];
-                let n = read(fd, dst.as_mut_ptr(), dst.len());
-                if n <= 0 {
-                    break;
-                }
-                size += n as usize;
-                if incoming[..size].windows(4).any(|v| v == b"\r\n\r\n") {
-                    let mut reply = [0u8; 256];
-                    if let Some(n) = respond(&incoming[..size], &mut reply) {
-                        let mut rest = &reply[..n];
-                        while !rest.is_empty() {
-                            let sent = write(fd, rest.as_ptr(), rest.len());
-                            if sent <= 0 {
-                                break;
-                            }
-                            rest = &rest[sent as usize..];
-                        }
+    loop {
+        let Some(client) = listener.accept() else {
+            return 2;
+        };
+        let mut incoming = [0u8; 1024];
+        let mut size = 0;
+        while size < incoming.len() {
+            let dst = &mut incoming[size..];
+            let Some(n) = client.read(dst) else { break };
+            size += n;
+            if incoming[..size].windows(4).any(|v| v == b"\r\n\r\n") {
+                let mut reply = [0u8; 256];
+                if let Some(n) = respond(&incoming[..size], &mut reply) {
+                    let mut rest = &reply[..n];
+                    while !rest.is_empty() {
+                        let Some(sent) = client.write(rest) else {
+                            break;
+                        };
+                        rest = &rest[sent..];
                     }
-                    break;
                 }
+                break;
             }
-            close(fd);
         }
     }
 }
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
-    unsafe { _exit(127) }
+    socket::_exit(127)
 }
