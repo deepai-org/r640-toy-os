@@ -117,6 +117,31 @@ domain. The kernel is granted timestamp access only in this image. The caller
 discards 32 warmups and reports min, median, p99 and max for 256 round trips
 per batch. The client rotates method order across six batches per method.
 
+### R640 measurements
+
+Measured on a dual-socket Xeon Gold 6148. Each cell gives median / p99
+round-trip latency in TSC ticks, summarized as the median of the six batch
+statistics. APIC IDs are listed in application, kernel, NIC order.
+
+| Method | One core (0, 0, 0) | Same socket (2, 8, 0) | Cross-socket (64, 8, 0) |
+|---|---:|---:|---:|
+| Regular copied message | 13,798 / 13,849 | 4,799 / 6,269 | 5,402 / 7,250 |
+| Register word | 12,951 / 12,973 | 4,288 / 4,328 | 5,380 / 5,737 |
+| Shared word, PAUSE | 16,387,663 / 16,388,261 | 533 / 651 | 1,444 / 1,909 |
+| Shared word, tight polling | 16,387,491 / 16,387,981 | 536 / 572 | 1,482 / 2,172 |
+
+Across sockets, PAUSE had the lowest median and p99 in every batch.
+On separate cores within one socket, PAUSE and tight polling had similar
+medians, and tight polling had the lowest p99. Both shared-word methods
+use a dedicated core while polling. When guests time-share a core, a
+hypercall gives the scheduler an immediate chance to run the peer. A shared
+word alone leaves the peer waiting for timer-driven scheduling.
+
+These results describe warm, synchronous kernel/application exchanges with
+one outstanding request, under this VMM's scheduling policy. They do not
+measure streaming throughput, idle-to-active wakeup, or packet-sized shared
+buffers. [Per-batch results](benchmarks/r640-ipc.csv)
+
 ## Source and extension
 
 - [Monitor entry and guest scheduling](monitor/mod.rs), [VMX controls](monitor/vmx.rs) and [register switch](monitor/switch.S).
