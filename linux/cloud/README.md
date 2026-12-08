@@ -29,3 +29,26 @@ The static curl binary on DV768M2 made consecutive HTTP/1.0 HEAD requests to
 `http://1.1.1.1/` and `http://1.0.0.1/`. It printed the remote IPv4 address
 and HTTP 301 for each and exited with status 0. This test uses the guest's
 IPv4 gateway. DNS and TLS require separate checks.
+
+### SSH to the Bash VM
+
+Build with `LINUX_EXECUTABLE=dropbearmulti`. Alongside the published
+`dropbearmulti` and `bash` binaries, put the client's **public** SSH key in
+`authorized_keys` in the build context. Keep the private key on the client.
+Dropbear generates its host key in guest RAM, so verify the new host
+fingerprint on each boot. Its inetd-mode process serves one connection.
+
+Dropbear listens on TCP 8080. OpenSSH's `-W` requests the one allowed
+forwarding destination, a kernel-managed byte stream to the sibling Bash
+VM's stdin and stdout. The address below names that internal stream.
+For example, with the guest LAN address in `R640` and a verified host key:
+
+    printf '%s\n' 'printf "%s %d\n" "$BASH_VERSION" "$((19*3))"' 'exit' |
+      ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o HostKeyAlgorithms=ssh-ed25519 \
+        -i "$identity" -p 8080 -W 127.0.0.1:8081 "toy@$R640"
+
+On DV768M2 the public-key login succeeded and the client received its fresh
+test nonce followed by `5.3.9(1)-release 57`. Dropbear and Bash each have
+a private EPT and syscall mailbox. This interface supports shell scripts
+and line-oriented commands. PTY allocation and SSH exec channels are
+currently unsupported.
