@@ -4,6 +4,16 @@ use super::memory::{Ram, Table, DMA, PAGE};
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 
+// VT-d legacy-mode register offsets in bytes from the remapping unit base.
+const CAP: usize = 0x08;
+const ECAP: usize = 0x10;
+const GCMD: usize = 0x18;
+const GSTS: usize = 0x1c;
+const RTADDR: usize = 0x20;
+const IQT: usize = 0x88;
+const IQA: usize = 0x90;
+const IRTA: usize = 0xb8;
+
 struct Registers(usize);
 impl Registers {
     fn r32(&self, o: usize) -> u32 {
@@ -20,7 +30,7 @@ impl Registers {
     }
     fn wait(&self, bit: u32, set: bool) -> Option<()> {
         for _ in 0..1_000_000 {
-            if (self.r32(0x1c) & bit != 0) == set {
+            if (self.r32(GSTS) & bit != 0) == set {
                 return Some(());
             }
             core::hint::spin_loop();
@@ -28,7 +38,7 @@ impl Registers {
         None
     }
     fn cmd(&self, value: u32, bit: u32) -> Option<()> {
-        self.w32(0x18, value);
+        self.w32(GCMD, value);
         self.wait(bit, true)
     }
 }
@@ -92,8 +102,12 @@ impl Domain {
         size: usize,
     ) -> Option<()> {
         let r = Registers(unit as usize);
-        let cap = r.r64(8);
-        let ecap = r.r64(16);
+        let cap = r.r64(CAP);
+        let ecap = r.r64(ECAP);
+        const SET_ROOT_TABLE: u32 = 1 << 30;
+        const FLUSH_WRITE_BUFFER: u32 = 1 << 27;
+        const SET_INTERRUPT_TABLE: u32 = 1 << 24;
+        const COMPATIBILITY_INTERRUPTS: u32 = 1 << 23;
         const QI: u32 = 1 << 26;
         const TE: u32 = 1 << 31;
         const IR: u32 = 1 << 25;
@@ -106,7 +120,7 @@ impl Domain {
             return None;
         }
         // Do not replace a live firmware DMA/interrupt domain.
-        if r.r32(0x1c) & (QI | TE | IR) != 0 {
+        if r.r32(GSTS) & (QI | TE | IR) != 0 {
             return None;
         }
         self.map_nic(bdf, functions, ram, size, cap);
@@ -119,17 +133,17 @@ impl Domain {
         self.queue.0[7] = self.complete.as_ptr() as u64;
         fence(Ordering::SeqCst);
         if cap & (1 << 4) != 0 {
-            r.w32(0x18, 1 << 27);
-            r.wait(1 << 27, false)?;
+            r.w32(GCMD, FLUSH_WRITE_BUFFER);
+            r.wait(FLUSH_WRITE_BUFFER, false)?;
         }
-        r.w64(0x20, self.root.addr());
-        r.cmd(1 << 30, 1 << 30)?;
-        r.w64(0x88, 0);
-        r.w64(0x90, self.queue.addr());
+        r.w64(RTADDR, self.root.addr());
+        r.cmd(SET_ROOT_TABLE, SET_ROOT_TABLE)?;
+        r.w64(IQT, 0);
+        r.w64(IQA, self.queue.addr());
         r.cmd(QI, QI)?;
-        r.w64(0xb8, self.irq.addr()); // two empty interrupt-remapping entries
-        r.cmd(QI | (1 << 24), 1 << 24)?;
-        r.w64(0x88, 64);
+        r.w64(IRTA, self.irq.addr()); // two empty interrupt-remapping entries
+        r.cmd(QI | SET_INTERRUPT_TABLE, SET_INTERRUPT_TABLE)?;
+        r.w64(IQT, 64);
         for _ in 0..1_000_000 {
             if self.complete.load(Ordering::Acquire) == 1 {
                 break;
@@ -140,7 +154,7 @@ impl Domain {
             return None;
         }
         r.cmd(QI | IR, IR)?;
-        r.wait(1 << 23, false)?; // block compatibility-format interrupts
+        r.wait(COMPATIBILITY_INTERRUPTS, false)?; // block compatibility-format interrupts
         r.cmd(QI | IR | TE, TE)
     }
 }

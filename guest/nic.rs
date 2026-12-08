@@ -19,10 +19,16 @@ const RX_FRAME_ERRORS: u32 = 0x97000000;
 const TX_DATA_EOP_FCS_REPORT: u32 = (3 << 20) | (1 << 29) | (1 << 24) | (1 << 25) | (1 << 27);
 const RXQ: usize = 0x2800;
 const TXQ: usize = 0x3800;
+// Both queue register banks use the same descriptor-ring layout.
+const BASE_HIGH: usize = 0x04;
+const RING_LENGTH: usize = 0x08;
+const HEAD: usize = 0x10;
 const TAIL: usize = 0x18;
+const QUEUE_CONTROL: usize = 0x28;
 const SLOTS: usize = 16;
 const BUFFER: usize = 2048;
-const ENABLE: u32 = 1 << 25;
+const QUEUE_ENABLE: u32 = 1 << 25;
+const SRRCTL_ADVANCED_ONE_BUFFER: u32 = 1 << 25;
 const DONE: u32 = 1;
 
 // Both advanced descriptors have a buffer address and two 32-bit words.
@@ -81,13 +87,16 @@ impl Port {
     fn queue(&self, base: usize, ring: &Ring) {
         let addr = ring.0.as_ptr() as u64;
         self.write(base, addr as u32);
-        self.write(base + 4, (addr >> 32) as u32);
-        self.write(base + 8, size_of::<Ring>() as u32);
-        self.write(base + 0x10, 0);
+        self.write(base + BASE_HIGH, (addr >> 32) as u32);
+        self.write(base + RING_LENGTH, size_of::<Ring>() as u32);
+        self.write(base + HEAD, 0);
         self.write(base + TAIL, 0);
         // Writeback threshold 1, host threshold 1, prefetch threshold 8.
-        self.write(base + 0x28, ENABLE | (1 << 16) | (1 << 8) | 8);
-        while self.read(base + 0x28) & ENABLE == 0 {
+        self.write(
+            base + QUEUE_CONTROL,
+            QUEUE_ENABLE | (1 << 16) | (1 << 8) | 8,
+        );
+        while self.read(base + QUEUE_CONTROL) & QUEUE_ENABLE == 0 {
             spin_loop();
         }
     }
@@ -101,9 +110,11 @@ impl Port {
         port.write(RCTL, 0);
         port.write(TCTL, 0);
         port.write(CTRL, port.read(CTRL) | RESET);
-        port.read(8); // flush the posted reset before waiting for auto-load
+        const STATUS: usize = 0x08;
+        const RESET_SETTLE_TSC_TICKS: u64 = 300_000_000;
+        port.read(STATUS); // flush the posted reset before waiting for auto-load
         let start = ticks::read();
-        while ticks::read().wrapping_sub(start) < 300_000_000 {
+        while ticks::read().wrapping_sub(start) < RESET_SETTLE_TSC_TICKS {
             spin_loop();
         }
         while port.read(CTRL) & RESET != 0 {
@@ -143,7 +154,7 @@ pub(super) fn run() -> ! {
             .store(SENDING.0[slot].as_ptr() as u64, Relaxed);
         TX.0[slot].upper.store(DONE, Relaxed);
     }
-    port.write(SRRCTL, ENABLE | (BUFFER as u32 / 1024)); // single-buffer advanced RX
+    port.write(SRRCTL, SRRCTL_ADVANCED_ONE_BUFFER | (BUFFER as u32 / 1024)); // single-buffer advanced RX
     port.queue(TXQ, &TX);
     port.queue(RXQ, &RX);
     port.write(TIPG, (6 << 20) | (8 << 10) | 10); // interpacket gap timings

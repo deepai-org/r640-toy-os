@@ -5,7 +5,24 @@ use core::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 use uefi_raw::table::boot::{AllocateType, BootServices, MemoryType};
-global_asm!(include_str!("../monitor/ap.S"), options(att_syntax));
+// Offsets within the SIPI page, used by both its Rust writer and assembly reader.
+const LONG_MODE: usize = 0x80;
+const GDTR: usize = 0x100;
+const FAR_JUMP: usize = GDTR + 8;
+const HOST_CR3: usize = FAR_JUMP + 8;
+const STACK_TOP: usize = HOST_CR3 + 8;
+const CPU_INDEX: usize = STACK_TOP + 8;
+const RUST_ENTRY: usize = CPU_INDEX + 8;
+const GDT: usize = RUST_ENTRY + 8;
+const GDT_ENTRIES: usize = 3; // null, code, data
+const PAGE: usize = 4096;
+// SIPI page followed by a PML4, a PDPT, and a directory with one 2 MiB leaf.
+const STARTUP_PAGES: usize = 4;
+global_asm!(include_str!("../monitor/ap.S"),
+    long_mode=const LONG_MODE, gdtr=const GDTR, far_jump=const FAR_JUMP,
+    host_cr3=const HOST_CR3, stack_top=const STACK_TOP, cpu_index=const CPU_INDEX,
+    rust_entry=const RUST_ENTRY, gdt=const GDT, page=const PAGE,
+    options(att_syntax));
 extern "C" {
     static ap_blob: u8;
     static ap_blob_end: u8;
@@ -69,7 +86,7 @@ pub fn reserve(boot: &BootServices) -> Option<()> {
         (boot.allocate_pages)(
             AllocateType::MAX_ADDRESS,
             MemoryType::LOADER_DATA,
-            4,
+            STARTUP_PAGES,
             &mut addr,
         )
     } != uefi_raw::Status::SUCCESS
@@ -117,7 +134,7 @@ pub fn launch(index: usize) -> Option<()> {
     let p = base as *mut u8;
     let start = &raw const ap_blob;
     let len = (&raw const ap_blob_end as usize).checked_sub(start as usize)?;
-    if base == 0 || len > 4096 {
+    if base == 0 || len > PAGE {
         return None;
     }
     // EFI allocated these pages. Launch one AP at a time; the previous AP
@@ -126,7 +143,7 @@ pub fn launch(index: usize) -> Option<()> {
     // ranges. All offsets and writes below are checked by Rust.
     let (pages, code) = unsafe {
         (
-            &mut *p.cast::<[core::mem::MaybeUninit<u8>; 4 * 4096]>(),
+            &mut *p.cast::<[core::mem::MaybeUninit<u8>; STARTUP_PAGES * PAGE]>(),
             core::slice::from_raw_parts(start, len),
         )
     };
@@ -135,16 +152,17 @@ pub fn launch(index: usize) -> Option<()> {
     let mut put = |offset: usize, value: u64| {
         pages[offset..offset + 8].write_copy_of_slice(&value.to_le_bytes());
     };
-    put(0x100, 23 | (((base + 0x130) as u64) << 16));
-    put(0x108, (base + 0x80) as u64 | (8u64 << 32));
-    put(0x110, crate::TABLES.root.as_ptr() as u64);
+    let gdt_limit = (GDT_ENTRIES * size_of::<u64>() - 1) as u64;
+    put(GDTR, gdt_limit | (((base + GDT) as u64) << 16));
+    put(FAR_JUMP, (base + LONG_MODE) as u64 | (8u64 << 32));
+    put(HOST_CR3, crate::TABLES.root.as_ptr() as u64);
     let stack = &STACKS[index - 1].0;
-    put(0x118, stack.as_ptr().wrapping_add(stack.len()) as u64);
-    put(0x120, index as u64);
-    put(0x128, ap_entry as *const () as u64);
-    put(4096, (base + 8192) as u64 | 3);
-    put(8192, (base + 12288) as u64 | 3);
-    put(12288, 0x83);
+    put(STACK_TOP, stack.as_ptr().wrapping_add(stack.len()) as u64);
+    put(CPU_INDEX, index as u64);
+    put(RUST_ENTRY, ap_entry as *const () as u64);
+    put(PAGE, (base + 2 * PAGE) as u64 | 3);
+    put(2 * PAGE, (base + 3 * PAGE) as u64 | 3);
+    put(3 * PAGE, 0x83); // present, writable, large page at physical zero
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     ipi(id, 0xc500)?;
     delay(30_000_000);
