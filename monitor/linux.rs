@@ -102,6 +102,17 @@ impl Process {
             socket_io: false,
         }
     }
+    pub fn endpoint_slot(&self) -> usize { self.slot }
+
+    pub fn waiting_slot(&self) -> Option<usize> { self.pending.map(|_| self.slot) }
+
+    pub fn needs_clock(&self) -> bool {
+        self.pending.is_some_and(|expected| self.socket_io || matches!(
+            expected,
+            Reply::Connect | Reply::Poll { .. } | Reply::Events { .. } | Reply::Select { .. }
+        ))
+    }
+
     pub fn ready(&mut self, ram: &Ram, result: &mut u64) -> bool {
         let Some(expected) = self.pending else {
             return true;
@@ -111,14 +122,11 @@ impl Process {
             *result = (-5i64) as u64;
             return true;
         };
-        if self.socket_io || matches!(
-            expected,
-            Reply::Connect | Reply::Poll { .. } | Reply::Events { .. } | Reply::Select { .. }
-        ) {
+        if self.needs_clock() {
             endpoint
                 .own
                 .monotonic_ms
-                .store(now_ms(), core::sync::atomic::Ordering::Relaxed);
+                .fetch_max(now_ms(), core::sync::atomic::Ordering::Relaxed);
         }
         let mut response = [0; 8 + LIMIT];
         let received = endpoint.receive(&mut response);

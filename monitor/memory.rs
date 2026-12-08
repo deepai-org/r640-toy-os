@@ -48,6 +48,7 @@ struct FileViews {
     data: [LeafTable; FILE_BANKS],
     exec: [LeafTable; FILE_BANKS],
     active: AtomicBool,
+    generation: AtomicU64,
 }
 impl FileViews {
     const fn new() -> Self {
@@ -55,6 +56,7 @@ impl FileViews {
             data: [const { LeafTable::empty() }; FILE_BANKS],
             exec: [const { LeafTable::empty() }; FILE_BANKS],
             active: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -63,6 +65,9 @@ impl FileViews {
         let slot = page % STACK_TOP / PAGE;
         let data = &self.data[bank].0[slot];
         let exec = &self.exec[bank].0[slot];
+        let permissions = if execute { WB | READ | EXEC } else { 0 };
+        let alias = if execute { physical | permissions } else { 0 };
+        if exec.load(Relaxed) == alias { return; }
         if execute {
             data.store(physical | WB | READ, Relaxed);
             exec.store(physical | WB | READ | EXEC, Relaxed);
@@ -70,6 +75,10 @@ impl FileViews {
             exec.store(0, Relaxed);
             data.store(physical | WB | READ | WRITE, Relaxed);
         }
+        // Mapping writers hold the translation rendezvous. Saturation forces
+        // every later entry to invalidate instead of reusing an old generation.
+        let generation = self.generation.load(Relaxed);
+        self.generation.store(generation.saturating_add(1), core::sync::atomic::Ordering::Release);
     }
 }
 #[repr(C, align(4096))]
@@ -284,6 +293,10 @@ impl Ram {
     }
     fn file_views(&self) -> Option<&'static FileViews> {
         self.3.map(|high| &high.3).filter(|v| v.active.load(Relaxed))
+    }
+
+    pub fn file_generation(&self) -> Option<u64> {
+        Some(self.file_views()?.generation.load(core::sync::atomic::Ordering::Acquire))
     }
 
     pub fn has_file_views(&self) -> bool { self.file_views().is_some() }

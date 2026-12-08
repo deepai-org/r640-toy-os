@@ -9,6 +9,7 @@ parser.add_argument("--threads", action="store_true", help="show last syscall in
 parser.add_argument("--files", action="store_true", help="show the last open and stat calls")
 parser.add_argument("--mappings", action="store_true", help="show the latest memory and thread setup calls")
 parser.add_argument("--sockets", action="store_true", help="show completed kernel socket calls, last fd and result")
+parser.add_argument("--scheduler", action="store_true", help="show guest runtime and scheduler counters")
 args = parser.parse_args()
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
     client.settimeout(3)
@@ -28,6 +29,14 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
             print(f"last fault at guest RIP {rip:#x}, interruption info {interrupt:#x}")
     except socket.timeout:
         pass
+    if args.scheduler:
+        client.send(b"run-time")
+        ms, = struct.unpack("<Q", client.recv(9))
+        client.send(b"scheduler-v1".ljust(32, b"\0"))
+        counts = struct.unpack("<4Q", client.recv(33))
+        print(f"Linux elapsed milliseconds: {ms}")
+        for label, value in zip(("socket parks", "socket bells", "MWAIT returns", "INVEPT"), counts):
+            print(f"{label}: {value}")
     if args.mappings:
         client.send(b"linux-allocation".ljust(32, b"\0"))
         base, heap, free, largest = struct.unpack("<4Q", client.recv(33))

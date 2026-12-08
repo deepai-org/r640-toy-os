@@ -14,6 +14,8 @@ ARG LINUX_EXECUTABLE=httpd
 ARG LINUX_MODE=arithmetic
 ARG LINUX_BIND=10.0.2.15
 ARG LINUX_DIAGNOSTIC=0
+ARG SOCKET_FUZZ_SEED=a911c63526b3da1f
+ARG SOCKET_FUZZ_ROUNDS=16000
 ARG SMP=pool
 ARG SMP_CORES=5
 ARG VM_CPU_MASKS
@@ -33,6 +35,9 @@ RUN --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
     if [ "$LINUX_EXECUTABLE" = node ]; then export NODE_FILE_SIZE=$(wc -c </tmp/extra-linux/node); fi && \
     TOY_IPV4=$TOY_IPV4 guest/build.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
     if [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \
+    for socket_mode in httpd dropbearmulti; do \
+        LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="kernel"' --test guest/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
+    done && \
     rustc --edition=2021 --test monitor/check.rs -o /tmp/check && /tmp/check && \
     cargo build --locked --release --target x86_64-unknown-uefi && \
     mkdir /tmp/selected-linux && cp "$LINUX_HTTPD" /tmp/selected-linux/

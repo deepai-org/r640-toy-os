@@ -37,5 +37,14 @@ Executable file mappings have per-page EPT permissions. While a page is
 executable, its ordinary EPT mapping is read-only and its executable alias is
 read/execute. Making it writable or unmapping it removes the executable alias.
 Only a fresh private mapping from package bytes can publish it again. Mapping
-changes run with peer vCPUs stopped. Each core invalidates this EPT context
-before entering the interpreted guest, including after an idle interval.
+changes run with peer vCPUs stopped. The monitor increments the EPT generation when a leaf
+actually changes. Each vCPU remembers the generation seen on each physical
+core. Its first entry there and each subsequent generation require INVEPT.
+
+For the syscall benchmark, pass `--target syscall-benchmark` to the Ubuntu
+payload build above, then build the test image with `LINUX_EXECUTABLE=mawk`
+and that payload directory. Ubuntu's mawk opens, reads, validates and closes
+the same short file 20,000 times. Check stdout for 20000 and exit status 0.
+`linux/python/status.py HOST --scheduler --sockets` reports first Linux entry
+to process exit in milliseconds, plus kernel call counts. This excludes PXE
+and firmware boot time.

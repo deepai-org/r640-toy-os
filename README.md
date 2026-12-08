@@ -27,7 +27,12 @@ control works at CPL3. Intel's secondary PAUSE-loop threshold applies at CPL0.
 The UDP app and native web service park on a CPL3 HLT/RET stub when their
 mailbox is empty. A kernel doorbell after message publication makes the
 receiver runnable. A pending bit preserves a notification arriving just before
-HLT. The NIC continues polling for external input.
+HLT. Linux threads waiting for socket replies arm a per-endpoint flag and
+recheck publication before parking. The kernel rings their doorbell only if
+armed. Futex wake and thread exit release matching waiters, and the boot core
+services timed waits at millisecond resolution. Idle secondary cores with
+MONITOR/MWAIT support sleep on a scheduler notification word. The boot core
+and NIC continue polling for external input.
 
 Linux clone, futex queues and mailbox state share a per-VM lock. For page
 permission changes the monitor closes Linux VM-entry admission, sends an NMI
@@ -212,7 +217,7 @@ monitor has no platform watchdog recovery service or general host NMI handler.
 
 All guests trap RDTSC and RDPMC. Linux workloads with a packaged interpreter receive a millisecond-resolution virtual timestamp on RDTSC. While a Linux thread waits for socket readiness, a connection, or stream I/O,
 the monitor updates `monotonic_ms` on that thread’s request page when it
-checks for a reply. The kernel sibling can read this millisecond clock for
+checks for a reply and from the boot core while the timed socket wait is parked. The kernel sibling can read this millisecond clock for
 timeouts and TCP handshake retries. It can observe when the monitor services
 the wait. The last sample remains readable between waits.
 
@@ -359,3 +364,12 @@ Each MMIO handle stays on the core that acquired it. MSR reads accept a
 closed register enum; optional VMX capability reads check hardware support first.
 The application, kernel packet parser and kernel service also forbid unsafe Rust.
 The older single-kernel design remains available at commit `f178b18`.
+
+
+The Docker build runs the seeded [socket ABI and TCP fuzzer](guest/socket_fuzz.rs)
+on the host in both ordinary and Dropbear/Bash configurations. It sends through
+the actual IPC pages and kernel dispatch loop, seeds working TCP and shell
+streams, then interleaves randomized requests, packet delivery, and timer
+advances. The network inputs stay in the test process. Set the Docker build
+arguments `SOCKET_FUZZ_SEED` (nonzero hexadecimal) and `SOCKET_FUZZ_ROUNDS`
+to replay a run or explore a different input sequence.

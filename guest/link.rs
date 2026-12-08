@@ -7,42 +7,42 @@ use channel::{Direction, Endpoint, Page, MAX_FRAME};
 
 // The linker assigns these atomic objects guest addresses; the VMM supplies
 // their backing pages according to the role's EPT. They occupy no ELF payload.
-#[link_section = ".ipc.rx"]
-#[no_mangle]
+#[cfg_attr(not(test), link_section = ".ipc.rx")]
+#[cfg_attr(not(test), no_mangle)]
 pub static RX_PAGE: Page = Page::empty();
-#[link_section = ".ipc.tx"]
-#[no_mangle]
+#[cfg_attr(not(test), link_section = ".ipc.tx")]
+#[cfg_attr(not(test), no_mangle)]
 pub static TX_PAGE: Page = Page::empty();
-#[link_section = ".ipc.request"]
-#[no_mangle]
+#[cfg_attr(not(test), link_section = ".ipc.request")]
+#[cfg_attr(not(test), no_mangle)]
 pub static REQUEST_PAGE: Page = Page::empty();
-#[link_section = ".ipc.response"]
-#[no_mangle]
+#[cfg_attr(not(test), link_section = ".ipc.response")]
+#[cfg_attr(not(test), no_mangle)]
 pub static RESPONSE_PAGE: Page = Page::empty();
-#[link_section = ".ipc.web_request"]
-#[no_mangle]
+#[cfg_attr(not(test), link_section = ".ipc.web_request")]
+#[cfg_attr(not(test), no_mangle)]
 pub static WEB_REQUEST: Page = Page::empty();
-#[link_section = ".ipc.web_response"]
-#[no_mangle]
+#[cfg_attr(not(test), link_section = ".ipc.web_response")]
+#[cfg_attr(not(test), no_mangle)]
 pub static WEB_RESPONSE: Page = Page::empty();
-#[link_section = ".ipc.socket_call"]
-#[no_mangle]
+#[cfg_attr(not(test), link_section = ".ipc.socket_call")]
+#[cfg_attr(not(test), no_mangle)]
 pub static SOCKET_CALL: [Page; channel::THREAD_SLOTS] =
     [const { Page::empty() }; channel::THREAD_SLOTS];
-#[link_section = ".ipc.socket_return"]
-#[no_mangle]
+#[cfg_attr(not(test), link_section = ".ipc.socket_return")]
+#[cfg_attr(not(test), no_mangle)]
 pub static SOCKET_RETURN: [Page; channel::THREAD_SLOTS] =
     [const { Page::empty() }; channel::THREAD_SLOTS];
 #[cfg(all(role = "kernel", app_fault_test))]
-#[link_section = ".ipc.report"]
-#[no_mangle]
+#[cfg_attr(not(test), link_section = ".ipc.report")]
+#[cfg_attr(not(test), no_mangle)]
 pub static FAULT_REPORT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 #[cfg(all(role = "kernel", linux_diagnostic))]
-#[link_section = ".ipc.report"]
-#[no_mangle]
-pub static LINUX_REPORT: [core::sync::atomic::AtomicU8; 360] =
-    [const { core::sync::atomic::AtomicU8::new(0) }; 360];
+#[cfg_attr(not(test), link_section = ".ipc.report")]
+#[cfg_attr(not(test), no_mangle)]
+pub static LINUX_REPORT: [core::sync::atomic::AtomicU8; channel::REPORT_BYTES] =
+    [const { core::sync::atomic::AtomicU8::new(0) }; channel::REPORT_BYTES];
 
 #[cfg(any(role = "app", role = "web"))]
 unsafe extern "C" {
@@ -102,9 +102,24 @@ impl Link {
     pub fn second() -> Self {
         Self::open(Direction::Request)
     }
+    #[cfg(role = "kernel")]
+    pub fn socket_reply(slot: usize, bytes: &[u8]) -> bool {
+        let endpoint = Self::socket_endpoint(slot);
+        let sent = endpoint.send(bytes);
+        #[cfg(not(test))]
+        if sent {
+            // Pair publication with the monitor's arm-then-recheck sequence.
+            if endpoint.peer_armed() {
+                core::hint::black_box(core::arch::x86_64::__cpuid_count(
+                    channel::DOORBELL_LEAF, channel::SOCKET_BELL_BASE + slot as u32));
+            }
+        }
+        sent
+    }
+
     pub fn send(&self, bytes: &[u8]) -> bool {
         let sent = self.endpoint.send(bytes);
-        #[cfg(role = "kernel")]
+        #[cfg(all(role = "kernel", not(test)))]
         if sent {
             let target = match self.endpoint.outbound {
                 Direction::Request => Some(0),
@@ -148,6 +163,6 @@ pub fn exercise_app_fault() -> ! {
 }
 
 #[cfg(role = "kernel")]
-#[link_section = ".python_library"]
+#[cfg_attr(not(test), link_section = ".python_library")]
 pub static LIBRARY: [u8; include_bytes!(env!("PYTHON_ZIP")).len()] =
     *include_bytes!(env!("PYTHON_ZIP"));

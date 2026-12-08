@@ -1,0 +1,260 @@
+#![forbid(unsafe_code)]
+#![allow(dead_code)]
+#[path = "../monitor/socket_abi.rs"]
+mod abi;
+mod events;
+mod files;
+mod link;
+mod net;
+mod route;
+mod shell_io;
+mod sockets;
+mod tcp;
+
+use core::sync::atomic::Ordering::Relaxed;
+use link::channel::{Direction, Endpoint, Received, THREAD_SLOTS};
+
+struct Random(u64);
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn field(&mut self) -> u64 {
+        let value = self.next();
+        match value & 3 {
+            0 => u64::MAX,
+            1 => value >> 2,
+            _ => (value >> 2) % 128,
+        }
+    }
+}
+
+fn request(
+    service: &mut sockets::Sockets,
+    slot: usize,
+    args: [u64; 4],
+    body: &[u8],
+) -> (i64, Vec<u8>) {
+    let endpoint = Endpoint {
+        outbound: Direction::SocketCall,
+        own: &link::SOCKET_CALL[slot],
+        peer: &link::SOCKET_RETURN[slot],
+    };
+    let mut packet = Vec::from_iter(args.into_iter().flat_map(u64::to_le_bytes));
+    packet.extend_from_slice(body);
+    assert!(endpoint.send(&packet));
+    let mut frame = [0; link::channel::FRAME_CAPACITY];
+    let mut reply = [0; 8 + abi::LIMIT];
+    for _ in 0..32 {
+        service.poll(&mut frame);
+        if let Received::Message(n) = endpoint.receive(&mut reply) {
+            return (
+                i64::from_le_bytes(reply[..8].try_into().unwrap()),
+                reply[8..n].to_vec(),
+            );
+        }
+    }
+    panic!("no reply to operation {}", args[0]);
+}
+
+fn checksums(frame: &mut [u8]) {
+    frame[24..26].fill(0);
+    let ip_sum = net::checksum(&frame[14..34]);
+    frame[24..26].copy_from_slice(&ip_sum.to_be_bytes());
+    frame[50..52].fill(0);
+    let mut pseudo = vec![0; 12 + frame.len() - 34];
+    pseudo[..8].copy_from_slice(&frame[26..34]);
+    pseudo[9] = 6;
+    pseudo[10..12].copy_from_slice(&((frame.len() - 34) as u16).to_be_bytes());
+    pseudo[12..].copy_from_slice(&frame[34..]);
+    frame[50..52].copy_from_slice(&net::checksum(&pseudo).to_be_bytes());
+}
+
+fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
+    let address = [2, 0, 0x1f, 0x90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let fd = request(service, 0, [abi::SOCKET, 2, 0x801, 6], &[]).0 as u64;
+    if env!("LINUX_EXECUTABLE") == "dropbearmulti" {
+        assert_eq!(fd, 7);
+        assert_eq!(
+            request(
+                service,
+                0,
+                [abi::CONNECT, fd, 0, 0],
+                &[2, 0, 0x1f, 0x91, 127, 0, 0, 1]
+            )
+            .0,
+            0
+        );
+        let shell = THREAD_SLOTS - 1;
+        assert_eq!(request(service, 0, [abi::WRITE, fd, 0, 3], b"abc").0, 3);
+        assert_eq!(
+            request(service, shell, [abi::READ, 0, 0, 3], &[]),
+            (3, b"abc".to_vec())
+        );
+        assert_eq!(request(service, shell, [abi::WRITE, 1, 0, 3], b"xyz").0, 3);
+        assert_eq!(
+            request(service, 0, [abi::READ, fd, 0, 3], &[]),
+            (3, b"xyz".to_vec())
+        );
+        return;
+    }
+    assert_eq!(fd, 3);
+    assert_eq!(request(service, 0, [abi::BIND, fd, 0, 16], &address).0, 0);
+    assert_eq!(request(service, 0, [abi::LISTEN, fd, 1, 0], &[]).0, 0);
+    let mut frame = [0; 57];
+    let mut out = [0; link::channel::FRAME_CAPACITY];
+    frame[..6].copy_from_slice(mac);
+    frame[12..15].copy_from_slice(&[8, 0, 0x45]);
+    frame[16..18].copy_from_slice(&40u16.to_be_bytes());
+    frame[23] = 6;
+    frame[26..30].copy_from_slice(&[192, 0, 2, 10]);
+    frame[30..34].copy_from_slice(&net::ADDRESS);
+    frame[34..38].copy_from_slice(&[0xc0, 1, 0x1f, 0x90]);
+    frame[46..50].copy_from_slice(&[0x50, 2, 0x10, 0]);
+    checksums(&mut frame[..54]);
+    assert_eq!(service.receive(&frame[..54], mac, &mut out), Some(54));
+    let ack = u32::from_be_bytes(out[38..42].try_into().unwrap()).wrapping_add(1);
+    frame[38..42].copy_from_slice(&1u32.to_be_bytes());
+    frame[42..46].copy_from_slice(&ack.to_be_bytes());
+    frame[47] = 16;
+    checksums(&mut frame[..54]);
+    service.receive(&frame[..54], mac, &mut out);
+    let stream = request(service, 0, [abi::ACCEPT, fd, 0, 0x800], &[]).0 as u64;
+    assert_eq!(stream, 4);
+    frame[16..18].copy_from_slice(&43u16.to_be_bytes());
+    frame[54..].copy_from_slice(b"abc");
+    checksums(&mut frame);
+    service.receive(&frame, mac, &mut out);
+    assert_eq!(
+        request(service, 0, [abi::READ, stream, 0, 3], &[]),
+        (3, b"abc".to_vec())
+    );
+    assert_eq!(request(service, 0, [abi::WRITE, stream, 0, 3], b"xyz").0, 3);
+    link::SOCKET_CALL[0].monotonic_ms.store(250, Relaxed);
+    assert_eq!(service.poll(&mut out), Some(57));
+    assert_eq!(&out[54..57], b"xyz");
+    let dial = request(service, 0, [abi::SOCKET, 2, 0x801, 6], &[]).0 as u64;
+    assert_eq!(dial, 6);
+    assert_eq!(
+        request(service, 0, [abi::CONNECT, dial, 0, 0], &address).0,
+        -115
+    );
+}
+
+// Keep sockets and TCP state between inputs. Cross the same bounded IPC pages
+// as a Linux process, then consume replies from the real kernel poll loop.
+#[test]
+fn socket_packets_and_ethernet_frames() {
+    let seed = std::env::var("SOCKET_FUZZ_SEED")
+        .map(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex fuzz seed"))
+        .unwrap_or(0xa911_c635_26b3_da1f);
+    assert_ne!(seed, 0);
+    let rounds = std::env::var("SOCKET_FUZZ_ROUNDS")
+        .map(|s| s.parse::<usize>().expect("fuzz round count"))
+        .unwrap_or(16_000);
+    assert!(rounds >= 256);
+    let mut random = Random(seed);
+    let mut service = sockets::Sockets::new();
+    let mut output = [0; link::channel::FRAME_CAPACITY];
+    let mut input = [0; link::channel::FRAME_CAPACITY];
+    let mut packet = [0; abi::HEADER + abi::LIMIT];
+    let mut reply = [0; 8 + abi::LIMIT];
+    let mac = [2, 1, 2, 3, 4, 5];
+    seed_stream(&mut service, &mac);
+    let calls = [
+        abi::SOCKET,
+        abi::BIND,
+        abi::LISTEN,
+        abi::ACCEPT,
+        abi::CONNECT,
+        abi::SELECT,
+        abi::POLL,
+        abi::EPOLL_CTL,
+        abi::EPOLL_PWAIT,
+        abi::READ,
+        abi::WRITE,
+        abi::SHUTDOWN,
+        abi::GETSOCKOPT,
+        abi::CLOSE,
+        abi::FCNTL,
+        abi::GETPEERNAME,
+        abi::GETSOCKNAME,
+        abi::DUP,
+        abi::SETSOCKOPT,
+    ];
+    let mut replies = 0;
+    for round in 0..rounds {
+        let slot = round % THREAD_SLOTS;
+        let endpoint = Endpoint {
+            outbound: Direction::SocketCall,
+            own: &link::SOCKET_CALL[slot],
+            peer: &link::SOCKET_RETURN[slot],
+        };
+        endpoint.own.monotonic_ms.store(round as u64, Relaxed);
+        if let Received::Message(n) = endpoint.receive(&mut reply) {
+            assert!((8..=reply.len()).contains(&n));
+            replies += 1;
+        }
+        let nr = calls[random.next() as usize % calls.len()];
+        let mut args = [nr, random.next() % 10, random.field(), random.field()];
+        let mut n = random.next() as usize % (abi::LIMIT + 1);
+        for byte in &mut packet[abi::HEADER..abi::HEADER + n] {
+            *byte = random.next() as u8;
+        }
+        match round % 64 {
+            0 => {
+                args = [abi::SOCKET, 2, 0x801, 6];
+                n = 0;
+            }
+            1 => {
+                args = [abi::BIND, 3, 0, 16];
+                n = 16;
+                packet[abi::HEADER..abi::HEADER + 16].fill(0);
+                packet[abi::HEADER..abi::HEADER + 4].copy_from_slice(&[2, 0, 0x1f, 0x90]);
+            }
+            2 => {
+                args = [abi::LISTEN, 3, 1, 0];
+                n = 0;
+            }
+            3 => {
+                args = [abi::ACCEPT, 3, 0x800, 0];
+                n = 0;
+            }
+            _ => (),
+        }
+        for (field, value) in packet.chunks_exact_mut(8).zip(args) {
+            field.copy_from_slice(&value.to_le_bytes());
+        }
+        endpoint.send(&packet[..abi::HEADER + n]);
+        let len = random.next() as usize % (input.len() + 1);
+        for byte in &mut input[..len] {
+            *byte = random.next() as u8;
+        }
+        if len >= 54 && round % 2 == 0 {
+            input[..6].copy_from_slice(&mac);
+            input[12..15].copy_from_slice(&[8, 0, 0x45]);
+            input[16..18].copy_from_slice(&((len - 14) as u16).to_be_bytes());
+            input[20..22].fill(0);
+            input[23] = 6;
+            input[30..34].copy_from_slice(&net::ADDRESS);
+            input[36..38].copy_from_slice(&8080u16.to_be_bytes());
+            input[46] = 0x50;
+            if round % 4 == 0 {
+                input[47] = 2;
+            }
+            checksums(&mut input[..len]);
+        }
+        if let Some(n) = service.receive(&input[..len], &mac, &mut output) {
+            assert!(n <= output.len());
+        }
+        for _ in 0..4 {
+            if let Some(n) = service.poll(&mut output) {
+                assert!(n <= output.len());
+            }
+        }
+    }
+    assert!(replies > rounds / 16, "only {replies} completed replies");
+}

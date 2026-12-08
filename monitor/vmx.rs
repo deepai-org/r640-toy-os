@@ -206,6 +206,7 @@ impl Hardware {
 pub struct Cpu {
     pub regs: Registers,
     pub generation: u32,
+    pub ept_seen: [u64; crate::monitor::CORES],
     quantum: u32,
     vmcs: Table,
     launched: bool,
@@ -216,6 +217,7 @@ impl Cpu {
         Self {
             regs: Registers::new(),
             generation: 0,
+            ept_seen: [u64::MAX; crate::monitor::CORES],
             quantum: 0,
             vmcs: Table::empty(),
             launched: false,

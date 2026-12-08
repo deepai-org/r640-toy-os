@@ -12,6 +12,10 @@ pub const BASE: usize = 0x160000;
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const THREAD_SLOTS: usize = 4;
 pub const MAILBOX_COUNT: usize = 6 + 2 * THREAD_SLOTS;
+pub const REPORT_RUNTIME: usize = 360;
+pub const REPORT_SCHEDULER: usize = REPORT_RUNTIME + size_of::<u64>();
+pub const REPORT_BYTES: usize = REPORT_SCHEDULER + 4 * size_of::<u64>();
+pub const SOCKET_BELL_BASE: u32 = 4;
 pub const DOORBELL_LEAF: u32 = 0x40006402;
 pub const TEST_REPORT: usize = BASE + MAILBOX_COUNT * 4096;
 pub const MAC_BYTES: usize = 6;
@@ -128,6 +132,7 @@ pub struct Page {
     pub canary: AtomicU8,
     pub injected_crash: AtomicU8,
     pub writer_closed: AtomicU8,
+    pub waiting_for_reply: AtomicU8,
     pub monotonic_ms: AtomicU64, // Monitor-written while waiting for readiness or an outbound connection.
 }
 const _: () = assert!(core::mem::size_of::<Page>() == 4096);
@@ -141,6 +146,7 @@ impl Page {
             canary: AtomicU8::new(0),
             injected_crash: AtomicU8::new(0),
             writer_closed: AtomicU8::new(0),
+            waiting_for_reply: AtomicU8::new(0),
             monotonic_ms: AtomicU64::new(0),
         }
     }
@@ -158,6 +164,20 @@ pub struct Endpoint<'a> {
     pub peer: &'a Page,
 }
 impl Endpoint<'_> {
+    // Store before sampling publication. The sender publishes before checking
+    // the flag, so one side observes the other even across physical sockets.
+    pub fn arm_for_reply(&self) -> bool {
+        self.own.waiting_for_reply.store(1, core::sync::atomic::Ordering::SeqCst);
+        !self.unread()
+    }
+    pub fn peer_armed(&self) -> bool {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.peer.waiting_for_reply.load(Acquire) != 0
+    }
+    pub fn unread(&self) -> bool {
+        self.peer.published.load(Acquire) != self.own.acknowledged.load(Relaxed)
+    }
+
     pub fn send(&self, bytes: &[u8]) -> bool {
         if !self.outbound.permits(bytes.len()) {
             return false;
@@ -204,6 +224,24 @@ impl Endpoint<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_early_reply_prevents_parking_and_a_late_reply_requests_a_bell() {
+        for early in [true, false] {
+            let (call, reply) = (Page::empty(), Page::empty());
+            let client = Endpoint { outbound: Direction::SocketCall, own: &call, peer: &reply };
+            let kernel = Endpoint { outbound: Direction::SocketReturn, own: &reply, peer: &call };
+            if early {
+                assert!(kernel.send(&[0;8]));
+                assert!(!kernel.peer_armed());
+                assert!(!client.arm_for_reply());
+            } else {
+                assert!(client.arm_for_reply());
+                assert!(kernel.send(&[0;8]));
+                assert!(kernel.peer_armed());
+            }
+            assert_eq!(client.receive(&mut [0;8]), Received::Message(8));
+        }
+    }
     #[test]
     fn receiver_bounds_untrusted_lengths_and_handles_counter_wrap() {
         let (own, peer) = (Page::empty(), Page::empty());

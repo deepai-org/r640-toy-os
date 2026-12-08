@@ -104,6 +104,15 @@ impl Threads {
         }
         Some(t.syscall.ready(ram, &mut regs.gpr[0]))
     }
+    pub fn timed_futex(&self, slot: usize) -> bool {
+        self.slots[slot].wait.is_some_and(|w| w.deadline.is_some())
+    }
+
+    pub fn futex_waiting(&self, slot: usize) -> bool {
+        self.slots[slot].wait.is_some_and(|w|
+            w.deadline.is_none_or(|(clock, end)| millis(clock).is_none_or(|now| now < end)))
+    }
+
     pub fn syscall(&mut self) -> &mut super::linux::Process {
         &mut self.slots[self.active].syscall
     }

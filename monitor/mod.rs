@@ -56,6 +56,63 @@ static RAM: [Ram; 5] = [
 // VM memory and device ownership are initialized before a core enters this loop.
 static APP_BELL: super::runqueue::Doorbell = super::runqueue::Doorbell::new();
 static WEB_BELL: super::runqueue::Doorbell = super::runqueue::Doorbell::new();
+static LINUX_BELLS: [super::runqueue::Doorbell; VCPUS] =
+    [const { super::runqueue::Doorbell::new() }; VCPUS];
+static CLOCK_SLOTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static TIMED_FUTEXES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static FUTEX_SLEEPERS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[repr(align(128))]
+struct WakeLine(core::sync::atomic::AtomicU64);
+static WAKE: WakeLine = WakeLine(core::sync::atomic::AtomicU64::new(0));
+
+fn wake_schedulers() { WAKE.0.fetch_add(1, core::sync::atomic::Ordering::Release); }
+
+fn socket_vcpu(slot: usize) -> usize {
+    if slot == channel::THREAD_SLOTS - 1 && (SSH || SQL_RECOVERY_TEST) { 3 }
+    else if SQL_RECOVERY_TEST && slot == 2 { 0 }
+    else { LINUX_ID + slot }
+}
+
+const DIAGNOSTIC: bool = matches!(option_env!("LINUX_DIAGNOSTIC"), Some(v) if matches!(v.as_bytes(), b"1"));
+use core::sync::atomic::AtomicU64;
+static PARKS: AtomicU64 = AtomicU64::new(0);
+static REPLY_BELLS: AtomicU64 = AtomicU64::new(0);
+static IDLE_RETURNS: AtomicU64 = AtomicU64::new(0);
+static INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
+
+fn wake_finished_futex(group: &super::threads::Threads, id: usize) {
+    if FUTEX_SLEEPERS.load(Relaxed) & (1 << id) != 0 && !group.futex_waiting(id.saturating_sub(LINUX_ID)) {
+        FUTEX_SLEEPERS.fetch_and(!(1 << id), Relaxed);
+        TIMED_FUTEXES.fetch_and(!(1 << id), Relaxed);
+        LINUX_BELLS[id].ring();
+        wake_schedulers();
+    }
+}
+
+fn service_timers(ms: u64) {
+    if DIAGNOSTIC {
+        for (i, count) in [&PARKS, &REPLY_BELLS, &IDLE_RETURNS, &INVALIDATIONS].into_iter().enumerate() {
+            RAM[1].write(channel::TEST_REPORT + channel::REPORT_SCHEDULER + 8 * i, &count.load(Relaxed).to_le_bytes());
+        }
+    }
+    let clocks = CLOCK_SLOTS.load(core::sync::atomic::Ordering::Acquire);
+    for slot in 0..channel::THREAD_SLOTS {
+        if clocks & (1 << slot) != 0 {
+            if let Some(endpoint) = memory::socket_endpoint(slot) {
+                endpoint.own.monotonic_ms.fetch_max(ms, Relaxed);
+            }
+        }
+    }
+    let sleepers = TIMED_FUTEXES.load(core::sync::atomic::Ordering::Acquire);
+    for id in 0..VCPUS {
+        if sleepers & (1 << id) == 0 { continue; }
+        let group = if id >= LINUX_ID { &THREADS } else if id == 0 { &RECOVERY_THREADS } else { &SHELL_THREADS };
+        group.with(|group| wake_finished_futex(group, id));
+    }
+    // Also release idle pool cores to reconsider affinity and queue transfers.
+    wake_schedulers();
+}
+
 fn bell(id: usize) -> Option<&'static super::runqueue::Doorbell> {
     match id {
         0 => Some(&APP_BELL),
@@ -66,15 +123,32 @@ fn bell(id: usize) -> Option<&'static super::runqueue::Doorbell> {
 static RUN_QUEUE: super::runqueue::RunQueue = super::runqueue::RunQueue::new((1 << VCPUS) - 1);
 
 fn run_core(
+    core: usize,
     eligible: usize,
     mut run: impl FnMut(usize, &mut Option<Role>) -> Option<bool>,
 ) -> Option<()> {
     let mut cursor = 0;
     let mut previous = None;
+    let can_sleep = core != 0 && core::arch::x86_64::__cpuid_count(1, 0).ecx & (1 << 3) != 0;
+    let mut last_tick = 0;
     loop {
+        let before = WAKE.0.load(core::sync::atomic::Ordering::Acquire);
+        if core == 0 {
+            if let Some((seconds, nanos)) = crate::ticks::clock(1) {
+                let ms = seconds * 1000 + nanos / 1_000_000;
+                if ms != last_tick { last_tick = ms; service_timers(ms); }
+            }
+        }
         let live = ((1 << LINUX_ID) - 1)
             | (LIVE_THREADS.load(core::sync::atomic::Ordering::Acquire) << LINUX_ID);
-        let sleeping = usize::from(APP_BELL.parked()) | (usize::from(WEB_BELL.parked()) << 3);
+        let sleeping = LINUX_BELLS.iter().enumerate().fold(
+            usize::from(APP_BELL.parked()) | (usize::from(WEB_BELL.parked()) << 3),
+            |mask, (id, bell)| mask | (usize::from(bell.parked()) << id));
+        // The diagnostic recovery fixture deliberately withholds the writer's
+        // reply. Its crash notification must reach the parked writer too.
+        let sleeping = if SQL_RECOVERY_TEST && memory::socket_endpoint(3)?.peer.injected_crash.load(core::sync::atomic::Ordering::Acquire) == 1 {
+            sleeping & !(1 << 3)
+        } else { sleeping };
         let staged = if SQL_RECOVERY_TEST {
             match SQL_STAGE.load(core::sync::atomic::Ordering::Acquire) {
                 0 => !(1 | 1 << 3),
@@ -105,6 +179,10 @@ fn run_core(
                     }
                 }
             }
+        } else if can_sleep {
+            if crate::cpu::wait_for_store(&WAKE.0, before) && DIAGNOSTIC {
+                IDLE_RETURNS.fetch_add(1, Relaxed);
+            }
         } else {
             core::hint::spin_loop();
         }
@@ -128,7 +206,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, mut device: Option<&mut nic::Devi
     let eligible = (0..VCPUS)
         .filter(|&id| affinity(id) & (1 << core) != 0)
         .fold(0, |mask, id| mask | (1 << id));
-    run_core(eligible, |id, previous| {
+    run_core(core, eligible, |id, previous| {
         CPUS[id].with(|cpu| {
             // A queue claim grants execution time. The storage lock independently
             // protects the VMCS and its registers from concurrent mutable access.
@@ -226,6 +304,9 @@ impl Monitor {
     }
 }
 
+static RUN_START: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+fn elapsed_ms() -> Option<u64> { let (s,n) = crate::ticks::clock(1)?; Some(s*1000+n/1_000_000) }
+
 fn step(
     cpu: &mut vmx::Cpu,
     id: usize,
@@ -256,10 +337,44 @@ fn step(
             Some(permit)
         };
         cpu.select()?;
-        if !threads.wait(|g| g.prepare(slot, &mut cpu.generation, ram, &mut cpu.regs))? {
+        if !threads.wait(|g| {
+            let ready = g.prepare(slot, &mut cpu.generation, ram, &mut cpu.regs)?;
+            if !ready {
+                if let Some(endpoint) = g.syscall().waiting_slot() {
+                    if g.syscall().needs_clock() { CLOCK_SLOTS.fetch_or(1 << endpoint, core::sync::atomic::Ordering::Release); }
+                    let mailbox = memory::socket_endpoint(endpoint)?;
+                    if mailbox.arm_for_reply() {
+                        LINUX_BELLS[id].wait();
+                        if DIAGNOSTIC && LINUX_BELLS[id].parked() { PARKS.fetch_add(1, Relaxed); }
+                    }
+                } else if g.futex_waiting(slot) {
+                    if g.timed_futex(slot) { TIMED_FUTEXES.fetch_or(1 << id, Relaxed); }
+                    FUTEX_SLEEPERS.fetch_or(1 << id, core::sync::atomic::Ordering::Release);
+                    LINUX_BELLS[id].wait();
+                }
+            } else {
+                let endpoint = g.syscall().endpoint_slot();
+                let mailbox = memory::socket_endpoint(endpoint)?;
+                if mailbox.own.waiting_for_reply.load(Relaxed) != 0 {
+                    mailbox.own.waiting_for_reply.store(0, Relaxed);
+                    CLOCK_SLOTS.fetch_and(!(1 << endpoint), Relaxed);
+                }
+            }
+            Some(ready)
+        })? {
             return Some(());
         }
-        if ram.has_file_views() { vmx::invalidate_current_ept()?; }
+        if let Some(current) = ram.file_generation() {
+            // INVEPT is local to a logical processor. Pooled vCPUs migrate.
+            if current != cpu.ept_seen[core] || current == u64::MAX {
+                vmx::invalidate_current_ept()?;
+                if DIAGNOSTIC { INVALIDATIONS.fetch_add(1, Relaxed); }
+                cpu.ept_seen[core] = current;
+            }
+        }
+        if option_env!("LINUX_DIAGNOSTIC") == Some("1") && role == Role::Linux && id == LINUX_ID && RUN_START.load(Relaxed) == 0 {
+            RUN_START.store(elapsed_ms()?.saturating_add(1), Relaxed);
+        }
         cpu.run(changed_vm)?
     } else {
         cpu.run(changed_vm)?
@@ -320,6 +435,12 @@ fn step(
                 }
                 if let Some(ret) = group.call(ram, &mut cpu.regs) {
                     cpu.regs.gpr[0] = ret;
+                    if matches!(nr, 202 | 60) {
+                        if shell { wake_finished_futex(group, id); }
+                        else {
+                            for peer in LINUX_ID..VCPUS { wake_finished_futex(group, peer); }
+                        }
+                    }
                     if !shell && matches!(nr, 56 | 60) {
                         LIVE_THREADS
                             .store(group.live_mask(), core::sync::atomic::Ordering::Release);
@@ -328,6 +449,15 @@ fn step(
                 }
                 let alive = group.syscall().call(ram, &mut cpu.regs.gpr)?;
                 if !alive {
+                    for peer in 0..channel::THREAD_SLOTS {
+                        if group.live_mask() & (1 << peer) == 0 { continue; }
+                        let endpoint = if shell { group.syscall().endpoint_slot() } else { peer };
+                        let vcpu = if shell { id } else { LINUX_ID + peer };
+                        memory::socket_endpoint(endpoint)?.own.waiting_for_reply.store(0, Relaxed);
+                        CLOCK_SLOTS.fetch_and(!(1 << endpoint), Relaxed);
+                        TIMED_FUTEXES.fetch_and(!(1 << vcpu), Relaxed);
+                        FUTEX_SLEEPERS.fetch_and(!(1 << vcpu), Relaxed);
+                    }
                     group.retire_group();
                     if !shell {
                         LIVE_THREADS.store(0, core::sync::atomic::Ordering::Release);
@@ -372,6 +502,10 @@ fn step(
                     }
                 }
                 if !alive {
+                    if role == Role::Linux {
+                        let ms = elapsed_ms()?.saturating_add(1).saturating_sub(RUN_START.load(Relaxed));
+                        RAM[1].write(report + channel::REPORT_RUNTIME, &ms.to_le_bytes());
+                    }
                     RAM[1].write(report + 10, &(arg as u32).to_le_bytes());
                     RAM[1].write(report + 9, &[1]);
                 }
@@ -402,8 +536,14 @@ fn step(
         && reason == CPUID_EXIT
         && cpu.regs.gpr[0] as u32 == channel::DOORBELL_LEAF
     {
-        if let Some(bell) = bell(cpu.regs.gpr[2] as usize) {
+        let target = cpu.regs.gpr[2] as usize;
+        if let Some(slot) = target.checked_sub(channel::SOCKET_BELL_BASE as usize).filter(|&n| n < channel::THREAD_SLOTS) {
+            if DIAGNOSTIC { REPLY_BELLS.fetch_add(1, Relaxed); }
+            LINUX_BELLS[socket_vcpu(slot)].ring();
+            wake_schedulers();
+        } else if let Some(bell) = bell(target) {
             bell.ring();
+            wake_schedulers();
         }
         return vmx::advance();
     }

@@ -203,3 +203,18 @@ pub fn random_word() -> Option<u64> {
     }
     None
 }
+
+// MONITOR arms a store-triggered wakeup with interrupts still masked. Rechecking
+// after MONITOR covers a notification between the queue scan and going idle.
+pub fn wait_for_store(signal: &'static AtomicU64, before: u64) -> bool {
+    // SAFETY: caller checked CPUID.MONITOR. The monitored address is permanent
+    // write-back host memory. Zero hints request the lightest idle state.
+    unsafe {
+        asm!("monitor", in("rax") signal.as_ptr(), in("rcx") 0usize, in("rdx") 0usize, options(nostack));
+        if signal.load(core::sync::atomic::Ordering::Acquire) == before {
+            asm!("mwait", in("rax") 0usize, in("rcx") 0usize, options(nostack));
+            return true;
+        }
+    }
+    false
+}

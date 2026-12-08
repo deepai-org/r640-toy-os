@@ -215,7 +215,7 @@ impl Sockets {
             return Some(n);
         }
         if self.reply_len != 0 {
-            if Link::socket_endpoint(self.slot).send(&self.reply[..self.reply_len]) {
+            if Link::socket_reply(self.slot, &self.reply[..self.reply_len]) {
                 self.reply_len = 0;
             }
             return None;
