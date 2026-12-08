@@ -243,6 +243,10 @@ Run the probe from a machine on the same Ethernet LAN.
 The probe checks ICMP, UDP `ping` → `pong`, fresh `ping` + nonce →
 `bare` + the same nonce, and rejection of an unsupported prefix. The largest
 probe needs an unfragmented 1,432-byte IPv4 packet. The kernel drops fragments.
+On the tested WireGuard path to the R640, a 1,392-byte UDP payload echoed
+successfully and 1,393 bytes timed out. Keep tunnel probes at or below
+1,392 bytes including the four-byte application prefix (1,388 nonce bytes).
+With ordinary IPv4 and UDP headers this makes a 1,420-byte IP packet.
 
 Build the diagnostic image to exercise application failure containment.
 

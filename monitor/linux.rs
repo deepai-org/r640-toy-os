@@ -6,6 +6,16 @@ use super::{
     vmx,
 };
 
+const WRITEV: u64 = 20;
+const CLOCK_GETTIME: u64 = 228;
+
+// Every argument form of a listed call must preserve guest mappings and JIT
+// state. Copy validation and reply delivery both run under the Linux VM lock.
+pub fn can_run_with_peers(nr: u64) -> bool {
+    matches!(nr, READ | WRITE | WRITEV | SENDTO | RECVFROM | POLL | EPOLL_CTL
+        | EPOLL_PWAIT | EPOLL_CREATE1 | CLOCK_GETTIME)
+}
+
 // A single baseline x86-64 CPU. Guest state switching preserves x87 and SSE.
 pub fn cpuid(leaf: u32) -> [u32; 4] {
     match leaf {
@@ -333,7 +343,7 @@ impl Process {
                 gpr[0] = ram.program_break(a as usize) as u64;
                 return Some(true);
             }
-            228 => {
+            CLOCK_GETTIME => {
                 if let Some((sec, ns)) = crate::ticks::clock(a) {
                     if !ram.user_range(b as usize, 16, true) {
                         Some(14)
@@ -458,7 +468,7 @@ impl Process {
                 }
             }
             SETSOCKOPT => Some(92),
-            20 => {
+            WRITEV => {
                 if c > 16 || !ram.user_range(b as usize, (c as usize) * 16, false) {
                     Some(14)
                 } else {
@@ -612,6 +622,14 @@ impl Process {
 mod tests {
     use super::*;
     static RAM: Ram = Ram::new();
+
+    #[test]
+    fn only_reviewed_syscalls_can_run_with_peers() {
+        let allowed = [0, 1, 7, 20, 44, 45, 228, 233, 281, 291];
+        for nr in (0..=1024).chain([1 << 30, 1 << 32, u64::MAX]) {
+            assert_eq!(can_run_with_peers(nr), allowed.contains(&nr), "syscall {nr}");
+        }
+    }
 
     #[test]
     fn pending_syscall_waits_only_for_an_empty_mailbox() {

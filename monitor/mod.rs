@@ -206,11 +206,9 @@ fn step(
     let syscall_exit = role == Role::Linux
         && reason == 0
         && vmx::read(fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0306;
-    // mmap, mprotect, munmap, brk and madvise can alter mappings or backing.
-    // Ordinary syscall copies share THREADS with mapping and JIT mutations.
-    let mapping_syscall = syscall_exit && matches!(cpu.regs.gpr[0], 9..=12 | 28);
+    let stop_for_syscall = syscall_exit && !super::linux::can_run_with_peers(cpu.regs.gpr[0]);
     let mut peers = 0;
-    let _exclusive = (role == Role::Linux && (mapping_syscall || reason == 48)).then(|| {
+    let _exclusive = (role == Role::Linux && (stop_for_syscall || reason == 48)).then(|| {
         LINUX_TRANSLATIONS.stop(|mask| {
             peers = mask;
             crate::smp::kick(mask);
