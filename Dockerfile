@@ -24,6 +24,13 @@ RUN TOY_IPV4=$TOY_IPV4 guest/build.sh /tmp/guests && export GUEST_DIR=/tmp/guest
     cargo build --locked --release --target x86_64-unknown-uefi && \
     mkdir /tmp/selected-linux && cp "$LINUX_HTTPD" /tmp/selected-linux/
 
-FROM scratch
+FROM scratch AS test-image
 COPY --from=build /src/target/x86_64-unknown-uefi/release/toy.efi /
 COPY --from=build /tmp/selected-linux/ /
+
+FROM build AS production-check
+RUN test "$LINUX_DIAGNOSTIC" = 0 && test "$APP_FAULT_TEST" = 0
+
+FROM scratch AS production
+COPY --from=production-check /src/target/x86_64-unknown-uefi/release/toy.efi /
+COPY --from=production-check /tmp/selected-linux/ /

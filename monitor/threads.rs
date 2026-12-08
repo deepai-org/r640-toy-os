@@ -4,7 +4,7 @@ use super::{
     vmx::{self, Registers, UserState},
 };
 
-const MAX_THREADS: usize = 4;
+use super::channel::THREAD_SLOTS as MAX_THREADS;
 const EFAULT: u64 = (-14i64) as u64;
 const EINVAL: u64 = (-22i64) as u64;
 const EAGAIN: u64 = (-11i64) as u64;
@@ -33,7 +33,7 @@ impl Thread {
             regs: Registers::new(),
             state: UserState::new(),
             signal_mask: 0,
-            syscall: super::linux::Process::new(),
+            syscall: super::linux::Process::new(0),
         }
     }
 }
@@ -41,7 +41,6 @@ pub struct Threads {
     slots: [Thread; MAX_THREADS],
     active: usize,
     next_id: u32,
-    pub retry: Option<(u64, u64)>,
 }
 impl Threads {
     pub const fn new() -> Self {
@@ -51,7 +50,6 @@ impl Threads {
             slots,
             active: 0,
             next_id: 2,
-            retry: None,
         }
     }
     pub fn schedule(&mut self, regs: &mut Registers) -> Option<bool> {
@@ -119,15 +117,6 @@ impl Threads {
                 self.slots[self.active].clear_tid = a as usize;
                 self.slots[self.active].id as u64
             }
-            302 if a == 0 && b == 3 && c == 0 => {
-                if !ram.user_range(d as usize, 16, true) {
-                    EFAULT
-                } else {
-                    ram.write(d as usize, &(512u64 * 1024).to_ne_bytes());
-                    ram.write(d as usize + 8, &u64::MAX.to_ne_bytes());
-                    0
-                }
-            }
             14 if d == 8 => {
                 if (b != 0 && !ram.user_range(b as usize, 8, false))
                     || (c != 0 && !ram.user_range(c as usize, 8, true))
@@ -179,7 +168,7 @@ impl Threads {
                     regs: child,
                     state,
                     signal_mask: self.slots[self.active].signal_mask,
-                    syscall: super::linux::Process::new(),
+                    syscall: super::linux::Process::new(i),
                 };
                 ram.write(c as usize, &id.to_ne_bytes());
                 u64::from(id)

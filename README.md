@@ -16,7 +16,7 @@ active VMCS. Unsupported placement fails during startup.
 |---|---|---|
 | Application | Decide how to answer UDP port 6400 | Receives an opaque request ID, payload length, and four-byte prefix. Returns the ID and four replacement bytes. |
 | HTTP task | Serve `GET /` and `GET /echo/<token>` on TCP port 80 | Receives HTTP bytes and an opaque request ID from the kernel. Its only writable IPC page is the HTTP response page. |
-| Linux HTTP process | Serve HTTP on port 8080 using static musl | Has private code, data and stack. Only the syscall proxy can access its socket IPC pages. |
+| Linux HTTP process | Serve HTTP on port 8080 using static musl | Has private code, data and stack. The syscall proxy and kernel sibling share its socket mailboxes. |
 | Kernel | Ethernet, ARP, IPv4, ICMP, UDP, and a TCP listener | Owns the TCP connection state and routes application bytes to the corresponding task. |
 | NIC driver | Poll the I350 rings and manage packet buffers | Exclusive use of function zero’s RX/TX queues and one kernel endpoint. The monitor performs register writes. |
 
@@ -71,12 +71,12 @@ Linux register arguments, and resumes at the next instruction. Other invalid
 instructions retain the normal fault policy.
 
 The [syscall proxy](monitor/linux.rs) accepts these x86-64 Linux syscall numbers.
-The [kernel socket service](guest/sockets.rs) owns the descriptors and TCP state.
+The [kernel sibling](guest/sockets.rs) owns descriptors, TCP state, blocking socket waits, the working directory and the reported stack limit.
 
 | Handler | Allowed syscalls |
 |---|---|
 | Socket IPC | `poll(7)` for listener readability, `setsockopt(54)` for SO_REUSEADDR, `read(0)`, `write(1)`, `close(3)`, `socket(41)`, `accept(43)`, `sendto(44)` and `recvfrom(45)` for connected streams, `bind(49)`, `listen(50)`, `getsockname(51)`, `accept4(288)` |
-| Read-only files and stdio | `openat(257)`, `newfstatat(262)`, `getcwd(79)` for the fixed root, `writev(20)` for standard output and error, `fcntl(72)` for F_GETFD on standard descriptors |
+| Read-only files and stdio | `openat(257)`, `newfstatat(262)`, `getcwd(79)` for the fixed root, `writev(20)` for standard output and error, `fcntl(72)` for descriptor flags and socket blocking mode |
 | Private memory and entropy | `mmap(9)` and `munmap(11)` for private anonymous storage, `mprotect(10)` for data and guard pages, `brk(12)`, `getrandom(318)` (up to 256 bytes per call) |
 | Time | `clock_gettime(228)` for realtime and monotonic clocks, in milliseconds |
 | Local thread setup | `arch_prctl(158)` with `ARCH_SET_FS`, `set_tid_address(218)` for the calling thread |
@@ -85,9 +85,13 @@ The [kernel socket service](guest/sockets.rs) owns the descriptors and TCP state
 
 Other syscall numbers return `-ENOSYS`. The proxy checks buffer permissions
 on every private page before copying. A blocked accept or read yields the Linux
-vCPU. An invalid published reply completes the call with `-EIO`. A successful
+thread. The kernel sibling retains a bounded request and rechecks it on network
+activity or close. Listener poll also observes a millisecond deadline on its
+monitor-written request page. A nonblocking operation that would wait returns
+`-EAGAIN`, including a connected recvfrom with MSG_DONTWAIT. An invalid
+published reply completes the call with `-EIO`. A successful
 read must carry exactly the returned byte count within the requested capacity.
-A peer that never publishes a reply can still leave the process waiting.
+Each of the four Linux thread slots has its own pair of mailboxes. Only the monitor and kernel sibling can access them. A missing reply stalls the calling thread. Other threads can continue unless they depend on it or on the same unresponsive service.
 
 Each forwarded syscall takes a VM exit and a mailbox round trip, with copying
 for buffer arguments. The shared-word benchmark measures a different operation.
@@ -204,7 +208,7 @@ probe needs an unfragmented 1,432-byte IPv4 packet. The kernel drops fragments.
 
 Build the diagnostic image to exercise application failure containment.
 
-    docker buildx build --build-arg APP_FAULT_TEST=1 --build-arg TOY_IPV4=0xc000020a --output type=local,dest=fault .
+    docker buildx build --target test-image --build-arg APP_FAULT_TEST=1 --build-arg TOY_IPV4=0xc000020a --output type=local,dest=fault .
     python3 smoke.py SERVER_IP --fault-test
 
 The diagnostic sends a privileged instruction from the CPL3 guest, after first

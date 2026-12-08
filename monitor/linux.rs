@@ -32,9 +32,12 @@ pub fn cpuid(leaf: u32) -> [u32; 4] {
 #[derive(Clone, Copy)]
 enum Reply {
     Scalar,
-    Poll,
-    Stat {
+    Poll {
         dst: usize,
+    },
+    Fixed {
+        dst: usize,
+        len: usize,
     },
     Address {
         dst: usize,
@@ -50,47 +53,37 @@ enum Reply {
     },
 }
 pub struct Process {
+    slot: usize,
     // A blocked syscall yields to the other guests, including on one CPU.
     pending: Option<Reply>,
-    poll: Option<PollWait>,
-}
-#[derive(Clone, Copy)]
-struct PollWait {
-    fd: i32,
-    dst: usize,
-    deadline: u64,
-    next_query: u64,
 }
 fn now_ms() -> u64 {
     crate::ticks::clock(1).map_or(0, |(s, n)| s * 1000 + n / 1_000_000)
 }
 impl Process {
-    pub const fn new() -> Self {
+    pub const fn new(slot: usize) -> Self {
         Self {
+            slot,
             pending: None,
-            poll: None,
         }
-    }
-    pub fn ipc_pending(&self) -> bool {
-        self.pending.is_some()
     }
     pub fn ready(&mut self, ram: &Ram, result: &mut u64) -> bool {
-        if self.pending.is_none() {
-            if let Some(poll) = self.poll {
-                if now_ms() >= poll.next_query {
-                    let mut packet = [0; HEADER];
-                    packet[..8].copy_from_slice(&POLL.to_le_bytes());
-                    packet[8..16].copy_from_slice(&(poll.fd as u64).to_le_bytes());
-                    if socket_endpoint().send(&packet) {
-                        self.pending = Some(Reply::Poll);
-                    }
-                }
-                return false;
-            }
+        let Some(expected) = self.pending else {
             return true;
+        };
+        let Some(endpoint) = socket_endpoint(self.slot) else {
+            self.pending = None;
+            *result = (-5i64) as u64;
+            return true;
+        };
+        if matches!(expected, Reply::Poll { .. }) {
+            endpoint
+                .own
+                .monotonic_ms
+                .store(now_ms(), core::sync::atomic::Ordering::Relaxed);
         }
         let mut response = [0; 8 + LIMIT];
-        let received = socket_endpoint().receive(&mut response);
+        let received = endpoint.receive(&mut response);
         self.complete(ram, result, received, &response)
     }
 
@@ -101,7 +94,6 @@ impl Process {
         let Some(expected) = self.pending.take() else {
             return true;
         };
-        let poll = self.poll.take();
         *result = (-5i64) as u64; // EIO unless the complete reply validates.
         let Received::Message(size) = received else {
             return true;
@@ -143,31 +135,21 @@ impl Process {
                     ram.write(len, &(SOCKADDR_BYTES as u32).to_ne_bytes());
                     true
                 }
-                Reply::Stat { dst } => {
-                    if ret != 0
-                        || data.len() != STAT_BYTES
-                        || !ram.user_range(dst, STAT_BYTES, true)
-                    {
+                Reply::Fixed { dst, len } => {
+                    if ret != 0 || data.len() != len || !ram.user_range(dst, len, true) {
                         return true;
                     }
                     ram.write(dst, data);
                     true
                 }
-                Reply::Poll => {
-                    let Some(mut wait) = poll else { return true };
+                Reply::Poll { dst } => {
                     if !data.is_empty()
                         || !matches!(ret, 0 | 1 | 32)
-                        || !ram.user_range(wait.dst, 2, true)
+                        || !ram.user_range(dst, 2, true)
                     {
                         return true;
                     }
-                    let now = now_ms();
-                    if ret == 0 && now < wait.deadline {
-                        wait.next_query = now.saturating_add(1);
-                        self.poll = Some(wait);
-                        return false;
-                    }
-                    ram.write(wait.dst, &(ret as i16).to_ne_bytes());
+                    ram.write(dst, &(ret as i16).to_ne_bytes());
                     *result = u64::from(ret != 0);
                     return true;
                 }
@@ -183,7 +165,11 @@ impl Process {
         let (nr, a, b, c) = (gpr[0], gpr[5], gpr[4], gpr[3]); // RAX, RDI, RSI, RDX
                                                               // The connected forms of sendto/recvfrom have read/write semantics.
         let nr = match nr {
-            SENDTO | RECVFROM if gpr[9] == 0 && gpr[7] == 0 && gpr[8] == 0 => {
+            SENDTO | RECVFROM
+                if (gpr[9] == 0 || (nr == RECVFROM && gpr[9] == MSG_DONTWAIT))
+                    && gpr[7] == 0
+                    && gpr[8] == 0 =>
+            {
                 if nr == SENDTO {
                     WRITE
                 } else {
@@ -237,19 +223,38 @@ impl Process {
                     .map_or(0, |errno| (-i64::from(errno)) as u64);
                 return Some(true);
             }
-            79 if b < 2 => Some(34), // ERANGE: "/" plus terminator
-            79 if !ram.user_range(a as usize, 2, true) => Some(14),
-            79 => {
-                ram.write(a as usize, b"/\0");
-                gpr[0] = 2;
-                return Some(true);
+            GETCWD => {
+                let capacity = b.min(2) as usize;
+                if capacity >= 2 && !ram.user_range(a as usize, capacity, true) {
+                    Some(14)
+                } else {
+                    args = [nr, 0, 0, capacity as u64];
+                    expected = Reply::Read {
+                        dst: a as usize,
+                        capacity,
+                    };
+                    None
+                }
             }
-            72 if a <= 2 && b == 1 => {
-                gpr[0] = 0;
-                return Some(true);
-            } // F_GETFD on stdio
-            FCNTL if matches!(b, 1 | 2) && a > 2 => None,
-            FCNTL => Some(22),
+            PRLIMIT64 if a == 0 && b == 3 && c == 0 => {
+                let dst = gpr[9] as usize;
+                if !ram.user_range(dst, 16, true) {
+                    Some(14)
+                } else {
+                    args = [nr, 0, 0, 0];
+                    expected = Reply::Fixed { dst, len: 16 };
+                    None
+                }
+            }
+            FCNTL => {
+                // Getter and unsupported commands have no argument buffer.
+                args[3] = if matches!(b, 2 | 4) {
+                    c as u32 as u64
+                } else {
+                    0
+                };
+                None
+            }
             12 => {
                 gpr[0] = ram.program_break(a as usize) as u64;
                 return Some(true);
@@ -299,11 +304,6 @@ impl Process {
                 return Some(true);
             }
             158 => Some(22),
-            // One thread, no clone or futex waiters. 1 is its TID.
-            218 => {
-                gpr[0] = 1;
-                return Some(true);
-            }
             60 | 231 => return Some(false),
             OPENAT | NEWFSTATAT => {
                 if nr == NEWFSTATAT && !ram.user_range(c as usize, STAT_BYTES, true) {
@@ -325,7 +325,10 @@ impl Process {
                             args[2] = 0;
                             if nr == NEWFSTATAT {
                                 args[3] = gpr[9];
-                                expected = Reply::Stat { dst: c as usize };
+                                expected = Reply::Fixed {
+                                    dst: c as usize,
+                                    len: STAT_BYTES,
+                                };
                             }
                             error = None;
                             break;
@@ -347,18 +350,15 @@ impl Process {
                     } else {
                         let fd = i32::from_ne_bytes([p[0], p[1], p[2], p[3]]);
                         let timeout = c as i32;
-                        self.poll = Some(PollWait {
-                            fd,
+                        let deadline = if timeout < 0 {
+                            u64::MAX
+                        } else {
+                            now_ms().saturating_add(timeout as u64)
+                        };
+                        expected = Reply::Poll {
                             dst: a as usize + 6,
-                            deadline: if timeout < 0 {
-                                u64::MAX
-                            } else {
-                                now_ms() + timeout as u64
-                            },
-                            next_query: 0,
-                        });
-                        expected = Reply::Poll;
-                        args = [POLL, fd as u64, 0, 0];
+                        };
+                        args = [POLL, fd as u64, 0, deadline];
                         None
                     }
                 }
@@ -401,8 +401,12 @@ impl Process {
                     err
                 }
             }
-            SOCKET | LISTEN | CLOSE => None,
-            ACCEPT4 if !matches!(gpr[9], 0 | SOCK_CLOEXEC) => Some(22),
+            SOCKET => None,
+            LISTEN | CLOSE => {
+                args = [nr, a, if nr == LISTEN { b } else { 0 }, 0];
+                None
+            }
+            ACCEPT4 if gpr[9] & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 => Some(22),
             ACCEPT | ACCEPT4 if b == 0 => {
                 args = [ACCEPT, a, 0, if nr == ACCEPT4 { gpr[9] } else { 0 }];
                 None
@@ -438,7 +442,7 @@ impl Process {
                 if !ram.user_range(b as usize, count, matches!(nr, READ | GETDENTS64)) {
                     Some(14)
                 } else {
-                    args[2] = 0;
+                    args[2] = if gpr[0] == RECVFROM { gpr[9] } else { 0 };
                     args[3] = count as u64; // never forward a guest address
                     if matches!(nr, READ | GETDENTS64) {
                         expected = Reply::Read {
@@ -466,10 +470,9 @@ impl Process {
         for (slot, arg) in packet[..HEADER].chunks_exact_mut(8).zip(args) {
             slot.copy_from_slice(&arg.to_le_bytes());
         }
-        if socket_endpoint().send(&packet[..size]) {
+        if socket_endpoint(self.slot)?.send(&packet[..size]) {
             self.pending = Some(expected);
         } else {
-            self.poll = None;
             gpr[0] = (-11i64) as u64;
         }
         Some(true)
@@ -484,7 +487,7 @@ mod tests {
     #[test]
     fn pending_syscall_waits_only_for_an_empty_mailbox() {
         let mut process = Process {
-            poll: None,
+            slot: 0,
             pending: Some(Reply::Scalar),
         };
         let mut result = 17;
@@ -527,7 +530,7 @@ mod tests {
             (Reply::Write { capacity: 2 }, 3, 0, -5),
         ] {
             let mut process = Process {
-                poll: None,
+                slot: 0,
                 pending: Some(expected),
             };
             let mut packet = [0; 16];
@@ -552,14 +555,14 @@ mod tests {
             .init(&MAPPED, Role::Linux, include_bytes!(env!("LINUX_HTTPD")))
             .unwrap();
         let dst = STACK_TOP - 4096;
-        let endpoint = socket_endpoint();
+        let endpoint = socket_endpoint(0).unwrap();
         let kernel = Endpoint {
             outbound: Direction::SocketReturn,
             own: endpoint.peer,
             peer: endpoint.own,
         };
         for nr in (0..=1024).chain([0x4000_0000, u64::MAX]) {
-            let mut process = Process::new();
+            let mut process = Process::new(0);
             let mut regs = [0; 15];
             regs[0] = nr;
             if nr == 49 {
@@ -579,7 +582,7 @@ mod tests {
             let received = kernel.receive(&mut wire);
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
-                0 | 1 | 3 | 41 | 43 | 44 | 45 | 49 | 50 | 217 | 288 => {
+                0 | 1 | 3 | 41 | 43 | 44 | 45 | 49 | 50 | 72 | 79 | 217 | 288 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
                         received,
@@ -612,13 +615,11 @@ mod tests {
                     assert!(process.pending.is_none());
                     match nr {
                         51 | 228 | 257 | 262 => assert!(alive && regs[0] as i64 == -14),
-                        79 => assert!(alive && regs[0] as i64 == -34),
                         54 => assert!(alive && regs[0] as i64 == -92),
-                        7 | 9 | 10 | 11 | 72 => assert!(alive && regs[0] as i64 == -22),
+                        7 | 9 | 10 | 11 => assert!(alive && regs[0] as i64 == -22),
                         12 => assert!(alive && regs[0] >= (4 << 20)),
                         158 => assert!(alive && regs[0] == 0),
                         318 => assert!(alive && regs[0] == 0),
-                        218 => assert!(alive && regs[0] == 1),
                         60 | 231 => assert!(!alive),
                         _ => assert!(alive && regs[0] as i64 == -38, "syscall {nr}"),
                     }

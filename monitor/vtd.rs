@@ -53,7 +53,7 @@ impl Domain {
             complete: AtomicU32::new(0),
         }
     }
-    fn map_nic(&mut self, bdf: u16, ram: &Ram, size: usize, cap: u64) {
+    fn map_nic(&mut self, bdf: u16, ram: &Ram, size: usize, cap: u64) -> Option<()> {
         self.root.0[usize::from(bdf >> 8) * 2] = self.context.addr() | 1;
         let slot = usize::from(bdf & 255) * 2;
         self.context.0[slot] = self.l4.addr() | 1;
@@ -71,8 +71,9 @@ impl Domain {
                 1..=8 => 3,
                 _ => 1,
             };
-            self.l1.0[addr / PAGE] = ram.physical(addr) | permissions;
+            self.l1.0[addr / PAGE] = ram.physical(addr)? | permissions;
         }
+        Some(())
     }
     pub fn install(&mut self, r: Mmio, bdf: u16, ram: &Ram, size: usize) -> Option<()> {
         let cap = r.r64(CAP)?;
@@ -96,7 +97,7 @@ impl Domain {
         if r.r32(GSTS)? & (QI | TE | IR) != 0 {
             return None;
         }
-        self.map_nic(bdf, ram, size, cap);
+        self.map_nic(bdf, ram, size, cap)?;
         // Global context-cache, IOTLB and interrupt-entry invalidations, followed
         // by a write-completion descriptor. No requester has bus mastering yet.
         self.queue.0[0] = 0x11;
@@ -140,7 +141,7 @@ mod tests {
         static RAM: Ram = Ram::new();
         let mut domain = Domain::new();
         let bdf = 0x1900;
-        domain.map_nic(bdf, &RAM, 17 * PAGE, 1 << 22);
+        domain.map_nic(bdf, &RAM, 17 * PAGE, 1 << 22).unwrap();
         assert_eq!(domain.root.0.iter().filter(|e| **e != 0).count(), 1);
         assert_eq!(domain.root.0[2 * 0x19], domain.context.addr() | 1);
         for (f, entry) in domain.context.0.chunks_exact(2).enumerate() {
@@ -162,7 +163,7 @@ mod tests {
                 if perms == 0 {
                     0
                 } else {
-                    RAM.physical(i * PAGE) | perms
+                    RAM.physical(i * PAGE).unwrap() | perms
                 }
             );
         }

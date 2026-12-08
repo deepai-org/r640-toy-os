@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // x86-64 Linux syscall numbers. A call is four little-endian words (number
 // and three scalar arguments) followed by optional copied bytes. A return
-// is a signed word followed by read data. One synchronous call is in flight.
+// is a signed word followed by read data. Each thread slot can have one call in flight.
 pub const READ: u64 = 0;
 pub const WRITE: u64 = 1;
 pub const CLOSE: u64 = 3;
@@ -14,6 +14,10 @@ pub const SENDTO: u64 = 44;
 pub const RECVFROM: u64 = 45;
 pub const GETSOCKNAME: u64 = 51;
 pub const ACCEPT4: u64 = 288;
+pub const GETCWD: u64 = 79;
+pub const PRLIMIT64: u64 = 302;
+pub const MSG_DONTWAIT: u64 = 0x40;
+pub const SOCK_NONBLOCK: u64 = 0x800;
 pub const SOCK_CLOEXEC: u64 = 0x80000;
 pub const SOCKADDR_BYTES: usize = 16;
 pub const BIND: u64 = 49;

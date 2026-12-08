@@ -105,22 +105,7 @@ impl Monitor {
 fn step(cpu: &mut vmx::Cpu, role: Role, device: Option<&mut nic::Device>) -> Option<()> {
     let ram = &RAM[4];
     if role == Role::Linux {
-        // Only the active thread can own a request on the shared IPC endpoint.
-        // A poll between queries may yield the vCPU to another Linux thread.
-        let syscall = cpu.threads.syscall();
-        if syscall.ipc_pending() {
-            syscall.ready(ram, &mut cpu.regs.gpr[0]);
-        }
-        if syscall.ipc_pending() {
-            return Some(());
-        }
         cpu.select()?;
-        if let Some((nr, rip)) = cpu.threads.retry.take() {
-            if cpu.regs.gpr[0] == (-11i64) as u64 {
-                cpu.regs.gpr[0] = nr;
-                vmx::resume_syscall(rip)?;
-            }
-        }
         if !cpu.threads.schedule(&mut cpu.regs)?
             || !cpu.threads.syscall().ready(ram, &mut cpu.regs.gpr[0])
         {
@@ -145,9 +130,6 @@ fn step(cpu: &mut vmx::Cpu, role: Role, device: Option<&mut nic::Device>) -> Opt
                 cpu.regs.gpr[0] = result;
             } else {
                 cpu.alive = cpu.threads.syscall().call(ram, &mut cpu.regs.gpr)?;
-                if matches!(nr, 0 | 43 | 45 | 288) {
-                    cpu.threads.retry = Some((nr, rip as u64));
-                }
             }
             if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
                 let report = channel::TEST_REPORT;

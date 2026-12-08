@@ -19,8 +19,8 @@ SECTIONS {
     } :NONE
     ASSERT(RX_PAGE == 0x160000 && TX_PAGE == 0x161000 &&
            REQUEST_PAGE == 0x162000 && RESPONSE_PAGE == 0x163000 &&
-           WEB_REQUEST == 0x164000 && WEB_RESPONSE == 0x165000 && SOCKET_CALL == 0x166000 && SOCKET_RETURN == 0x167000 && SIZEOF(.ipc) == 0x8000, "IPC page layout mismatch")
-    .report 0x168000 (NOLOAD) : { KEEP(*(.ipc.report)) } :NONE
+           WEB_REQUEST == 0x164000 && WEB_RESPONSE == 0x165000 && SOCKET_CALL == 0x166000 && SOCKET_RETURN == 0x16a000 && SIZEOF(.ipc) == 0xe000, "IPC page layout mismatch")
+    .report 0x16e000 (NOLOAD) : { KEEP(*(.ipc.report)) } :NONE
     . = 0x180000;
     .dma (NOLOAD) : { *(.dma.rx_ring) rx_ring_end = .; *(.dma.tx_ring) tx_ring_end = .;
         . = ALIGN(4096); rx_start = .; *(.dma.rx)

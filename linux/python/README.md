@@ -32,7 +32,7 @@ context containing the previously built ELF. The default build still selects
 the musl server.
 
     docker buildx build --build-context linux-payload=/tmp/toy-python \
-      --build-arg LINUX_EXECUTABLE=python --build-arg LINUX_DIAGNOSTIC=1 \
+      --build-arg LINUX_EXECUTABLE=python --target test-image --build-arg LINUX_DIAGNOSTIC=1 \
       --build-arg TOY_IPV4=0xc000020a --output type=local,dest=out .
 
 The diagnostic kernel reports the Linux guest's first ENOSYS, exit status
@@ -90,7 +90,7 @@ The stock CLI also passed on DV768M2 with the numeric bind address and
 open, finishes a second request, then terminates the first set of headers
 and checks both file bodies. It passed separately on the LAN and WireGuard.
 Waiting for the listener between poll queries must let another Linux thread
-run. Only one kernel IPC transaction can be outstanding on the shared endpoint.
+run. Each Linux thread slot now has its own IPC endpoint, so each can have one outstanding kernel request.
 
 To rebuild the stock CLI image for this server from the repository root:
 
@@ -101,3 +101,8 @@ To rebuild the stock CLI image for this server from the repository root:
       --build-arg LINUX_BIND=192.168.1.253 --build-arg TOY_IPV4=0xc0a801fd \
       -o type=local,dest=/tmp/toy-stock-server .
     python3 linux/python/check-files.py 192.168.1.253 --overlap
+
+The shared-core probe on DV768M2 exited zero after checking a poll timeout,
+EAGAIN on nonblocking accept, and reading and changing the listener flags.
+The default production Docker target rejects enabled diagnostic or fault-test
+flags. Select the explicit test-image target for instrumented firmware.

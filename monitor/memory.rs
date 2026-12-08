@@ -5,8 +5,8 @@ use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 pub const PAGE: usize = 4096;
 pub const ENTRY: usize = 0x10_0000;
-use super::channel::{Direction, Page as Mailbox};
-static MAILBOXES: [Mailbox; 8] = [const { Mailbox::empty() }; 8];
+use super::channel::{Direction, Page as Mailbox, MAILBOX_COUNT};
+static MAILBOXES: [Mailbox; MAILBOX_COUNT] = [const { Mailbox::empty() }; MAILBOX_COUNT];
 pub const DMA: usize = 0x18_0000;
 pub const STACK_TOP: usize = 0x20_0000;
 pub const GDT: usize = 0x4000;
@@ -35,12 +35,15 @@ pub struct Ram(
 );
 const LINUX_SP: usize = STACK_TOP - 8192;
 pub const LINUX_RANDOM: usize = LINUX_SP + 384;
-pub fn socket_endpoint() -> super::channel::Endpoint<'static> {
-    super::channel::Endpoint {
-        outbound: Direction::SocketCall,
-        own: &MAILBOXES[Direction::SocketCall as usize],
-        peer: &MAILBOXES[Direction::SocketReturn as usize],
+pub fn socket_endpoint(slot: usize) -> Option<super::channel::Endpoint<'static>> {
+    if slot >= super::channel::THREAD_SLOTS {
+        return None;
     }
+    Some(super::channel::Endpoint {
+        outbound: Direction::SocketCall,
+        own: &MAILBOXES[Direction::SocketCall.index() + slot],
+        peer: &MAILBOXES[Direction::SocketReturn.index() + slot],
+    })
 }
 impl Ram {
     pub const fn new() -> Self {
@@ -58,12 +61,13 @@ impl Ram {
         ram.3 = Some(high);
         ram
     }
-    fn bytes(&self, addr: usize) -> &[AtomicU8] {
-        if addr < STACK_TOP {
-            &self.0[addr..]
+    fn bytes(&self, addr: usize, len: usize) -> Option<&[AtomicU8]> {
+        let (backing, start) = if addr < STACK_TOP {
+            (&self.0[..], addr)
         } else {
-            &self.3.expect("Linux high memory").0[addr - HIGH_BASE..]
-        }
+            (&self.3?.0[..], addr.checked_sub(HIGH_BASE)?)
+        };
+        backing.get(start..start.checked_add(len)?)
     }
     fn limit(&self) -> usize {
         if self.3.is_some() {
@@ -92,7 +96,10 @@ impl Ram {
         }
         for page in (before.min(after)..before.max(after)).step_by(PAGE) {
             if after > before {
-                for byte in &self.bytes(page)[..PAGE] {
+                let Some(bytes) = self.bytes(page, PAGE) else {
+                    return old;
+                };
+                for byte in bytes {
                     byte.store(0, Relaxed);
                 }
                 self.word(0x6000 + page / PAGE * 8, page as u64 | 0x67);
@@ -132,7 +139,7 @@ impl Ram {
             available += PAGE;
             if available == size {
                 for p in (page..page + size).step_by(PAGE) {
-                    for byte in &self.bytes(p)[..PAGE] {
+                    for byte in self.bytes(p, PAGE).ok_or(12)? {
                         byte.store(0, Relaxed);
                     }
                     self.anon_protection(p, prot);
@@ -193,13 +200,17 @@ impl Ram {
         }
         Ok(())
     }
-    pub fn physical(&self, guest: usize) -> u64 {
-        &self.bytes(guest)[0] as *const AtomicU8 as u64
+    pub fn physical(&self, guest: usize) -> Option<u64> {
+        Some(self.bytes(guest, 1)?.as_ptr() as u64)
     }
-    pub fn write(&self, addr: usize, bytes: &[u8]) {
-        for (slot, b) in self.bytes(addr)[..bytes.len()].iter().zip(bytes) {
+    pub fn write(&self, addr: usize, bytes: &[u8]) -> bool {
+        let Some(range) = self.bytes(addr, bytes.len()) else {
+            return false;
+        };
+        for (slot, b) in range.iter().zip(bytes) {
             slot.store(*b, Relaxed);
         }
+        true
     }
     pub fn start(&self, role: Role) -> (u64, u64) {
         if role == Role::Linux {
@@ -224,13 +235,18 @@ impl Ram {
     }
     pub fn is_syscall(&self, rip: usize) -> bool {
         self.permitted(rip, 2, EXEC)
-            && self.bytes(rip)[0].load(Relaxed) == 0x0f
-            && self.bytes(rip + 1)[0].load(Relaxed) == 0x05
+            && self
+                .bytes(rip, 2)
+                .is_some_and(|v| v[0].load(Relaxed) == 0x0f && v[1].load(Relaxed) == 0x05)
     }
-    pub fn read(&self, addr: usize, dst: &mut [u8]) {
-        for (b, slot) in dst.iter_mut().zip(self.bytes(addr)) {
+    pub fn read(&self, addr: usize, dst: &mut [u8]) -> bool {
+        let Some(range) = self.bytes(addr, dst.len()) else {
+            return false;
+        };
+        for (b, slot) in dst.iter_mut().zip(range) {
             *b = slot.load(Relaxed);
         }
+        true
     }
     fn word(&self, addr: usize, value: u64) {
         self.write(addr, &value.to_le_bytes());
@@ -284,7 +300,7 @@ impl Ept {
             if *slot != 0 {
                 return None;
             }
-            *slot = ram.physical(page) | WB | perms;
+            *slot = ram.physical(page)? | WB | perms;
             ram.1[page / PAGE].store(perms as u8, Relaxed);
         }
         Some(())
@@ -511,8 +527,10 @@ impl Ept {
             } else {
                 continue;
             };
-            self.ram[0].0[direction.address() / PAGE] =
-                (&MAILBOXES[direction as usize] as *const Mailbox as u64) | WB | perms;
+            for slot in 0..direction.pages() {
+                self.ram[0].0[direction.address() / PAGE + slot] =
+                    (&MAILBOXES[direction.index() + slot] as *const Mailbox as u64) | WB | perms;
+            }
         }
         if role == Role::Kernel
             && (option_env!("APP_FAULT_TEST") == Some("1")

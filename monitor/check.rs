@@ -40,7 +40,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
     .enumerate()
     {
         let mut ept = Ept::new();
-        assert_eq!(RAM[i].physical(0) % PAGE as u64, 0);
+        assert_eq!(RAM[i].physical(0).unwrap() % PAGE as u64, 0);
         let dma = ept.init(&RAM[i], role, images[i]).unwrap();
         for (dir, perms) in channel::Direction::ALL.into_iter().zip([
             [0, 1, 3, 0, 0],
@@ -52,7 +52,9 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             [0, 1, 0, 0, 0],
             [0, 3, 0, 0, 0],
         ]) {
-            assert_eq!(ept.permissions(dir.address()), perms[i]);
+            for slot in 0..dir.pages() {
+                assert_eq!(ept.permissions(dir.address() + slot * PAGE), perms[i]);
+            }
         }
         let entry = |address| {
             let mut bytes = [0; 8];
@@ -146,7 +148,13 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         assert_eq!(ept.permissions(DMA), if i == 2 { 3 } else { 0 });
         assert_eq!(ept.permissions(DMA + dma), 0);
         for j in 0..i {
-            assert!(RAM[i].physical(0).abs_diff(RAM[j].physical(0)) >= STACK_TOP as u64);
+            assert!(
+                RAM[i]
+                    .physical(0)
+                    .unwrap()
+                    .abs_diff(RAM[j].physical(0).unwrap())
+                    >= STACK_TOP as u64
+            );
         }
     }
 }
@@ -354,4 +362,40 @@ fn directory_records_fit_entirely_and_eof_is_stable() {
     assert_eq!(names, [b".".as_slice(), b"..", b"hello.txt"]);
     assert_eq!(files.entries(fd, &mut buf), Ok(0));
     assert_eq!(files.read(fd, &mut buf), Err(-21));
+}
+
+#[test]
+fn guest_memory_copies_require_contiguous_backing() {
+    static RAM: Ram = Ram::new();
+    let mut out = [3; 2];
+    for addr in [STACK_TOP - 1, STACK_TOP, 4 << 20, usize::MAX] {
+        assert!(!RAM.write(addr, &[7; 2]));
+        assert!(!RAM.read(addr, &mut out));
+        assert_eq!(out, [3; 2]);
+    }
+    assert!(RAM.read(STACK_TOP - 1, &mut out[..1]));
+    assert_eq!(out[0], 0);
+}
+
+#[test]
+fn unanswered_linux_thread_does_not_occupy_another_threads_mailbox() {
+    use channel::{Direction, Endpoint, Received};
+    use memory::socket_endpoint;
+    assert!(socket_endpoint(channel::THREAD_SLOTS).is_none());
+    assert!(socket_endpoint(usize::MAX).is_none());
+    let stalled = socket_endpoint(2).unwrap();
+    let running = socket_endpoint(3).unwrap();
+    assert!(stalled.send(&[0; 32]));
+    assert!(running.send(&[0; 32]));
+    let kernel = Endpoint {
+        outbound: Direction::SocketReturn,
+        own: running.peer,
+        peer: running.own,
+    };
+    assert_eq!(kernel.receive(&mut [0; 32]), Received::Message(32));
+    assert!(kernel.send(&42u64.to_le_bytes()));
+    let mut bytes = [0; 8];
+    assert_eq!(stalled.receive(&mut bytes), Received::Empty);
+    assert_eq!(running.receive(&mut bytes), Received::Message(8));
+    assert_eq!(u64::from_le_bytes(bytes), 42);
 }

@@ -27,10 +27,12 @@ pub static WEB_REQUEST: Page = Page::empty();
 pub static WEB_RESPONSE: Page = Page::empty();
 #[link_section = ".ipc.socket_call"]
 #[no_mangle]
-pub static SOCKET_CALL: Page = Page::empty();
+pub static SOCKET_CALL: [Page; channel::THREAD_SLOTS] =
+    [const { Page::empty() }; channel::THREAD_SLOTS];
 #[link_section = ".ipc.socket_return"]
 #[no_mangle]
-pub static SOCKET_RETURN: Page = Page::empty();
+pub static SOCKET_RETURN: [Page; channel::THREAD_SLOTS] =
+    [const { Page::empty() }; channel::THREAD_SLOTS];
 #[cfg(all(role = "kernel", app_fault_test))]
 #[link_section = ".ipc.report"]
 #[no_mangle]
@@ -55,8 +57,8 @@ impl Link {
             Direction::Response => &RESPONSE_PAGE,
             Direction::WebRequest => &WEB_REQUEST,
             Direction::WebResponse => &WEB_RESPONSE,
-            Direction::SocketCall => &SOCKET_CALL,
-            Direction::SocketReturn => &SOCKET_RETURN,
+            Direction::SocketCall => &SOCKET_CALL[0],
+            Direction::SocketReturn => &SOCKET_RETURN[0],
         };
         Self {
             endpoint: Endpoint {
@@ -79,8 +81,12 @@ impl Link {
         Self::open(dir)
     }
     #[cfg(role = "kernel")]
-    pub fn sockets() -> Self {
-        Self::open(Direction::SocketReturn)
+    pub fn socket_endpoint(slot: usize) -> Endpoint<'static> {
+        Endpoint {
+            outbound: Direction::SocketReturn,
+            own: &SOCKET_RETURN[slot],
+            peer: &SOCKET_CALL[slot],
+        }
     }
     #[cfg(role = "kernel")]
     pub fn web() -> Self {

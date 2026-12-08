@@ -3,14 +3,16 @@
 // publication counter and acknowledgment for the reverse direction.
 use core::mem::size_of;
 use core::sync::atomic::{
-    AtomicU32, AtomicU8,
+    AtomicU32, AtomicU64, AtomicU8,
     Ordering::{Acquire, Relaxed, Release},
 };
 
 pub const BASE: usize = 0x160000;
 // Diagnostic builds use a reserved byte of the request page as a harmless canary.
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
-pub const TEST_REPORT: usize = BASE + 8 * 4096;
+pub const THREAD_SLOTS: usize = 4;
+pub const MAILBOX_COUNT: usize = 6 + 2 * THREAD_SLOTS;
+pub const TEST_REPORT: usize = BASE + MAILBOX_COUNT * 4096;
 pub const MAC_BYTES: usize = 6;
 const ETHERNET_HEADER: usize = 2 * MAC_BYTES + 2;
 pub const FRAME_CAPACITY: usize = 2048;
@@ -54,7 +56,19 @@ impl Direction {
         Self::SocketReturn,
     ];
     pub const fn address(self) -> usize {
-        BASE + self as usize * 4096
+        BASE + self.index() * 4096
+    }
+    pub const fn index(self) -> usize {
+        match self {
+            Self::SocketReturn => Self::SocketCall as usize + THREAD_SLOTS,
+            _ => self as usize,
+        }
+    }
+    pub const fn pages(self) -> usize {
+        match self {
+            Self::SocketCall | Self::SocketReturn => THREAD_SLOTS,
+            _ => 1,
+        }
     }
     pub const fn owner(self) -> Role {
         match self {
@@ -99,6 +113,7 @@ pub struct Page {
     length: AtomicU32,
     payload: [AtomicU8; MAX_FRAME],
     pub canary: AtomicU8,
+    pub monotonic_ms: AtomicU64, // Monitor-written on Linux poll requests only.
 }
 const _: () = assert!(core::mem::size_of::<Page>() == 4096);
 impl Page {
@@ -109,6 +124,7 @@ impl Page {
             length: AtomicU32::new(0),
             payload: [const { AtomicU8::new(0) }; MAX_FRAME],
             canary: AtomicU8::new(0),
+            monotonic_ms: AtomicU64::new(0),
         }
     }
 }
