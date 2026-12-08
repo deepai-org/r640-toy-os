@@ -10,7 +10,7 @@ use core::sync::atomic::{
 pub const BASE: usize = 0x160000;
 // Diagnostic builds use a reserved byte of the request page as a harmless canary.
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
-pub const TEST_REPORT: usize = BASE + 4 * 4096;
+pub const TEST_REPORT: usize = BASE + 6 * 4096;
 pub const MAC_BYTES: usize = 6;
 const ETHERNET_HEADER: usize = 2 * MAC_BYTES + 2;
 pub const FRAME_CAPACITY: usize = 2048;
@@ -20,6 +20,7 @@ pub const MAX_FRAME: usize = MAC_BYTES + FRAME_CAPACITY;
 pub const TOKEN_BYTES: usize = size_of::<u64>();
 pub const PREFIX_START: usize = TOKEN_BYTES + size_of::<u16>();
 pub const PREFIX_BYTES: usize = 4;
+pub const WEB_LIMIT: usize = 1024;
 pub const REQUEST_BYTES: usize = PREFIX_START + PREFIX_BYTES;
 pub const RESPONSE_BYTES: usize = TOKEN_BYTES + PREFIX_BYTES;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,7 @@ pub enum Role {
     App,
     Kernel,
     Nic,
+    Web,
 }
 #[derive(Clone, Copy)]
 pub enum Direction {
@@ -34,17 +36,27 @@ pub enum Direction {
     Tx,
     Request,
     Response,
+    WebRequest,
+    WebResponse,
 }
 impl Direction {
-    pub const ALL: [Self; 4] = [Self::Rx, Self::Tx, Self::Request, Self::Response];
+    pub const ALL: [Self; 6] = [
+        Self::Rx,
+        Self::Tx,
+        Self::Request,
+        Self::Response,
+        Self::WebRequest,
+        Self::WebResponse,
+    ];
     pub const fn address(self) -> usize {
         BASE + self as usize * 4096
     }
     pub const fn owner(self) -> Role {
         match self {
             Self::Rx => Role::Nic,
-            Self::Tx | Self::Request => Role::Kernel,
+            Self::Tx | Self::Request | Self::WebRequest => Role::Kernel,
             Self::Response => Role::App,
+            Self::WebResponse => Role::Web,
         }
     }
     pub const fn reverse(self) -> Self {
@@ -53,6 +65,8 @@ impl Direction {
             Self::Tx => Self::Rx,
             Self::Request => Self::Response,
             Self::Response => Self::Request,
+            Self::WebRequest => Self::WebResponse,
+            Self::WebResponse => Self::WebRequest,
         }
     }
     fn permits(self, size: usize) -> bool {
@@ -61,6 +75,9 @@ impl Direction {
             Self::Tx => (ETHERNET_HEADER..=FRAME_CAPACITY).contains(&size),
             Self::Request => size == REQUEST_BYTES,
             Self::Response => size == RESPONSE_BYTES,
+            Self::WebRequest | Self::WebResponse => {
+                (TOKEN_BYTES + 1..=TOKEN_BYTES + WEB_LIMIT).contains(&size)
+            }
         }
     }
 }

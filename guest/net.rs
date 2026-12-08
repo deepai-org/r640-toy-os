@@ -18,14 +18,14 @@ const fn ipv4(hex: &str) -> [u8; 4] {
     }
     value.to_be_bytes()
 }
-const ADDRESS: [u8; 4] = ipv4(env!("TOY_IPV4"));
+pub(crate) const ADDRESS: [u8; 4] = ipv4(env!("TOY_IPV4"));
 fn word(p: &[u8], i: usize) -> u16 {
     u16::from_be_bytes([p[i], p[i + 1]])
 }
 fn put(p: &mut [u8], i: usize, v: u16) {
     p[i..i + 2].copy_from_slice(&v.to_be_bytes());
 }
-fn checksum(p: &[u8]) -> u16 {
+pub(crate) fn checksum(p: &[u8]) -> u16 {
     let mut sum = 0u32;
     for pair in p.chunks(2) {
         sum += u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]) as u32;

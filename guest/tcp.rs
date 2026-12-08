@@ -1,0 +1,238 @@
+#![forbid(unsafe_code)]
+use crate::link::{
+    channel::{TOKEN_BYTES, WEB_LIMIT},
+    Link,
+};
+use crate::net::{checksum, ADDRESS};
+
+const IP: usize = 14;
+const TCP: usize = IP + 20;
+const DATA: usize = TCP + 20;
+const PORT: u16 = 80;
+const FIN: u8 = 1;
+const SYN: u8 = 2;
+const RST: u8 = 4;
+const PSH: u8 = 8;
+const ACK: u8 = 16;
+
+fn word(p: &[u8], i: usize) -> u16 {
+    u16::from_be_bytes([p[i], p[i + 1]])
+}
+fn seq(p: &[u8], i: usize) -> u32 {
+    u32::from_be_bytes(p[i..i + 4].try_into().unwrap())
+}
+fn tcp_sum(src: &[u8], dst: &[u8], segment: &[u8]) -> u16 {
+    let mut pseudo = [0; 12];
+    pseudo[..4].copy_from_slice(src);
+    pseudo[4..8].copy_from_slice(dst);
+    pseudo[9] = 6;
+    pseudo[10..].copy_from_slice(&(segment.len() as u16).to_be_bytes());
+    let sum = u32::from(!checksum(&pseudo)) + u32::from(!checksum(segment));
+    !((sum as u16).wrapping_add((sum >> 16) as u16))
+}
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Phase {
+    Idle,
+    Handshake,
+    Reading,
+    Dispatch,
+    Waiting,
+    Closing,
+}
+
+// One bounded HTTP connection. A fresh SYN can replace an abandoned client.
+// HTTP bytes are the only network input delivered to the web task.
+pub struct Server {
+    phase: Phase,
+    local_mac: [u8; 6],
+    peer_mac: [u8; 6],
+    peer_ip: [u8; 4],
+    port: u16,
+    token: u64,
+    initial_rx: u32,
+    rx: u32,
+    tx: u32,
+    message: [u8; TOKEN_BYTES + WEB_LIMIT],
+    used: usize,
+}
+impl Server {
+    pub fn new() -> Self {
+        Self {
+            phase: Phase::Idle,
+            local_mac: [0; 6],
+            peer_mac: [0; 6],
+            peer_ip: [0; 4],
+            port: 0,
+            token: 0,
+            initial_rx: 0,
+            rx: 0,
+            tx: 0,
+            message: [0; TOKEN_BYTES + WEB_LIMIT],
+            used: 0,
+        }
+    }
+    fn emit(&self, out: &mut [u8], sequence: u32, flags: u8, body: &[u8]) -> Option<usize> {
+        let n = DATA + body.len();
+        let p = out.get_mut(..n)?;
+        p[..DATA].fill(0);
+        p[..6].copy_from_slice(&self.peer_mac);
+        p[6..12].copy_from_slice(&self.local_mac);
+        p[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        p[IP] = 0x45;
+        p[IP + 2..IP + 4].copy_from_slice(&((n - IP) as u16).to_be_bytes());
+        p[IP + 8] = 64;
+        p[IP + 9] = 6;
+        p[IP + 12..IP + 16].copy_from_slice(&ADDRESS);
+        p[IP + 16..TCP].copy_from_slice(&self.peer_ip);
+        let sum = checksum(&p[IP..TCP]);
+        p[IP + 10..IP + 12].copy_from_slice(&sum.to_be_bytes());
+        let t = &mut p[TCP..];
+        t[..2].copy_from_slice(&PORT.to_be_bytes());
+        t[2..4].copy_from_slice(&self.port.to_be_bytes());
+        t[4..8].copy_from_slice(&sequence.to_be_bytes());
+        t[8..12].copy_from_slice(&self.rx.to_be_bytes());
+        t[12] = 5 << 4;
+        t[13] = flags;
+        t[14..16].copy_from_slice(&(WEB_LIMIT as u16).to_be_bytes());
+        t[20..].copy_from_slice(body);
+        let sum = tcp_sum(&ADDRESS, &self.peer_ip, t);
+        t[16..18].copy_from_slice(&sum.to_be_bytes());
+        Some(n)
+    }
+    fn response(&self, out: &mut [u8]) -> Option<usize> {
+        self.emit(
+            out,
+            self.tx,
+            ACK | PSH | FIN,
+            &self.message[TOKEN_BYTES..TOKEN_BYTES + self.used],
+        )
+    }
+    pub fn receive(&mut self, p: &[u8], mac: &[u8; 6], out: &mut [u8]) -> Option<usize> {
+        if p.len() < DATA
+            || p[..6] != *mac
+            || word(p, 12) != 0x0800
+            || p[IP] != 0x45
+            || p[IP + 9] != 6
+            || p[IP + 16..TCP] != ADDRESS
+            || word(p, IP + 6) & 0x3fff != 0
+            || checksum(&p[IP..TCP]) != 0
+        {
+            return None;
+        }
+        let t = p.get(TCP..IP + usize::from(word(p, IP + 2)))?;
+        if t.len() < 20 || word(t, 2) != PORT {
+            return None;
+        }
+        let hdr = usize::from(t[12] >> 4) * 4;
+        if hdr < 20 || tcp_sum(&p[IP + 12..IP + 16], &ADDRESS, t) != 0 {
+            return None;
+        }
+        let bytes = t.get(hdr..)?;
+        let src = word(t, 0);
+        let sequence = seq(t, 4);
+        let ack = seq(t, 8);
+        let flags = t[13];
+        let peer = self.port == src && self.peer_ip == p[IP + 12..IP + 16];
+        if flags & (SYN | ACK | RST | FIN) == SYN {
+            if !(self.phase == Phase::Handshake && peer && sequence == self.initial_rx) {
+                self.token = self.token.wrapping_add(1);
+                self.tx = (self.token as u32)
+                    .wrapping_mul(65537)
+                    .wrapping_add(sequence.rotate_left(13));
+                self.phase = Phase::Handshake;
+                self.initial_rx = sequence;
+                self.rx = sequence.wrapping_add(1);
+                self.used = 0;
+                self.message[..TOKEN_BYTES].copy_from_slice(&self.token.to_le_bytes());
+                self.local_mac = *mac;
+                self.peer_mac.copy_from_slice(&p[6..12]);
+                self.peer_ip.copy_from_slice(&p[IP + 12..IP + 16]);
+                self.port = src;
+            }
+            return self.emit(out, self.tx.wrapping_sub(1), SYN | ACK, &[]);
+        }
+        if !peer || self.phase == Phase::Idle {
+            return Some(0);
+        }
+        if flags & RST != 0 {
+            if sequence == self.rx {
+                self.phase = Phase::Idle;
+            }
+            return Some(0);
+        }
+        if flags & ACK == 0 || flags & SYN != 0 {
+            return Some(0);
+        }
+        if self.phase == Phase::Closing {
+            let end = self.tx.wrapping_add(self.used as u32 + 1);
+            if ack == end {
+                if flags & FIN != 0 {
+                    if sequence == self.rx {
+                        self.rx = self.rx.wrapping_add(1);
+                    }
+                    return self.emit(out, end, ACK, &[]);
+                }
+                return Some(0);
+            }
+            if !bytes.is_empty() || flags & FIN != 0 {
+                return self.response(out);
+            }
+            return Some(0);
+        }
+        if ack != self.tx {
+            return Some(0);
+        }
+        if matches!(self.phase, Phase::Dispatch | Phase::Waiting) {
+            return Some(0);
+        }
+        if sequence != self.rx {
+            return self.emit(out, self.tx, ACK, &[]);
+        }
+        if self.phase == Phase::Handshake {
+            self.phase = Phase::Reading;
+        }
+        if self.phase != Phase::Reading {
+            return Some(0);
+        }
+        if bytes.is_empty() && flags & FIN == 0 {
+            return Some(0);
+        }
+        if self.used + bytes.len() > WEB_LIMIT {
+            self.phase = Phase::Idle;
+            return self.emit(out, self.tx, RST | ACK, &[]);
+        }
+        let start = TOKEN_BYTES + self.used;
+        self.message[start..start + bytes.len()].copy_from_slice(bytes);
+        self.used += bytes.len();
+        self.rx = self
+            .rx
+            .wrapping_add(bytes.len() as u32 + u32::from(flags & FIN != 0));
+        if self.message[TOKEN_BYTES..TOKEN_BYTES + self.used]
+            .windows(4)
+            .any(|s| s == b"\r\n\r\n")
+        {
+            self.phase = Phase::Dispatch;
+            // The response also acknowledges the final request bytes. A lost
+            // response causes the client to retransmit, which replays it.
+            return Some(0);
+        }
+        if flags & FIN != 0 {
+            self.phase = Phase::Idle;
+            return self.emit(out, self.tx, RST | ACK, &[]);
+        }
+        self.emit(out, self.tx, ACK, &[])
+    }
+    pub fn poll(&mut self, web: &mut Link, out: &mut [u8]) -> Option<usize> {
+        if self.phase == Phase::Dispatch && web.send(&self.message[..TOKEN_BYTES + self.used]) {
+            self.phase = Phase::Waiting;
+        }
+        let (token, body) = web.receive()?.split_first_chunk::<TOKEN_BYTES>()?;
+        if self.phase != Phase::Waiting || *token != self.token.to_le_bytes() || body.len() > 512 {
+            return None;
+        }
+        self.message[TOKEN_BYTES..TOKEN_BYTES + body.len()].copy_from_slice(body);
+        self.used = body.len();
+        self.phase = Phase::Closing;
+        self.response(out)
+    }
+}

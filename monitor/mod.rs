@@ -3,20 +3,21 @@ use super::{channel, fields, interrupt, memory, nic, nic_abi, platform, vmx, vtd
 use channel::Role;
 use core::sync::atomic::Ordering::Relaxed;
 use memory::{Ept, Ram, Table};
-const ROLES: [Role; 3] = [Role::App, Role::Kernel, Role::Nic];
-const IMAGES: [&[u8]; 3] = [
+const ROLES: [Role; 4] = [Role::App, Role::Kernel, Role::Nic, Role::Web];
+const IMAGES: [&[u8]; 4] = [
     include_bytes!(concat!(env!("GUEST_DIR"), "/app.elf")),
     include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")),
     include_bytes!(concat!(env!("GUEST_DIR"), "/driver.elf")),
+    include_bytes!(concat!(env!("GUEST_DIR"), "/web.elf")),
 ];
-static EPTS: [core::sync::atomic::AtomicU64; 3] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 3];
-static RAM: [Ram; 3] = [const { Ram::new() }; 3];
+static EPTS: [core::sync::atomic::AtomicU64; 4] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+static RAM: [Ram; 4] = [const { Ram::new() }; 4];
 struct Monitor {
     vmxon: Table,
     tss: vmx::HostTss,
-    cpus: [vmx::Cpu; 3],
-    epts: [Ept; 3],
+    cpus: [vmx::Cpu; 4],
+    epts: [Ept; 4],
     domain: vtd::Domain,
 }
 // Leave room in the former EFI map for page alignment and nested monitor calls.
@@ -27,8 +28,8 @@ pub fn run() -> ! {
     let mut monitor = Monitor {
         vmxon: Table::empty(),
         tss: vmx::HostTss::new(),
-        cpus: [const { vmx::Cpu::new() }; 3],
-        epts: [const { Ept::new() }; 3],
+        cpus: [const { vmx::Cpu::new() }; 4],
+        epts: [const { Ept::new() }; 4],
         domain: vtd::Domain::new(),
     };
     monitor.start();
@@ -65,6 +66,7 @@ impl Monitor {
         if crate::smp::enabled() {
             crate::smp::launch(1)?;
             crate::smp::launch(2)?;
+            crate::smp::launch(3)?;
         }
         platform::command(true);
         let mut device = nic::Device::open(bar)?;
@@ -126,7 +128,7 @@ fn step(cpu: &mut vmx::Cpu, role: Role, device: Option<&mut nic::Device>) -> Opt
     Some(())
 }
 pub fn ap(index: usize) -> ! {
-    let i = 2 - index;
+    let i = [1, 0, 3][index - 1]; // APs run kernel, UDP app, HTTP task respectively.
     let gdt = crate::cpu::GDT_START.map(core::sync::atomic::AtomicU64::new);
     crate::cpu::load_gdt(&gdt);
     let mut vmxon = Table::empty();

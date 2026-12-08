@@ -2,7 +2,7 @@
 set -eu
 out=$1
 mkdir -p "$out"
-for role in app kernel driver; do
+for role in app kernel driver web; do
     set --
     if [ "${APP_FAULT_TEST:-0}" = 1 ]; then set -- --cfg app_fault_test; fi
     # layout.ld aligns guest addresses; --nmagic avoids padding the ELF file to match.

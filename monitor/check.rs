@@ -14,27 +14,32 @@ use memory::{Ept, Ram, DMA, ENTRY, PAGE, STACK_TOP};
 
 #[test]
 fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
-    static RAM: [Ram; 3] = [const { Ram::new() }; 3];
-    let images: [&[u8]; 3] = [
+    static RAM: [Ram; 4] = [const { Ram::new() }; 4];
+    let images: [&[u8]; 4] = [
         include_bytes!(concat!(env!("GUEST_DIR"), "/app.elf")),
         include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")),
         include_bytes!(concat!(env!("GUEST_DIR"), "/driver.elf")),
+        include_bytes!(concat!(env!("GUEST_DIR"), "/web.elf")),
     ];
     for (i, role) in [
         channel::Role::App,
         channel::Role::Kernel,
         channel::Role::Nic,
+        channel::Role::Web,
     ]
     .into_iter()
     .enumerate()
     {
         let mut ept = Ept::new();
         let dma = ept.init(&RAM[i], role, images[i]).unwrap();
-        for (dir, perms) in
-            channel::Direction::ALL
-                .into_iter()
-                .zip([[0, 1, 3], [0, 3, 1], [1, 3, 0], [3, 1, 0]])
-        {
+        for (dir, perms) in channel::Direction::ALL.into_iter().zip([
+            [0, 1, 3, 0],
+            [0, 3, 1, 0],
+            [1, 3, 0, 0],
+            [3, 1, 0, 0],
+            [0, 3, 0, 1],
+            [0, 1, 0, 3],
+        ]) {
             assert_eq!(ept.permissions(dir.address()), perms[i]);
         }
         let entry = |address| {

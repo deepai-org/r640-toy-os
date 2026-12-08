@@ -1,31 +1,57 @@
 # R640 toy OS
 
 A freestanding Rust hypervisor for a diskless Dell PowerEdge R640. UEFI PXE
-loads one executable containing the monitor and three independently linked
+loads one executable containing the monitor and four independently linked
 x86-64 guests. After exiting boot services, the monitor takes control of the
-boot CPU, enters Intel VMX root mode, and starts all three guests in VMX
-non-root mode at CPL3. Only the monitor runs at ring 0. By default the NIC, kernel and app each run
+boot CPU, enters Intel VMX root mode, and starts all four guests in VMX
+non-root mode at CPL3. Only the monitor runs at ring 0. By default the NIC, kernel, UDP app and HTTP task each run
 on a dedicated physical core on the boot socket. Use `--build-arg SMP=0`
-to time-share one core or `--build-arg SMP=cross` to place the app across a socket boundary
+to time-share one core or `--build-arg SMP=cross` to place the UDP app across a socket boundary
 from the kernel. The monitor selects enabled ACPI processors using CPUID
-topology, excludes SMT siblings, and starts the two secondary cores after
+topology, excludes SMT siblings, and starts three secondary cores after
 firmware exit. Each core owns its VMXON region, host stack, GDT, TSS and
 active VMCS. Unsupported placement fails during startup.
 
 | VM | Responsibility | Authority |
 |---|---|---|
 | Application | Decide how to answer UDP port 6400 | Receives an opaque request ID, payload length, and four-byte prefix. Returns the ID and four replacement bytes. |
-| Kernel | Ethernet, ARP, IPv4, ICMP, and UDP | Exchanges Ethernet frames with the driver and application messages with the app. Keeps addresses and the payload suffix private. |
+| HTTP task | Serve `GET /` and `GET /echo/<token>` on TCP port 80 | Receives HTTP bytes and an opaque request ID from the kernel. Its only writable IPC page is the HTTP response page. |
+| Kernel | Ethernet, ARP, IPv4, ICMP, UDP, and a TCP listener | Owns the TCP connection state and routes application bytes to the corresponding task. |
 | NIC driver | Poll the I350 rings and manage packet buffers | Exclusive use of function zero’s RX/TX queues and one kernel endpoint. The monitor performs register writes. |
 
 Each peer pair has two 4 KiB shared-memory pages, one written by each guest.
 The NIC and kernel exchange Ethernet frames. The kernel and application exchange
-14-byte requests and 12-byte replies. EPT grants each peer read-only access to
+14-byte UDP-service requests and 12-byte replies. A separate pair of pages carries HTTP requests and responses. EPT grants each peer read-only access to
 the other side’s page. Each sender publishes its payload with a release store.
 The receiver uses an acquire load, checks the length, copies into private memory
 and acknowledges on its own page. Polls on empty or full channels execute x86
 `PAUSE`. A full channel rejects a new send until the receiver acknowledges.
 The VMM sets up the mappings at boot. All message transfers run in guest ring 3.
+
+## HTTP service
+
+Run `curl --noproxy '*' http://SERVER_IP/` from a routed client. The body is
+`Hello from the R640 userspace HTTP task.` A GET to `/echo/<token>` returns a
+freshly supplied alphanumeric token (1–64 bytes). Unknown paths return 404
+and unsupported methods return 405.
+
+The [HTTP task](guest/web.rs) is a separate executable with its own VMCS, EPT
+and private memory. The [kernel TCP listener](guest/tcp.rs) passes it request
+bytes and accepts a bounded response tagged for that request. The task cannot
+access Ethernet frames, PCI registers, DMA buffers or the UDP application's
+mailboxes. Both new modules forbid unsafe Rust.
+
+This toy listener handles one connection and one request at a time. A new SYN
+can replace an unfinished connection. It buffers up to 1 KiB of request headers,
+sends one response segment and closes. It is intended for small HTTP/1.x GETs
+on the lab network. TLS, persistent connections and general TCP congestion
+control are outside its scope.
+
+The dedicated-core image was PXE-booted on a physical Dell R640. Clients on
+the LAN and over WireGuard checked the root body, fresh nonce echoes, a request
+split across two TCP writes, and the 404 and 405 responses. ICMP and the
+existing UDP application passed on the same boot. Run `python3 smoke.py SERVER_IP`
+to repeat the service checks.
 
 ## Isolation
 

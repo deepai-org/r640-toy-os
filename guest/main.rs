@@ -4,6 +4,10 @@
 
 #[cfg(role = "app")]
 mod app;
+#[cfg(role = "kernel")]
+mod tcp;
+#[cfg(role = "web")]
+mod web;
 
 #[cfg(role = "driver")]
 mod dma;
@@ -18,6 +22,10 @@ mod nic;
 #[link_section = ".entry"]
 #[no_mangle]
 extern "C" fn guest_start() -> ! {
+    #[cfg(role = "web")]
+    {
+        web::run()
+    }
     #[cfg(role = "kernel")]
     {
         kernel::run()

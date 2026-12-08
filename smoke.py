@@ -1,9 +1,46 @@
-"""Probe the native monitor's three-guest packet path from a different machine."""
+"""Probe the native monitor's UDP and HTTP services from a different machine."""
 import argparse
+import http.client
 import ipaddress
 import secrets
 import socket
 import subprocess
+
+
+def check_http(address):
+    nonce = secrets.token_hex(16)
+    for method, path, status, body in [
+        ("GET", "/", 200, b"Hello from the R640 userspace HTTP task.\n"),
+        ("GET", "/echo/" + nonce, 200, nonce.encode()),
+        ("GET", "/missing", 404, b"Not found\n"),
+        ("POST", "/", 405, b"GET only\n"),
+    ]:
+        client = http.client.HTTPConnection(str(address), 80, timeout=5)
+        try:
+            client.request(method, path)
+            response = client.getresponse()
+            if (response.status, response.read()) != (status, body):
+                raise RuntimeError(f"unexpected HTTP response to {method} {path}")
+        finally:
+            client.close()
+    # Keep the header incomplete long enough to exercise TCP reassembly.
+    with socket.create_connection((str(address), 80), timeout=5) as sock:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.sendall(f"GET /echo/{nonce} HTTP/1.1\r\nHost: test\r\n".encode())
+        sock.settimeout(0.2)
+        try:
+            sock.recv(1)
+        except socket.timeout:
+            pass
+        else:
+            raise RuntimeError("server answered before receiving complete headers")
+        sock.settimeout(5)
+        sock.sendall(b"\r\n")
+        response = http.client.HTTPResponse(sock)
+        response.begin()
+        if response.status != 200 or response.read() != nonce.encode():
+            raise RuntimeError("split HTTP request failed")
+    print("HTTP root, fresh echo, split request, 404 and 405 passed")
 
 
 def check(address, fault_test=False, ept_test=False):
@@ -61,4 +98,5 @@ if __name__ == "__main__":
     diagnostics.add_argument("--fault-test", action="store_true", help="fault the application in a diagnostic image")
     args = parser.parse_args()
     check(args.server, args.fault_test, args.ept_test)
+    check_http(args.server)
     print("ICMP, UDP ping/pong, 67 fresh nonce echoes and invalid-prefix rejection passed")

@@ -19,6 +19,12 @@ pub static REQUEST_PAGE: Page = Page::empty();
 #[link_section = ".ipc.response"]
 #[no_mangle]
 pub static RESPONSE_PAGE: Page = Page::empty();
+#[link_section = ".ipc.web_request"]
+#[no_mangle]
+pub static WEB_REQUEST: Page = Page::empty();
+#[link_section = ".ipc.web_response"]
+#[no_mangle]
+pub static WEB_RESPONSE: Page = Page::empty();
 #[cfg(all(role = "kernel", app_fault_test))]
 #[link_section = ".ipc.report"]
 #[no_mangle]
@@ -35,6 +41,8 @@ impl Link {
             Direction::Tx => &TX_PAGE,
             Direction::Request => &REQUEST_PAGE,
             Direction::Response => &RESPONSE_PAGE,
+            Direction::WebRequest => &WEB_REQUEST,
+            Direction::WebResponse => &WEB_RESPONSE,
         };
         Self {
             endpoint: Endpoint {
@@ -46,6 +54,8 @@ impl Link {
         }
     }
     pub fn first() -> Self {
+        #[cfg(role = "web")]
+        let dir = Direction::WebResponse;
         #[cfg(role = "app")]
         let dir = Direction::Response;
         #[cfg(role = "kernel")]
@@ -53,6 +63,10 @@ impl Link {
         #[cfg(role = "driver")]
         let dir = Direction::Rx;
         Self::open(dir)
+    }
+    #[cfg(role = "kernel")]
+    pub fn web() -> Self {
+        Self::open(Direction::WebRequest)
     }
     #[cfg(role = "kernel")]
     pub fn second() -> Self {

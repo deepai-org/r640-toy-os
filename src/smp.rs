@@ -1,4 +1,4 @@
-// Start two enabled physical cores after firmware exit; the application may use the other socket.
+// Start the kernel and application cores after firmware exit; the UDP app may use the other socket.
 use core::arch::{global_asm, x86_64::__cpuid_count};
 use core::sync::atomic::{
     AtomicU32, AtomicU64, AtomicU8,
@@ -33,11 +33,11 @@ pub fn enabled() -> bool {
 static LAUNCH_STACK: AtomicU64 = AtomicU64::new(0);
 static LAUNCH_INDEX: AtomicU64 = AtomicU64::new(0);
 static LOW: AtomicU64 = AtomicU64::new(0);
-static IDS: [AtomicU32; 3] = [const { AtomicU32::new(u32::MAX) }; 3];
+static IDS: [AtomicU32; 4] = [const { AtomicU32::new(u32::MAX) }; 4];
 static ARRIVED: AtomicU32 = AtomicU32::new(0);
 #[repr(align(4096))]
 struct Stack([AtomicU8; 256 * 1024]);
-static STACKS: [Stack; 2] = [const { Stack([const { AtomicU8::new(0) }; 256 * 1024]) }; 2];
+static STACKS: [Stack; 3] = [const { Stack([const { AtomicU8::new(0) }; 256 * 1024]) }; 3];
 
 pub fn choose(madt: &[u8]) -> Option<()> {
     let smt = __cpuid_count(0xb, 0);
@@ -46,8 +46,8 @@ pub fn choose(madt: &[u8]) -> Option<()> {
         return None;
     }
     let bsp = smt.edx;
-    let mut ids = [bsp; 3];
-    for n in 1..3 {
+    let mut ids = [bsp; 4];
+    for n in 1..ids.len() {
         let cross = n == 2 && option_env!("SMP") == Some("cross");
         let mut entries = madt.get(44..)?;
         while !entries.is_empty() {
@@ -206,7 +206,7 @@ pub fn launch(index: usize) -> Option<()> {
     None
 }
 extern "win64" fn ap_entry(index: usize) -> ! {
-    if index > 2 || index == 0 || __cpuid_count(0xb, 0).edx != IDS[index].load(Relaxed) {
+    if index >= IDS.len() || index == 0 || __cpuid_count(0xb, 0).edx != IDS[index].load(Relaxed) {
         crate::cpu::halt(&());
     }
     crate::cpu::load_idt();

@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 pub const PAGE: usize = 4096;
 pub const ENTRY: usize = 0x10_0000;
 use super::channel::{Direction, Page as Mailbox};
-static MAILBOXES: [Mailbox; 4] = [const { Mailbox::empty() }; 4];
+static MAILBOXES: [Mailbox; 6] = [const { Mailbox::empty() }; 6];
 pub const DMA: usize = 0x18_0000;
 pub const STACK_TOP: usize = 0x20_0000;
 pub const GDT: usize = 0x4000;
