@@ -40,3 +40,10 @@ For a quick payload test on the arm64 development VM, run
 mode as UID 65534 in a temporary filesystem and a private loopback network,
 checks the file, 404, runtime version and overlapping clients, then exits.
 This path uses the host Linux syscall implementation.
+
+On December 8, 2026, R640 DV768M2 booted the production image with diagnostics
+disabled. Clients on the LAN and over WireGuard both passed the file, version,
+404 and overlapping-client checks. The production EFI SHA-256 was
+`6dc3e6f780499d4e049e848d77486c169605c7e8dc9d003596d6adabe0948166`.
+Normal PXE configuration was restored and compared byte-for-byte with its
+pre-test snapshot after the transfer.
