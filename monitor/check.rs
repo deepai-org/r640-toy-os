@@ -447,3 +447,6 @@ fn epoll_preserves_the_token_and_drops_watches_when_descriptors_are_reused() {
     assert_eq!(events.wait(ep, &mut reply, |_| 0), 0);
     assert_eq!(events.write(writer, b"x"), -32);
 }
+
+#[path = "syscall_fuzz.rs"]
+mod syscall_fuzz;
