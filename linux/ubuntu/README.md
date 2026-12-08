@@ -67,3 +67,23 @@ VM exit took 11,007 ms and was discarded. The two-worker memcached test also
 passed with parking enabled. A second client completed while the first client
 was stalled, then the first received all 524,288 bytes. The idle diagnostics
 count completed MWAIT instructions. They do not measure wall power.
+
+### Short RPCs and idle-core wakeups on DV768M2
+
+Each sample is a separate boot of the same five-core configuration with
+conditional EPT invalidation. The timer runs from first Linux guest entry to
+process exit. Ubuntu mawk ran the checked-in 20,000-iteration file workload.
+All eight runs printed 20000 and exited zero.
+
+| Scheduler | First run (ms) | Repeat (ms) | Socket reply doorbells (first / repeat) |
+|---|---:|---:|---:|
+| Original polling | 3,405 | 3,419 | Disabled |
+| Park immediately | 8,441 | 8,429 | 80,006 / 80,006 |
+| Spin up to 40 µs, then park | 7,529 | 7,904 | 69,704 / 74,377 |
+| Same spin, kernel checks all mailboxes before yielding | 1,269 | 1,541 | 1 / 1 |
+
+Boot order was immediate, polling, spin, spin, polling, immediate, then the
+two runs with the kernel dispatch change. The last pair parked once each.
+In the earlier dispatch loop, checking an unrelated empty mailbox could
+execute PAUSE and cause a VM exit before the kernel checked the next one.
+These measurements include both ends of the RPC and scheduler time.

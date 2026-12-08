@@ -236,7 +236,7 @@ impl Sockets {
                 self.call_len += n;
             }
         } else {
-            let Received::Message(n) = Link::socket_endpoint(self.slot).receive(&mut self.call)
+            let Received::Message(n) = Link::socket_endpoint(self.slot).try_receive(&mut self.call)
             else {
                 return None;
             };

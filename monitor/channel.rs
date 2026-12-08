@@ -195,10 +195,18 @@ impl Endpoint<'_> {
         true
     }
     pub fn receive(&self, dst: &mut [u8]) -> Received {
+        let result = self.try_receive(dst);
+        if result == Received::Empty {
+            core::hint::spin_loop();
+        }
+        result
+    }
+
+    // A dispatcher checking several mailboxes yields once after the pass.
+    pub fn try_receive(&self, dst: &mut [u8]) -> Received {
         let seen = self.own.acknowledged.load(Relaxed);
         let next = self.peer.published.load(Acquire);
         if next == seen {
-            core::hint::spin_loop();
             return Received::Empty;
         }
         let len = self.peer.length.load(Relaxed) as usize;

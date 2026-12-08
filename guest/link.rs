@@ -137,7 +137,11 @@ impl Link {
         sent
     }
     pub fn receive(&mut self) -> Option<&[u8]> {
-        let channel::Received::Message(size) = self.endpoint.receive(&mut self.scratch) else {
+        #[cfg(role = "kernel")]
+        let received = self.endpoint.try_receive(&mut self.scratch);
+        #[cfg(not(role = "kernel"))]
+        let received = self.endpoint.receive(&mut self.scratch);
+        let channel::Received::Message(size) = received else {
             return None;
         };
         Some(&self.scratch[..size])

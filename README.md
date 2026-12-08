@@ -24,6 +24,8 @@ and installs the new host state. Domain-switch speculation barriers run when
 successive VM entries on a core belong to different VMs. The timer bounds a
 turn. Guests yield a polling turn with PAUSE. The primary PAUSE-exiting
 control works at CPL3. Intel's secondary PAUSE-loop threshold applies at CPL0.
+The kernel guest checks its mailboxes in one pass and yields at the end of the
+pass. This keeps a miss on an unrelated mailbox from delaying an RPC reply.
 The UDP app and native web service park on a CPL3 HLT/RET stub when their
 mailbox is empty. A kernel doorbell after message publication makes the
 receiver runnable. A pending bit preserves a notification arriving just before
