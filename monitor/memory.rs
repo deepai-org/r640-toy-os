@@ -383,7 +383,7 @@ impl Ram {
         true
     }
     pub fn start(&self, role: Role) -> (u64, u64) {
-        if role == Role::Linux {
+        if role.linux_abi() {
             (self.2.load(Relaxed) as u64, LINUX_SP as u64)
         } else {
             (ENTRY as u64, (STACK_TOP - 8) as u64)
@@ -500,7 +500,7 @@ impl Ept {
             ram.word(0x6000 + addr / PAGE * 8, addr as u64 | access);
         }
         self.map(ram, 0x1000, 0x6000 + ram.limit() / STACK_TOP * PAGE, READ)?;
-        if NODE && role == Role::Linux {
+        if NODE && role.linux_abi() {
             let high = ram.3?;
             self.map(ram, JIT_PT, JIT_PT + PAGE, READ)?;
             ram.word(0x3000 + jit::BASE / STACK_TOP * 8, JIT_PT as u64 | 0x27);
@@ -530,19 +530,19 @@ impl Ept {
         }
         ram.write(TSS + 102, &104u16.to_le_bytes());
         let stack_size = match role {
-            Role::Linux => 128 * 1024,
+            Role::Linux | Role::Shell => 128 * 1024,
             Role::Kernel => 96 * 1024, // network queues and per-thread pending I/O
             _ => 32 * 1024,
         };
         self.map(ram, STACK_TOP - stack_size, STACK_TOP, READ | WRITE)?;
         // A static PIE relocates itself at startup. It gets only private guest
         // pages and must have no PT_INTERP. Fixed-address guests keep their layout.
-        let pie = role == Role::Linux && u16_at(elf, 16)? == 3;
+        let pie = role.linux_abi() && u16_at(elf, 16)? == 3;
         let bias = if pie { HIGH_BASE } else { 0 };
         if elf.get(..7)? != b"\x7fELF\x02\x01\x01"
             || u16_at(elf, 18)? != 62
             || (!pie && u16_at(elf, 16)? != 2)
-            || (role != Role::Linux && u64_at(elf, 24)? != ENTRY as u64)
+            || (!role.linux_abi() && u64_at(elf, 24)? != ENTRY as u64)
         {
             return None;
         }
@@ -594,13 +594,13 @@ impl Ept {
                 }
             } else if addr < ENTRY
                 || (end > super::channel::BASE
-                    && !(role == Role::Linux && addr >= HIGH_BASE && end <= ram.limit()))
+                    && !(role.linux_abi() && addr >= HIGH_BASE && end <= ram.limit()))
             {
                 return None;
             }
             image_end = image_end.max(end);
             let page = addr & !(PAGE - 1);
-            if role == Role::Linux {
+            if role.linux_abi() {
                 if addr % PAGE != file % PAGE {
                     return None;
                 }
@@ -615,7 +615,7 @@ impl Ept {
             ram.write(addr, elf.get(file..file.checked_add(size)?)?);
         }
         let entry = usize::try_from(u64_at(elf, 24)?).ok()?.checked_add(bias)?;
-        if role == Role::Linux {
+        if role.linux_abi() {
             if ram.3.is_some() {
                 let heap = image_end.max(HIGH_BASE).next_multiple_of(PAGE);
                 if heap < ram.limit() {
@@ -630,6 +630,8 @@ impl Ept {
             }
             // Linux process entry: argc, argv, envp, then (tag,value) auxv pairs.
             let args: &[&[u8]] = match option_env!("LINUX_EXECUTABLE") {
+                Some("dropbearmulti") if role == Role::Shell => &[b"/bin/bash", b"--noprofile", b"--norc", b"-s"],
+                Some("dropbearmulti") => &[b"dropbear", b"-i", b"-E", b"-m", b"-s", b"-w", b"-j", b"-k", b"-z", b"-R", b"-D", b"/auth"],
                 Some("curl") => &[b"/curl", b"-q", b"-4", b"--noproxy", b"*", b"--max-time", b"15", b"-sSI", b"http://1.1.1.1/", b"http://1.0.0.1/"],
                 Some("nginx") => &[b"/nginx", b"-p", b"/", b"-e", b"stderr", b"-c", b"/nginx.conf"],
                 Some("redis-server") => &[
@@ -761,7 +763,7 @@ impl Ept {
             return None;
         }
         for direction in Direction::ALL {
-            if role == Role::Linux {
+            if role.linux_abi() {
                 continue;
             } // The syscall proxy alone accesses its endpoint.
             let perms = if role == direction.owner() {

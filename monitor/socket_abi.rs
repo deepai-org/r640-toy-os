@@ -50,3 +50,5 @@ pub const UTS_BYTES: usize = 6 * 65;
 pub const MKDIR: u64 = 83;
 pub const CONNECT: u64 = 42;
 pub const GETSOCKOPT: u64 = 55;
+pub const GETPEERNAME: u64 = 52;
+pub const SELECT: u64 = 23;

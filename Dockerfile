@@ -22,7 +22,9 @@ ARG APP_FAULT_TEST=0
 ARG TOY_GATEWAY=0x0a000202
 ARG TOY_IPV4=0x0a00020f
 ENV RUSTFLAGS="-C link-arg=/timestamp:0"
-RUN export PYTHON_ZIP=/tmp/extra-linux/python312.zip && \
+RUN export SHELL_ELF=/tmp/shell.elf AUTHORIZED_KEYS=/tmp/authorized_keys && touch "$SHELL_ELF" "$AUTHORIZED_KEYS" && \
+    if [ "$LINUX_EXECUTABLE" = dropbearmulti ]; then cp /tmp/extra-linux/bash "$SHELL_ELF" && cp /tmp/extra-linux/authorized_keys "$AUTHORIZED_KEYS" && test -s "$AUTHORIZED_KEYS"; fi && \
+    export PYTHON_ZIP=/tmp/extra-linux/python312.zip && \
     if [ ! -f "$PYTHON_ZIP" ]; then touch "$PYTHON_ZIP"; fi && \
     if [ "$LINUX_EXECUTABLE" = node ]; then export NODE_FILE_SIZE=$(wc -c </tmp/extra-linux/node); fi && \
     TOY_IPV4=$TOY_IPV4 guest/build.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \

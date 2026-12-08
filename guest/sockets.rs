@@ -46,6 +46,7 @@ enum Listener {
     Bound,
     Listening,
 }
+const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti");
 const LISTENER: u64 = 3;
 const CLIENT: u64 = 4;
 impl Sockets {
@@ -61,7 +62,11 @@ impl Sockets {
             events: crate::events::Events::new(),
             stdio_flags: [0; 3],
             local_mac: None,
-            listener: Listener::Closed,
+            listener: if SSH {
+                Listener::Listening
+            } else {
+                Listener::Closed
+            },
             listener_cloexec: false,
             listener_nonblocking: false,
             streams: core::array::from_fn(|_| Stream {
@@ -119,6 +124,9 @@ impl Sockets {
                     .position(|s| s.client.is_none() && s.tcp.reusable())
             })?;
         let result = self.streams[i].tcp.receive(frame, mac, out);
+        if SSH && i == 0 && self.streams[i].client.is_none() {
+            self.streams[i].client = self.streams[i].tcp.stream_id();
+        }
         self.notified.fill(true);
         result
     }
@@ -169,7 +177,7 @@ impl Sockets {
         }
         self.slot = (self.slot + 1) % THREAD_SLOTS;
         if let Some(header) = self.waiting[self.slot] {
-            let expired = matches!(word(&header, 0), Some(POLL | EPOLL_PWAIT))
+            let expired = matches!(word(&header, 0), Some(POLL | EPOLL_PWAIT | SELECT))
                 && word(&header, 3).is_some_and(|deadline| self.deadline_reached(deadline));
             if !self.notified[self.slot] && !expired {
                 return None;
@@ -199,12 +207,66 @@ impl Sockets {
             .iter()
             .position(|s| s.client.is_none() && s.tcp.stream_id().is_some());
         let outbound = self.listener == Listener::Dialing && fd == LISTENER;
+        let shell = SSH && self.slot == THREAD_SLOTS - 1;
+        let inetd_fd = SSH && !shell && matches!(fd, 0 | 1);
+        // fd 0 is the bidirectional connected socket in inetd mode.
+        let fd = if inetd_fd && matches!(nr, READ | WRITE | FCNTL | GETSOCKNAME | GETPEERNAME) {
+            CLIENT
+        } else {
+            fd
+        };
         let index = if outbound {
             0
         } else {
             fd.wrapping_sub(CLIENT) as usize
         };
+        // The shell's mailbox is chosen by its own VMCS group. It cannot use
+        // the SSH server's sockets, files, handles or control descriptors.
+
         let result: i64 = match nr {
+            GETPEERNAME | GETSOCKNAME if inetd_fd && self.streams[0].client.is_none() => {
+                return self.wait_or_again(false)
+            }
+            READ if shell && fd == 0 => return self.wait_or_again(false),
+            WRITE if shell && matches!(fd, 1 | 2) => body.len() as i64,
+            _ if shell && !matches!(nr, UNAME | GETCWD | PRLIMIT64) => -9,
+            SELECT => {
+                let mut ready = [0u64; 2];
+                let mut watched = fd | b;
+                let mut invalid = false;
+                while watched != 0 {
+                    let i = watched.trailing_zeros() as u64;
+                    let bit = 1u64 << i;
+                    watched &= !bit;
+                    let state = if SSH && i <= 1 {
+                        let tcp = &self.streams[0].tcp;
+                        u32::from(tcp.readable()) | (u32::from(tcp.writable() != 0) * 4)
+                    } else if let Some(state) = self.events.readiness(i) {
+                        state
+                    } else {
+                        invalid = true;
+                        break;
+                    };
+                    if state & 1 != 0 {
+                        ready[0] |= fd & bit;
+                    }
+                    if state & 4 != 0 {
+                        ready[1] |= b & bit;
+                    }
+                }
+                if invalid {
+                    -9
+                } else {
+                    let n = ready[0].count_ones() + ready[1].count_ones();
+                    if n == 0 && !self.deadline_reached(c) {
+                        return self.wait_or_again(false);
+                    }
+                    self.reply[8..16].copy_from_slice(&ready[0].to_ne_bytes());
+                    self.reply[16..24].copy_from_slice(&ready[1].to_ne_bytes());
+                    copied = 16;
+                    n as i64
+                }
+            }
             POLL => {
                 let count = if b == u64::MAX { 1 } else { 2 };
                 let mut hits = 0;
@@ -455,6 +517,10 @@ impl Sockets {
                 .files
                 .pwrite(fd, b, body)
                 .map_or_else(|e| e, |n| n as i64),
+            WRITE if fd >= crate::files::FILE_FD && c == body.len() as u64 => self
+                .files
+                .write_key(fd, body)
+                .map_or_else(|e| e, |n| n as i64),
             READLINK => crate::files::Files::readlink(body),
             LSEEK => self.files.seek(fd, b as i64, c),
             OPENAT => self.files.open(fd, body, c),
@@ -564,14 +630,15 @@ impl Sockets {
                 self.listener = Listener::Closed;
                 0
             }
-            GETSOCKNAME | CLOSE | READ | WRITE | SHUTDOWN
+            GETPEERNAME | GETSOCKNAME | CLOSE | READ | WRITE | SHUTDOWN
                 if self.streams.get(index).is_none_or(|s| s.client.is_none()) =>
             {
                 -9
             }
-            GETSOCKNAME => {
+            GETSOCKNAME | GETPEERNAME => {
                 copied = SOCKADDR_BYTES;
-                self.reply[8..8 + copied].copy_from_slice(&self.streams[index].tcp.address(false));
+                self.reply[8..8 + copied]
+                    .copy_from_slice(&self.streams[index].tcp.address(nr == GETPEERNAME));
                 0
             }
             SHUTDOWN if b != 1 => -22,

@@ -53,11 +53,11 @@ pub fn run() -> ! {
                             continue;
                         }
                         #[cfg(linux_diagnostic)]
-                        if &frame[UDP_DATA..n] == b"vm-quies"
+                        if (n == UDP_DATA + 128 && frame[UDP_DATA..n].starts_with(b"linux-mappings")) || &frame[UDP_DATA..n] == b"vm-quies"
                             || (n == UDP_DATA + 32
                                 && frame[UDP_DATA..n].starts_with(b"vm-cores-v2"))
                         {
-                            let start = if n == UDP_DATA + 32 { 160 } else { 192 };
+                            let start = if n == UDP_DATA + 128 { 200 } else if n == UDP_DATA + 32 { 160 } else { 192 };
                             for (dst, byte) in frame[UDP_DATA..n]
                                 .iter_mut()
                                 .zip(&crate::link::LINUX_REPORT[start..])

@@ -16,6 +16,43 @@ mod vtd;
 use memory::{Ept, Ram, DMA, ENTRY, PAGE, STACK_TOP};
 
 #[test]
+fn ssh_and_bash_have_private_ept_backing_and_no_raw_ipc_pages() {
+    if env!("LINUX_EXECUTABLE") != "dropbearmulti" {
+        return;
+    }
+    static SSH_PAGES: memory::LinuxPages = memory::LinuxPages::new();
+    static BASH_PAGES: memory::LinuxPages = memory::LinuxPages::new();
+    static SSH_RAM: Ram = Ram::with_linux_pages(&SSH_PAGES);
+    static BASH_RAM: Ram = Ram::with_linux_pages(&BASH_PAGES);
+    let mut server = Ept::new();
+    let mut shell = Ept::new();
+    server
+        .init(
+            &SSH_RAM,
+            channel::Role::Linux,
+            include_bytes!(env!("LINUX_HTTPD")),
+        )
+        .unwrap();
+    shell
+        .init(
+            &BASH_RAM,
+            channel::Role::Shell,
+            include_bytes!(env!("SHELL_ELF")),
+        )
+        .unwrap();
+    assert_ne!(server.pointer(), shell.pointer());
+    for page in (0..memory::LINUX_END).step_by(PAGE) {
+        if let (Some(a), Some(b)) = (SSH_RAM.physical(page), BASH_RAM.physical(page)) {
+            assert_ne!(a, b);
+        }
+    }
+    for addr in (channel::BASE..=channel::TEST_REPORT).step_by(PAGE) {
+        assert_eq!(server.permissions(addr), 0);
+        assert_eq!(shell.permissions(addr), 0);
+    }
+}
+
+#[test]
 fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
     static HIGH: memory::LinuxPages = memory::LinuxPages::new();
     static RAM: [Ram; 5] = [

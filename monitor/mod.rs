@@ -3,26 +3,47 @@ use super::{channel, fields, interrupt, memory, nic, nic_abi, platform, vmx, vtd
 use channel::Role;
 use core::sync::atomic::Ordering::Relaxed;
 use memory::{Ept, Ram, Table};
-const ROLES: [Role; 5] = [Role::App, Role::Kernel, Role::Nic, Role::Web, Role::Linux];
+const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti");
+const ROLES: [Role; 5] = [
+    Role::App,
+    Role::Kernel,
+    Role::Nic,
+    if SSH { Role::Shell } else { Role::Web },
+    Role::Linux,
+];
 const IMAGES: [&[u8]; 5] = [
     include_bytes!(concat!(env!("GUEST_DIR"), "/app.elf")),
     include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")),
     include_bytes!(concat!(env!("GUEST_DIR"), "/driver.elf")),
-    include_bytes!(concat!(env!("GUEST_DIR"), "/web.elf")),
+    if SSH {
+        include_bytes!(env!("SHELL_ELF"))
+    } else {
+        include_bytes!(concat!(env!("GUEST_DIR"), "/web.elf"))
+    },
     include_bytes!(env!("LINUX_HTTPD")),
 ];
 const LINUX_ID: usize = 4;
 const VCPUS: usize = LINUX_ID + channel::THREAD_SLOTS;
 static LIVE_THREADS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
-static THREADS: super::lock::Lock<super::threads::Threads> =
-    super::lock::Lock::new(super::threads::Threads::new());
+static THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
+    super::threads::Threads::with_endpoint(0, channel::THREAD_SLOTS - SSH as usize),
+);
+static SHELL_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
+    super::threads::Threads::with_endpoint(channel::THREAD_SLOTS - 1, 1),
+);
 static LINUX_TRANSLATIONS: super::rendezvous::Rendezvous = super::rendezvous::Rendezvous::new();
 static LINUX_PAGES: super::memory::LinuxPages = super::memory::LinuxPages::new();
+static SHELL_PAGES: [super::memory::LinuxPages; SSH as usize] =
+    [const { super::memory::LinuxPages::new() }; SSH as usize];
 static RAM: [Ram; 5] = [
     Ram::new(),
     Ram::new(),
     Ram::new(),
-    Ram::new(),
+    if SSH {
+        Ram::with_linux_pages(&SHELL_PAGES[0])
+    } else {
+        Ram::new()
+    },
     Ram::with_linux_pages(&LINUX_PAGES),
 ];
 // VM memory and device ownership are initialized before a core enters this loop.
@@ -31,7 +52,7 @@ static WEB_BELL: super::runqueue::Doorbell = super::runqueue::Doorbell::new();
 fn bell(id: usize) -> Option<&'static super::runqueue::Doorbell> {
     match id {
         0 => Some(&APP_BELL),
-        3 => Some(&WEB_BELL),
+        3 if !SSH => Some(&WEB_BELL),
         _ => None,
     }
 }
@@ -136,7 +157,7 @@ impl Monitor {
         let mut dma_size = 0;
         for (i, role) in ROLES.into_iter().enumerate() {
             let size = self.epts[i].init(&RAM[i], role, IMAGES[i])?;
-            if role == Role::Linux {
+            if role.linux_abi() {
                 for word in 0..2 {
                     RAM[i].write(
                         super::memory::LINUX_RANDOM + 8 * word,
@@ -155,7 +176,11 @@ impl Monitor {
                         RAM[i].start(role),
                         super::policy::QUANTA[i],
                     )?;
-                    cpu.generation = if id == LINUX_ID { 1 } else { 0 };
+                    cpu.generation = if id == LINUX_ID || role == Role::Shell {
+                        1
+                    } else {
+                        0
+                    };
                     if affinity(id) != 1 {
                         cpu.detach()?;
                     }
@@ -188,22 +213,30 @@ fn step(
     core: usize,
 ) -> Option<()> {
     let role = ROLES[id.min(LINUX_ID)];
-    let ram = &RAM[LINUX_ID];
+    let ram = &RAM[id.min(LINUX_ID)];
+    let shell = role == Role::Shell;
+    let threads = if shell { &SHELL_THREADS } else { &THREADS };
+    let slot = id.saturating_sub(LINUX_ID);
     let shares_core = !crate::smp::enabled() || option_env!("SMP") == Some("pool");
     let changed_vm = shares_core && *previous != Some(role);
-    let (reason, ring3) = if role == Role::Linux {
-        let Some(_guest) = LINUX_TRANSLATIONS.enter(core) else {
-            return Some(());
+    let (reason, ring3) = if role.linux_abi() {
+        let _guest = if shell {
+            None // The shell VM has a single vCPU.
+        } else {
+            let Some(permit) = LINUX_TRANSLATIONS.enter(core) else {
+                return Some(());
+            };
+            Some(permit)
         };
         cpu.select()?;
-        if !THREADS.wait(|g| g.prepare(id - LINUX_ID, &mut cpu.generation, ram, &mut cpu.regs))? {
+        if !threads.wait(|g| g.prepare(slot, &mut cpu.generation, ram, &mut cpu.regs))? {
             return Some(());
         }
         cpu.run(changed_vm)?
     } else {
         cpu.run(changed_vm)?
     };
-    let syscall_exit = role == Role::Linux
+    let syscall_exit = role.linux_abi()
         && reason == 0
         && vmx::read(fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0306;
     let stop_for_syscall = syscall_exit && !super::linux::can_run_with_peers(cpu.regs.gpr[0]);
@@ -239,26 +272,27 @@ fn step(
             RAM[1].write(addr, &(seen | (1 << core)).to_le_bytes());
         }
     }
-    if role == Role::Linux
+    if role.linux_abi()
         && ring3
         && reason == 0
         && vmx::read(fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0306
     {
         let rip = usize::try_from(vmx::read(fields::GUEST_RIP)?).ok()?;
-        if THREADS.wait(|_| ram.is_syscall(rip)) {
+        if threads.wait(|_| ram.is_syscall(rip)) {
             let next = rip.checked_add(2)? as u64;
             cpu.regs.gpr[2] = next; // RCX and R11 are clobbered by Linux SYSCALL.
             cpu.regs.gpr[10] = vmx::read(fields::GUEST_RFLAGS)?;
             vmx::resume_syscall(next)?;
             let nr = cpu.regs.gpr[0];
             let arg = cpu.regs.gpr[5];
-            let alive = THREADS.wait(|group| {
-                if !group.select_live(id - LINUX_ID, cpu.generation) {
+            let diagnostic_args = [arg, cpu.regs.gpr[4], cpu.regs.gpr[3]];
+            let alive = threads.wait(|group| {
+                if !group.select_live(slot, cpu.generation) {
                     return Some(false);
                 }
                 if let Some(ret) = group.call(ram, &mut cpu.regs) {
                     cpu.regs.gpr[0] = ret;
-                    if matches!(nr, 56 | 60) {
+                    if !shell && matches!(nr, 56 | 60) {
                         LIVE_THREADS
                             .store(group.live_mask(), core::sync::atomic::Ordering::Release);
                     }
@@ -267,13 +301,29 @@ fn step(
                 let alive = group.syscall().call(ram, &mut cpu.regs.gpr)?;
                 if !alive {
                     group.retire_group();
-                    LIVE_THREADS.store(0, core::sync::atomic::Ordering::Release);
+                    if !shell {
+                        LIVE_THREADS.store(0, core::sync::atomic::Ordering::Release);
+                    }
                 }
                 Some(alive)
             })?;
+            if !alive && shell {
+                cpu.alive = false;
+            }
             if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
                 let report = channel::TEST_REPORT;
-                let trace = report + 96 + (id - LINUX_ID) * 16;
+                if let Some(index) = [9,10,56,158].iter().position(|&x| x == nr) {
+                    for (i, value) in diagnostic_args.into_iter().chain([cpu.regs.gpr[0]]).enumerate() {
+                        RAM[1].write(report + 200 + index*32 + i*8, &value.to_le_bytes());
+                    }
+                }
+                let trace = report
+                    + 96
+                    + (if shell {
+                        channel::THREAD_SLOTS - 1
+                    } else {
+                        slot
+                    }) * 16;
                 RAM[1].write(trace, &nr.to_le_bytes());
                 RAM[1].write(trace + 8, &cpu.regs.gpr[0].to_le_bytes());
                 if cpu.regs.gpr[0] == (-38i64) as u64 {
@@ -293,15 +343,11 @@ fn step(
             return Some(());
         }
     }
-    if ring3
-        && role == Role::Linux
-        && reason == 48
-        && {
-            let address = vmx::read(fields::GUEST_PHYSICAL_ADDRESS)? as usize;
-            let access = vmx::read(fields::EXIT_QUALIFICATION)?;
-            THREADS.wait(|_| ram.code_fault(address, access))
-        }
-    {
+    if ring3 && role == Role::Linux && reason == 48 && {
+        let address = vmx::read(fields::GUEST_PHYSICAL_ADDRESS)? as usize;
+        let access = vmx::read(fields::EXIT_QUALIFICATION)?;
+        threads.wait(|_| ram.code_fault(address, access))
+    } {
         return Some(());
     }
     const CPUID_EXIT: u64 = 10;
@@ -328,7 +374,7 @@ fn step(
             }
         }
     }
-    if ring3 && reason == CPUID_EXIT && role == Role::Linux {
+    if ring3 && reason == CPUID_EXIT && role.linux_abi() {
         let [eax, ebx, ecx, edx] = super::linux::cpuid(cpu.regs.gpr[0] as u32);
         cpu.regs.gpr[..4].copy_from_slice(&[eax, ebx, ecx, edx].map(u64::from));
         return vmx::advance();

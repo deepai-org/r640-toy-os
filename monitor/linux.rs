@@ -52,6 +52,10 @@ pub fn cpuid(leaf: u32) -> [u32; 4] {
 #[derive(Clone, Copy)]
 enum Reply {
     Scalar,
+    Select {
+        ptr: [usize; 3],
+        requested: [u64; 2],
+    },
     Events {
         dst: usize,
         capacity: usize,
@@ -101,7 +105,10 @@ impl Process {
             *result = (-5i64) as u64;
             return true;
         };
-        if matches!(expected, Reply::Poll { .. } | Reply::Events { .. }) {
+        if matches!(
+            expected,
+            Reply::Poll { .. } | Reply::Events { .. } | Reply::Select { .. }
+        ) {
             endpoint
                 .own
                 .monotonic_ms
@@ -177,6 +184,25 @@ impl Process {
                         return true;
                     }
                     ram.write(dst, data);
+                    true
+                }
+                Reply::Select { ptr, requested } => {
+                    if data.len() != 16 {
+                        return true;
+                    }
+                    let ready = [word(data, 0).unwrap(), word(data, 1).unwrap(), 0];
+                    if ready[0] & !requested[0] != 0
+                        || ready[1] & !requested[1] != 0
+                        || u64::from(ready[0].count_ones() + ready[1].count_ones()) != ret as u64
+                        || ptr.iter().any(|&p| p != 0 && !ram.user_range(p, 8, true))
+                    {
+                        return true;
+                    }
+                    for (p, mask) in ptr.into_iter().zip(ready) {
+                        if p != 0 {
+                            ram.write(p, &mask.to_ne_bytes());
+                        }
+                    }
                     true
                 }
                 Reply::Poll { dst, count } => {
@@ -460,6 +486,52 @@ impl Process {
                     error
                 }
             }
+            SELECT | 270 if a > 64 || (nr == 270 && gpr[8] != 0) => Some(22),
+            SELECT | 270 => {
+                let ptr = [b as usize, c as usize, gpr[9] as usize];
+                let timeout = gpr[7] as usize;
+                if ptr.iter().any(|&p| p != 0 && !ram.user_range(p, 8, true))
+                    || (timeout != 0 && !ram.user_range(timeout, 16, false))
+                {
+                    Some(14)
+                } else {
+                    let mut sets = [0; 2];
+                    let include = u64::MAX.checked_shr(64 - a as u32).unwrap_or(0);
+                    for (set, p) in sets.iter_mut().zip(ptr) {
+                        let mut data = [0; 8];
+                        if p != 0 {
+                            ram.read(p, &mut data);
+                        }
+                        *set = u64::from_ne_bytes(data) & include;
+                    }
+                    let deadline = if timeout == 0 {
+                        u64::MAX
+                    } else {
+                        let mut ts = [0; 16];
+                        ram.read(timeout, &mut ts);
+                        let seconds = word(&ts, 0)?;
+                        let fraction = word(&ts, 1)?;
+                        let units = if nr == SELECT {
+                            1_000_000
+                        } else {
+                            1_000_000_000
+                        };
+                        if seconds > i64::MAX as u64 || fraction >= units {
+                            gpr[0] = (-22i64) as u64;
+                            return Some(true);
+                        }
+                        now_ms()
+                            .saturating_add(seconds.saturating_mul(1000))
+                            .saturating_add(fraction.div_ceil(units / 1000))
+                    };
+                    args = [SELECT, sets[0], sets[1], deadline];
+                    expected = Reply::Select {
+                        ptr,
+                        requested: sets,
+                    };
+                    None
+                }
+            }
             POLL => {
                 if !(1..=2).contains(&b) {
                     Some(22)
@@ -597,7 +669,7 @@ impl Process {
                 args = [ACCEPT, a, 0, if nr == ACCEPT4 { gpr[9] } else { 0 }];
                 None
             }
-            ACCEPT | ACCEPT4 | GETSOCKNAME => {
+            ACCEPT | ACCEPT4 | GETSOCKNAME | GETPEERNAME => {
                 if !ram.user_range(c as usize, 4, true) {
                     Some(14)
                 } else {
@@ -787,8 +859,8 @@ mod tests {
             let received = kernel.receive(&mut wire);
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
-                0 | 1 | 3 | 8 | 17 | 18 | 20 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 72 | 79 | 217
-                | 288 | 290 | 291 => {
+                0 | 1 | 3 | 8 | 17 | 18 | 20 | 23 | 270 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 72
+                | 79 | 217 | 288 | 290 | 291 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
                         received,
@@ -800,6 +872,7 @@ mod tests {
                             20 | 44 => 1,
                             45 => 0,
                             288 => 43,
+                            270 => 23,
                             n => n,
                         })
                     );
@@ -820,7 +893,7 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 22 | 51 | 63 | 83 | 89 | 228 | 257 | 262 | 293 => {
+                        2 | 4 | 5 | 22 | 51 | 52 | 63 | 83 | 89 | 228 | 257 | 262 | 293 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
                         16 => assert!(alive && regs[0] as i64 == -25),

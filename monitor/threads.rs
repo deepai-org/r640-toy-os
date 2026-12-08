@@ -41,16 +41,22 @@ pub struct Threads {
     slots: [Thread; MAX_THREADS],
     active: usize,
     next_id: u32,
+    slot_limit: usize,
     actions: [[u8; 32]; 64],
 }
 impl Threads {
     pub const fn new() -> Self {
+        Self::with_endpoint(0, MAX_THREADS)
+    }
+    pub const fn with_endpoint(endpoint: usize, slot_limit: usize) -> Self {
         let mut slots = [const { Thread::empty() }; MAX_THREADS];
+        slots[0].syscall = super::linux::Process::new(endpoint);
         slots[0].id = 1;
         Self {
             slots,
             active: 0,
             next_id: 2,
+            slot_limit,
             actions: [[0; 32]; 64],
         }
     }
@@ -178,7 +184,7 @@ impl Threads {
                 {
                     return Some(EINVAL);
                 }
-                let Some(i) = self.slots.iter().position(|t| t.id == 0) else {
+                let Some(i) = self.slots[..self.slot_limit].iter().position(|t| t.id == 0) else {
                     return Some(EAGAIN);
                 };
                 let id = self.next_id;

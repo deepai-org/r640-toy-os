@@ -18,10 +18,31 @@ enum Node {
     Executable,
     NginxConfig,
     Pid,
+    AuthDir,
+    Authorized,
+    Passwd,
+    Shells,
+    Host,
+    TempHost,
     Lib,
 }
 impl Node {
     fn lookup(path: &[u8]) -> Option<Self> {
+        if option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") {
+            match path {
+                b"/auth" => return Some(Self::AuthDir),
+                b"/auth/authorized_keys" => return Some(Self::Authorized),
+                b"/etc/passwd" => return Some(Self::Passwd),
+                b"/etc/shells" => return Some(Self::Shells),
+                b"/usr/local/crosware/etc/dropbear/dropbear_ed25519_host_key" => {
+                    return Some(Self::Host)
+                }
+                b"/usr/local/crosware/etc/dropbear/dropbear_ed25519_host_key.tmp1" => {
+                    return Some(Self::TempHost)
+                }
+                _ => (),
+            }
+        }
         match path {
             b"/" => Some(Self::Root),
             b"/www" | b"/www/" => Some(Self::Www),
@@ -41,6 +62,12 @@ impl Node {
             Self::Executable => 10,
             Self::NginxConfig => 11,
             Self::Pid => 12,
+            Self::AuthDir => 13,
+            Self::Authorized => 14,
+            Self::Passwd => 15,
+            Self::Shells => 16,
+            Self::Host => 17,
+            Self::TempHost => 18,
             Self::Root => 1,
             Self::Www => 2,
             Self::Hello => 3,
@@ -50,6 +77,9 @@ impl Node {
     }
     fn contents(self) -> Option<&'static [u8]> {
         match self {
+            Self::Authorized => Some(include_bytes!(env!("AUTHORIZED_KEYS"))),
+            Self::Shells => Some(b"/bin/bash\n"),
+            Self::Passwd => Some(b"toy:x:65534:65534:Toy user:/auth:/bin/bash\n"),
             Self::Hello => Some(HELLO),
             Self::NginxConfig => Some(include_bytes!("../linux/cloud/nginx.conf")),
             Self::Library => Some(&LIBRARY),
@@ -57,7 +87,7 @@ impl Node {
         }
     }
     fn mode(self) -> u32 {
-        if self == Self::Pid {
+        if matches!(self, Self::Pid | Self::Host | Self::TempHost) {
             0o100600
         } else if self == Self::Executable {
             0o100555
@@ -79,6 +109,8 @@ pub struct Files {
     handles: [Option<Open>; 4],
     pid: [u8; 32],
     pid_len: usize,
+    keys: [[u8; 256]; 2],
+    key_lengths: [Option<usize>; 2],
 }
 impl Files {
     pub fn new() -> Self {
@@ -86,6 +118,8 @@ impl Files {
             handles: [None; 4],
             pid: [0; 32],
             pid_len: 0,
+            keys: [[0; 256]; 2],
+            key_lengths: [None; 2],
         }
     }
     fn index(fd: u64) -> usize {
@@ -99,7 +133,21 @@ impl Files {
             return -2;
         };
         // Linux O_NONBLOCK, O_LARGEFILE, O_DIRECTORY, O_CLOEXEC.
-        let writable = if node == Node::Pid {
+        let key = match node {
+            Node::Host => Some(0),
+            Node::TempHost => Some(1),
+            _ => None,
+        };
+        if let Some(k) = key {
+            match (self.key_lengths[k], flags & 0xc0) {
+                (None, 0) => return -2,
+                (Some(_), 0xc0) => return -17,
+                _ => (),
+            }
+        }
+        let writable = if key.is_some() {
+            2 | 0xc0
+        } else if node == Node::Pid {
             2 | 0x40 | 0x200
         } else {
             0
@@ -116,6 +164,9 @@ impl Files {
         if node == Node::Pid && flags & 0x200 != 0 {
             self.pid_len = 0;
             self.pid.fill(0);
+        }
+        if let Some(k) = key {
+            self.key_lengths[k].get_or_insert(0);
         }
         self.handles[i] = Some(Open {
             node,
@@ -147,28 +198,44 @@ impl Files {
         Some(&mut self.handle(fd).ok()?.cloexec)
     }
     pub fn read(&mut self, fd: u64, out: &mut [u8]) -> Result<usize, i64> {
-        let h = self.handle(fd)?;
-        // pkg-fetch opens and closes its own executable during bootstrap.
-        // The ELF bytes belong to the loader, outside the file server VM.
-        if h.node == Node::Executable {
-            return Err(-95);
-        }
-        let file = h.node.contents().ok_or(-21)?;
-        let rest = file.get(h.pos..).unwrap_or_default();
-        let n = rest.len().min(out.len());
-        out[..n].copy_from_slice(&rest[..n]);
-        h.pos += n;
+        let pos = self.handle(fd)?.pos;
+        let n = self.pread(fd, pos as u64, out)?;
+        self.handle(fd)?.pos += n;
         Ok(n)
+    }
+    pub fn write_key(&mut self, fd: u64, bytes: &[u8]) -> Result<usize, i64> {
+        let h = *self.handle(fd)?;
+        let k = match h.node {
+            Node::Host => 0,
+            Node::TempHost => 1,
+            _ => return Err(-9),
+        };
+        if !h.writable {
+            return Err(-9);
+        }
+        let end = h.pos.checked_add(bytes.len()).ok_or(-27)?;
+        self.keys[k]
+            .get_mut(h.pos..end)
+            .ok_or(-27)?
+            .copy_from_slice(bytes);
+        self.key_lengths[k] = Some(self.key_lengths[k].unwrap_or(0).max(end));
+        self.handle(fd)?.pos = end;
+        Ok(bytes.len())
     }
     pub fn pread(&mut self, fd: u64, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
         let node = self.handle(fd)?.node;
         if offset > i64::MAX as u64 {
             return Err(-22);
         }
-        let bytes = if node == Node::Pid {
+        let bytes = if matches!(node, Node::Host | Node::TempHost) {
+            let k = usize::from(node == Node::TempHost);
+            &self.keys[k][..self.key_lengths[k].ok_or(-2)?]
+        } else if node == Node::Executable {
+            return Err(-95);
+        } else if node == Node::Pid {
             &self.pid[..self.pid_len]
         } else {
-            node.contents().ok_or(-22)?
+            node.contents().ok_or(-21)?
         };
         let rest = bytes.get(offset as usize..).unwrap_or_default();
         let n = out.len().min(rest.len());
@@ -250,9 +317,17 @@ impl Files {
                 (Node::Root, b".."),
                 (Node::Hello, b"hello.txt"),
             ],
-            Node::NginxConfig | Node::Pid | Node::Hello | Node::Library | Node::Executable => {
-                return Err(-20)
-            }
+            Node::AuthDir
+            | Node::Authorized
+            | Node::Passwd
+            | Node::Shells
+            | Node::Host
+            | Node::TempHost
+            | Node::NginxConfig
+            | Node::Pid
+            | Node::Hello
+            | Node::Library
+            | Node::Executable => return Err(-20),
         };
         let mut used = 0;
         for &(node, name) in &children[h.pos..] {

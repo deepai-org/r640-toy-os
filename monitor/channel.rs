@@ -33,6 +33,12 @@ pub enum Role {
     Nic,
     Web,
     Linux,
+    Shell,
+}
+impl Role {
+    pub fn linux_abi(self) -> bool {
+        matches!(self, Self::Linux | Self::Shell)
+    }
 }
 #[derive(Clone, Copy)]
 pub enum Direction {
