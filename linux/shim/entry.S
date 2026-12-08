@@ -7,9 +7,11 @@
 shim_start:
     pushq %rsi
     pushq %rdi
-    mov %cr3, %rsi
+    leaq 16-4096+48(%rsp), %rsi
     mov ${process_root}, %edi
     call initial_address_space
+    test %al, %al
+    jz .Linvalid
     mov ${process_root}, %eax
     mov %rax, %cr3
     movq 8(%rsp), %rsi

@@ -17,6 +17,7 @@ pub const STACK_TOP: usize = 0x20_0000;
 #[allow(dead_code)]
 #[path = "../linux/shim/paging.rs"]
 pub mod shim_paging;
+const BOOT_LEAF: usize = shim_paging::PROCESS_ROOT + shim_paging::DIRECTORY_PAGES * PAGE;
 pub const SHIM_ENTRY: usize = 0x80000;
 pub const SHIM_STACK_TOP: usize = SHIM_ENTRY + 2 * PAGE;
 #[repr(C, align(4096))]
@@ -644,8 +645,16 @@ impl Ept {
         // need not write the read-only stage-one tables. EPT sets final rights.
         ram.word(0x1000, 0x2000 | 0x27);
         ram.word(0x2000, 0x3000 | 0x27);
-        for n in 0..ram.limit() / STACK_TOP {
-            ram.word(0x3000 + n * 8, (0x6000 + n * PAGE) as u64 | 0x27);
+        if role.linux_abi() {
+            ram.word(0x3000, BOOT_LEAF as u64 | 0x27);
+            self.map(ram, BOOT_LEAF, BOOT_LEAF + PAGE, Perms::Read)?;
+            for addr in (SHIM_ENTRY..BOOT_LEAF).step_by(PAGE) {
+                ram.word(BOOT_LEAF + addr / PAGE * 8, GuestPage::Supervisor.encode(addr));
+            }
+        } else {
+            for n in 0..ram.limit() / STACK_TOP {
+                ram.word(0x3000 + n * 8, (0x6000 + n * PAGE) as u64 | 0x27);
+            }
         }
         // Only payload pages are user-accessible. Paging and descriptor tables
         // remain supervisor-only, including in the kernel and driver guests.
@@ -657,7 +666,6 @@ impl Ept {
         if NODE && role.linux_abi() {
             let high = ram.3?;
             self.map(ram, JIT_PT, JIT_PT + PAGE, Perms::Read)?;
-            ram.word(0x3000 + jit::BASE / STACK_TOP * 8, JIT_PT as u64 | 0x27);
             for (alias, table) in high.4.iter().enumerate() {
                 self.low_directory.link_leaves(jit::BASE / STACK_TOP + alias, table);
             }
@@ -827,7 +835,8 @@ impl Ept {
                 Role::SqlRecovery => 3, _ => return None,
             };
             for (i, value) in [phdr_address?, usize::from(u16_at(elf, 56)?),
-                interpreter_base, application_entry, LINUX_RANDOM, variant].into_iter().enumerate() {
+                interpreter_base, application_entry, LINUX_RANDOM, variant, ram.limit() / STACK_TOP,
+                if NODE { jit::BASE / STACK_TOP } else { 0 }].into_iter().enumerate() {
                 ram.word(SHIM_STACK_TOP - PAGE + i * 8, value as u64);
             }
             ram.2.store(entry, Relaxed);
@@ -875,7 +884,7 @@ impl Ept {
             ram.read(address, &mut bytes)
                 .then(|| u64::from_le_bytes(bytes))
         };
-        let directory = read_word(0x3000 + virtual_addr / STACK_TOP * 8)?;
+        let directory = read_word(shim_paging::PROCESS_ROOT + 2 * PAGE + virtual_addr / STACK_TOP * 8)?;
         if directory & 5 != 5 {
             return None;
         }

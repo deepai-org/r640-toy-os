@@ -27,7 +27,19 @@ impl Ept {
             } else {
                 0
             };
-            assert_eq!(ram.table_word(0x3000 + slot * 8), directory);
+            let boot = if role.linux_abi() {
+                if slot == 0 { BOOT_LEAF as u64 | 0x27 } else { 0 }
+            } else { directory };
+            assert_eq!(ram.table_word(0x3000 + slot * 8), boot);
+            if role.linux_abi() {
+                let addr = slot * PAGE;
+                let pte = if (SHIM_ENTRY..BOOT_LEAF).contains(&addr) { addr as u64 | 0x63 } else { 0 };
+                assert_eq!(ram.table_word(BOOT_LEAF + slot * 8), pte);
+                let root = shim_paging::PROCESS_ROOT;
+                if ram.table_word(root) != 0 {
+                    assert_eq!(ram.table_word(root + 2 * PAGE + slot * 8), directory);
+                }
+            }
         }
         if role.linux_abi() {
             // The initial walk precedes shim entry. Later walks verify all
@@ -40,7 +52,6 @@ impl Ept {
                         let expected = if slot == 0 { child as u64 | 0x27 } else { 0 };
                         assert_eq!(ram.table_word(root + level * PAGE + slot * 8), expected);
                     }
-                    assert_eq!(ram.table_word(root + 2 * PAGE + slot * 8), ram.table_word(0x3000 + slot * 8));
                 }
             }
         }

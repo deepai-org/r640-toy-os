@@ -14,8 +14,8 @@ stack. Its shim builds argc, argv, envp and the auxiliary vector on the initial 
 enters the payload at ring 3. Linux workloads share its executable page and read-only launch data. The shim
 selects each workload’s arguments and environment. Before entering userspace it
 builds private PML4, PDPT and page-directory tables and switches CR3 to the
-process root. Worker vCPUs use the same root. Leaf tables are still shared
-with the bootstrap address space. The monitor still handles syscall traps. By default the
+process root. Worker vCPUs use the same root. The bootstrap root maps only the supervisor pages required to enter the shim.
+The process has its own leaf tables, still populated by the monitor. The monitor still handles syscall traps. By default the
 scheduler dispatches vCPUs on five physical cores
 (`SMP=pool`). The NIC stays on the core that owns its MMIO handle. The other
 VMs can run on all five cores. Each Linux thread has its own VMCS, registers

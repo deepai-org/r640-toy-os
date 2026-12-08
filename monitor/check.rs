@@ -130,10 +130,10 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             u64::from_le_bytes(bytes)
         };
         if role.linux_abi() {
-            let bootstrap = std::array::from_fn(|level|
-                std::array::from_fn(|n| entry(0x1000 + PAGE * level + 8 * n)));
+            let handoff = memory::SHIM_STACK_TOP - PAGE;
             let mut dirs = [[0; 512]; memory::shim_paging::DIRECTORY_PAGES];
-            memory::shim_paging::initialize(&mut dirs, &bootstrap);
+            memory::shim_paging::initialize(&mut dirs, entry(handoff + 48) as usize,
+                entry(handoff + 56) as usize).unwrap();
             let root = memory::shim_paging::PROCESS_ROOT;
             for (level, dir) in dirs.iter().enumerate() {
                 let addr = root + level * PAGE;
@@ -145,7 +145,8 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             }
             assert_eq!(entry(root) & !4095, (root + PAGE) as u64);
             assert_eq!(entry(root + PAGE) & !4095, (root + 2 * PAGE) as u64);
-            assert_eq!(dirs[2], bootstrap[2]);
+            assert_ne!(entry(0x3000), dirs[2][0]);
+            assert_eq!(dirs[2][0], 0x6000 | 0x27);
             ept.check_isolation(&RAM[i], role);
             let boot = std::array::from_fn(|n| entry(memory::SHIM_STACK_TOP - PAGE + 8 * n));
             let mut words = [0; stack::STACK_WORDS];
