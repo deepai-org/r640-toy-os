@@ -107,7 +107,7 @@ fn generated_linux_syscalls_preserve_private_memory_and_bound_ipc() {
         318,
         u64::MAX,
     ];
-    for round in 0..64 {
+    for round in 0..1024 {
         let mut threads = Threads::new();
         for nr in numbers {
             let mut regs = Registers::new();

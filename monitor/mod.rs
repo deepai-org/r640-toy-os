@@ -206,10 +206,11 @@ fn step(
     let syscall_exit = role == Role::Linux
         && reason == 0
         && vmx::read(fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0306;
-    // Serialize monitor memory mutations after every core has acknowledged
-    // exit. VPID is disabled; re-entry starts from the updated page tables.
+    // mmap, mprotect, munmap, brk and madvise can alter mappings or backing.
+    // Ordinary syscall copies share THREADS with mapping and JIT mutations.
+    let mapping_syscall = syscall_exit && matches!(cpu.regs.gpr[0], 9..=12 | 28);
     let mut peers = 0;
-    let _exclusive = (role == Role::Linux && (syscall_exit || reason == 48)).then(|| {
+    let _exclusive = (role == Role::Linux && (mapping_syscall || reason == 48)).then(|| {
         LINUX_TRANSLATIONS.stop(|mask| {
             peers = mask;
             crate::smp::kick(mask);
@@ -246,7 +247,7 @@ fn step(
         && vmx::read(fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0306
     {
         let rip = usize::try_from(vmx::read(fields::GUEST_RIP)?).ok()?;
-        if ram.is_syscall(rip) {
+        if THREADS.wait(|_| ram.is_syscall(rip)) {
             let next = rip.checked_add(2)? as u64;
             cpu.regs.gpr[2] = next; // RCX and R11 are clobbered by Linux SYSCALL.
             cpu.regs.gpr[10] = vmx::read(fields::GUEST_RFLAGS)?;
@@ -297,10 +298,11 @@ fn step(
     if ring3
         && role == Role::Linux
         && reason == 48
-        && ram.code_fault(
-            vmx::read(fields::GUEST_PHYSICAL_ADDRESS)? as usize,
-            vmx::read(fields::EXIT_QUALIFICATION)?,
-        )
+        && {
+            let address = vmx::read(fields::GUEST_PHYSICAL_ADDRESS)? as usize;
+            let access = vmx::read(fields::EXIT_QUALIFICATION)?;
+            THREADS.wait(|_| ram.code_fault(address, access))
+        }
     {
         return Some(());
     }
