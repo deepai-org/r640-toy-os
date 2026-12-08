@@ -10,13 +10,13 @@ extern "win64" {
         gdtr: *const TableRegister,
         new_cr4: u64,
     ) -> !;
-    fn fault_halt() -> !;
+    fn fault_halt(keep_live: *const ()) -> !;
     fn ignore_nmi();
 }
 
-pub fn halt() -> ! {
+pub fn halt<T>(keep_live: &T) -> ! {
     // SAFETY: every caller runs at ring zero; this assembly routine never returns.
-    unsafe { fault_halt() }
+    unsafe { fault_halt(core::ptr::from_ref(keep_live).cast()) }
 }
 
 #[repr(C, packed)]
@@ -26,13 +26,6 @@ struct TableRegister {
 }
 const _: () = assert!(size_of::<TableRegister>() == 10);
 
-#[repr(align(16))]
-struct Stack {
-    _bytes: [u8; 32 * 1024],
-}
-static mut STACK: Stack = Stack {
-    _bytes: [0; 32 * 1024],
-};
 // Null, readable kernel code, writable kernel data.
 pub(crate) static GDT: [AtomicU64; 5] = [
     AtomicU64::new(0),
@@ -41,16 +34,13 @@ pub(crate) static GDT: [AtomicU64; 5] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
 ];
-// SAFETY: caller must have exited boot services with a valid identity-mapped root.
-pub unsafe fn enter(root: *const u64) -> ! {
+// SAFETY: caller must have exited boot services with a valid identity-mapped root and an exclusive, aligned stack.
+pub unsafe fn enter(root: *const u64, top: *mut u8) -> ! {
     // LGDT copies this operand before changing CR3; only GDT itself must persist.
     let gdtr = TableRegister {
         limit: (size_of_val(&GDT) - 1) as u16,
         base: GDT.as_ptr() as u64,
     };
-    let top = (&raw mut STACK)
-        .cast::<u8>()
-        .wrapping_add(size_of::<Stack>());
     // SAFETY: top is one past the aligned static stack, and entry.S uses the Win64 ABI.
     unsafe { enter_kernel(root, top, &gdtr, cr4() & !(1 << 7)) }
 }

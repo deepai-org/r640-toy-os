@@ -47,10 +47,10 @@ impl Tables {
 
 #[repr(align(16))]
 struct MemoryMap {
-    words: [AtomicU32; 64 * 1024],
+    words: [AtomicU32; 128 * 1024],
 }
 static MAP: MemoryMap = MemoryMap {
-    words: [const { AtomicU32::new(0) }; 64 * 1024],
+    words: [const { AtomicU32::new(0) }; 128 * 1024],
 };
 
 #[no_mangle]
@@ -116,7 +116,16 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
         // SAFETY: same handle and latest map key; no boot calls on the success path.
         match unsafe { (boot.exit_boot_services)(handle, key) } {
             // SAFETY: the identity map covers the executing image and MMIO; boot services have exited.
-            Status::SUCCESS => unsafe { cpu::enter(tables.root.as_ptr().cast()) },
+            Status::SUCCESS => {
+                // Firmware has released the map and discovery has finished reading it.
+                let top = MAP
+                    .words
+                    .as_ptr()
+                    .wrapping_add(MAP.words.len())
+                    .cast_mut()
+                    .cast();
+                unsafe { cpu::enter(tables.root.as_ptr().cast(), top) }
+            }
             Status::INVALID_PARAMETER => continue, // The map changed; acquire a fresh key.
             other => return other,
         }
@@ -125,5 +134,5 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
-    cpu::halt()
+    cpu::halt(&())
 }

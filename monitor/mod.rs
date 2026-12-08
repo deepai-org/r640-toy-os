@@ -26,22 +26,24 @@ struct Monitor {
     channels: Channels,
     scratch: [u8; abi::MAX_FRAME],
 }
-static mut MONITOR: Monitor = Monitor {
-    vmxon: Table::empty(),
-    tss: vmx::HostTss::new(),
-    cpus: [const { vmx::Cpu::new() }; 3],
-    epts: [const { Ept::new() }; 3],
-    domain: vtd::Domain::new(),
-    channels: Channels::new(),
-    scratch: [0; abi::MAX_FRAME],
-};
+// Leave room in the former EFI map for page alignment and nested monitor calls.
+const _: () = assert!(
+    core::mem::size_of::<Monitor>() + 64 * 1024 <= core::mem::size_of::<crate::MemoryMap>()
+);
 pub fn run() -> ! {
-    // Single boot CPU, one entry after ExitBootServices. Static backing storage
-    // stays pinned for as long as VMX and DMA translation use its addresses.
-    let monitor = unsafe { &mut *(&raw mut MONITOR) };
+    let mut monitor = Monitor {
+        vmxon: Table::empty(),
+        tss: vmx::HostTss::new(),
+        cpus: [const { vmx::Cpu::new() }; 3],
+        epts: [const { Ept::new() }; 3],
+        domain: vtd::Domain::new(),
+        channels: Channels::new(),
+        scratch: [0; abi::MAX_FRAME],
+    };
     monitor.start();
     platform::command(false);
-    crate::cpu::halt()
+    // Hardware can still hold addresses into this frame after a failed start.
+    crate::cpu::halt(&monitor)
 }
 impl Monitor {
     fn start(&mut self) -> Option<()> {
