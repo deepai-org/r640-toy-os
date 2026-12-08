@@ -12,6 +12,10 @@ pub fn run() -> ! {
                 continue;
             };
             #[cfg(app_fault_test)]
+            if &message[10..14] == b"ept!" {
+                crate::link::check_readonly_page();
+            }
+            #[cfg(app_fault_test)]
             if &message[10..14] == b"test" {
                 crate::link::exercise_app_fault();
             }

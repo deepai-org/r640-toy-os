@@ -3,6 +3,7 @@ mod acpi;
 mod channel;
 #[allow(dead_code)]
 mod memory;
+mod pcie;
 #[allow(dead_code)]
 mod vtd;
 use memory::{Ept, Ram, DMA, ENTRY, MMIO, PAGE, STACK_TOP};
@@ -57,6 +58,10 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 if i == 2 && size != 0 { 0x85 } else { 0 }
             );
         }
+        assert_eq!(
+            ept.permissions(channel::TEST_REPORT),
+            u64::from(role == channel::Role::Kernel && option_env!("APP_FAULT_TEST") == Some("1"))
+        );
         assert_eq!(ept.permissions(ENTRY), 5);
         assert_eq!(ept.permissions(STACK_TOP - PAGE), 3);
         assert_eq!(ept.permissions(0), 0);

@@ -6,6 +6,9 @@ use core::sync::atomic::{
 };
 
 pub const BASE: usize = 0x160000;
+// Diagnostic builds use the last byte of the request page as a harmless canary.
+pub const TEST_WRITE: usize = Direction::Request.address() + 4095;
+pub const TEST_REPORT: usize = BASE + 4 * 4096;
 pub const MAX_FRAME: usize = 2054;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {

@@ -51,3 +51,6 @@ pub const GUEST_ES_BASE: u64 = 0x6806;
 pub const EXIT_REASON: u64 = 0x4402;
 pub const HOST_RIP: u64 = 0x6c16;
 pub const GUEST_CS_SELECTOR: u64 = 0x802;
+
+pub const EXIT_QUALIFICATION: u64 = 0x6400;
+pub const GUEST_PHYSICAL_ADDRESS: u64 = 0x2400;

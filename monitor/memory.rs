@@ -202,6 +202,10 @@ impl Ept {
             self.ram.0[direction.address() / PAGE] =
                 (&MAILBOXES[direction as usize] as *const Mailbox as u64) | WB | perms;
         }
+        if role == Role::Kernel && option_env!("APP_FAULT_TEST") == Some("1") {
+            let address = super::channel::TEST_REPORT;
+            self.map(ram, address, address + PAGE, READ)?;
+        }
         Some(dma_len)
     }
 }

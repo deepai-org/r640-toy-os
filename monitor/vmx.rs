@@ -290,7 +290,7 @@ impl Cpu {
         }
         Some(())
     }
-    pub fn run(&mut self) -> Option<u64> {
+    pub fn run(&mut self) -> Option<(u64, bool)> {
         self.select()?;
         write(PREEMPTION_TIMER, 64000)?;
         // SWAPGS accesses an MSR outside the VMCS. No guest inherits another
@@ -300,10 +300,8 @@ impl Cpu {
             return None;
         }
         // Verify the hardware-saved privilege before accepting work from any guest.
-        if read(GUEST_CS_SELECTOR)? & 3 != 3 {
-            return None;
-        }
+        let ring3 = read(GUEST_CS_SELECTOR)? & 3 == 3;
         self.launched = true;
-        read(EXIT_REASON)
+        Some((read(EXIT_REASON)?, ring3))
     }
 }

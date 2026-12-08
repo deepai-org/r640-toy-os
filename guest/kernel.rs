@@ -18,6 +18,18 @@ pub fn run() -> ! {
                 let mut udp = false;
                 if let Some(n) = crate::net::reply(&mut frame[..data.len()], mac, &mut udp) {
                     if udp && n >= UDP_DATA + 4 {
+                        #[cfg(app_fault_test)]
+                        if &frame[UDP_DATA..n] == b"stat" {
+                            frame[UDP_DATA..n].copy_from_slice(
+                                if crate::link::confirmed_ept_fault() {
+                                    b"deny"
+                                } else {
+                                    b"none"
+                                },
+                            );
+                            driver.send(&frame[..n]);
+                            continue;
+                        }
                         let next = sequence.wrapping_add(1);
                         request[..8].copy_from_slice(&next.to_le_bytes());
                         request[8..10].copy_from_slice(&((n - UDP_DATA) as u16).to_le_bytes());

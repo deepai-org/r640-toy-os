@@ -7,6 +7,79 @@ use uefi_raw::table::system::SystemTable;
 pub static NIC: AtomicU64 = AtomicU64::new(0);
 pub static FUNCTIONS: AtomicU32 = AtomicU32::new(0);
 pub static DRHD: AtomicU64 = AtomicU64::new(0);
+// Physical address of the ACS capability/control pair on our dedicated port.
+static ACS: AtomicU64 = AtomicU64::new(0);
+fn find_port(nic: u16, mcfg: &[u8]) -> Option<u64> {
+    let bus = (nic >> 8) as u8;
+    if bus == 0 {
+        return None;
+    }
+    // Reject any other device on the downstream bus. Discovery separately
+    // checks every function on the controller itself.
+    for slot in 0..32 {
+        let bdf = (nic & 0xff00) | (slot << 3);
+        if bdf != nic && (0..8).any(|f| pci(bdf + f, 0) as u16 != 0xffff) {
+            return None;
+        }
+    }
+    let mut parent = None;
+    for bdf in 0..(u16::from(bus) << 8) {
+        if pci(bdf, 0) as u16 == 0xffff || pci(bdf, 8) >> 16 != 0x0604 {
+            continue;
+        }
+        let buses = pci(bdf, 0x18);
+        if (buses >> 8) as u8 != bus {
+            continue;
+        }
+        if buses as u8 != (bdf >> 8) as u8
+            || (buses >> 16) as u8 != bus
+            || !super::pcie::root_port(|offset| pci(bdf, offset))
+            || parent.replace(bdf).is_some()
+        {
+            return None;
+        }
+    }
+    let port = parent?;
+    let allocations = mcfg.get(44..)?;
+    if allocations.len() % 16 != 0 {
+        return None;
+    }
+    let mut ranges = allocations
+        .chunks_exact(16)
+        .filter(|e| e[8..10] == [0; 2] && (e[10]..=e[11]).contains(&((port >> 8) as u8)));
+    let base = quad(ranges.next()?, 0)?;
+    if ranges.next().is_some() || base % (1 << 20) != 0 {
+        return None;
+    }
+    let address = base.checked_add(u64::from(port) << 12)?;
+    // Our host maps the 2–4 GiB device window uncached after firmware exit.
+    if !(0x80000000..0x1_0000_0000).contains(&address) {
+        return None;
+    }
+    let read = |offset: usize| unsafe {
+        core::ptr::read_volatile((address as usize + offset) as *const u32)
+    };
+    if read(0) != pci(port, 0) {
+        return None;
+    }
+    let offset = super::pcie::acs_offset(read)?;
+    Some(address + offset as u64)
+}
+pub fn isolate_port() -> Option<()> {
+    // Firmware discovery verified a dedicated root port and ACS v1 register.
+    // After firmware exit the NIC has bus mastering disabled. Program only
+    // its upstream ACS control halfword and verify the enforced policy.
+    let capability = ACS.load(Relaxed) as *const u16;
+    if capability.is_null() {
+        return None;
+    }
+    unsafe {
+        let control = capability.add(1).cast_mut();
+        let wanted = super::pcie::control(capability.read_volatile(), control.read_volatile())?;
+        control.write_volatile(wanted);
+        (control.read_volatile() == wanted).then_some(())
+    }
+}
 fn select(bdf: u16, offset: u8) {
     let addr = 0x80000000u32 | (u32::from(bdf) << 8) | u32::from(offset);
     unsafe {
@@ -145,6 +218,8 @@ pub unsafe fn discover(system: &SystemTable, map: &[AtomicU32], stride: usize) -
         let madt = unsafe { super::acpi::table(b"APIC", rsdp as u64, map, stride) }?;
         crate::smp::choose(madt)?;
     }
+    let mcfg = unsafe { super::acpi::table(b"MCFG", rsdp as u64, map, stride) }?;
+    ACS.store(find_port(nic, mcfg)?, Relaxed);
     let unit = unit_for(dmar, nic)?;
     check_reserved_regions(dmar, unit)?;
     if unit % 4096 != 0 || unit == 0 || unit >= 1 << 32 {

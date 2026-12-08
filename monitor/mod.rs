@@ -3,6 +3,7 @@ mod acpi;
 mod channel;
 mod fields;
 mod memory;
+mod pcie;
 pub mod platform;
 mod vmx;
 mod vtd;
@@ -46,6 +47,7 @@ pub fn run() -> ! {
 impl Monitor {
     fn start(&mut self) -> Option<()> {
         platform::command(false);
+        platform::isolate_port()?;
         let bars = platform::apertures()?;
         let hw = vmx::Hardware::enable(&mut self.vmxon, &mut self.tss, &crate::cpu::GDT)?;
         let mut dma_size = 0;
@@ -91,8 +93,19 @@ impl Monitor {
 }
 
 fn step(cpu: &mut vmx::Cpu, role: Role) -> Option<()> {
-    if cpu.run()? != 52 {
-        // VMX preemption timer
+    let (reason, ring3) = cpu.run()?;
+    if reason != 52 || !ring3 {
+        // Only a timer exit from ring 3 may resume. A guest privilege
+        // invariant failure retires this guest even in the shared-core scheduler.
+        if option_env!("APP_FAULT_TEST") == Some("1") && role == Role::App && ring3 && reason == 48
+        {
+            let access = vmx::read(fields::EXIT_QUALIFICATION)?;
+            if access & 0x3f == 0x0a
+                && vmx::read(fields::GUEST_PHYSICAL_ADDRESS)? == channel::TEST_WRITE as u64
+            {
+                RAM[1].write(channel::TEST_REPORT, &[1]);
+            }
+        }
         cpu.alive = false;
         if role == Role::Nic {
             platform::command(false);

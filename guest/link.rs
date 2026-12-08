@@ -45,6 +45,20 @@ impl Link {
     }
 }
 #[cfg(all(role = "app", app_fault_test))]
+pub fn check_readonly_page() {
+    // The test writes only unused page padding. If EPT allows it, the app
+    // stays alive and the kernel never receives a monitor-confirmed verdict.
+    unsafe {
+        asm!("mov byte ptr [{}], 0",in(reg) channel::TEST_WRITE, options(nostack,preserves_flags));
+    }
+}
+#[cfg(all(role = "kernel", app_fault_test))]
+pub fn confirmed_ept_fault() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    // A kernel-private, read-only EPT page, set by the monitor on this fault.
+    unsafe { (&*(channel::TEST_REPORT as *const AtomicU8)).load(Ordering::Acquire) == 1 }
+}
+#[cfg(all(role = "app", app_fault_test))]
 pub fn exercise_app_fault() -> ! {
     // Test-only privileged instruction. At CPL3 the monitor intercepts the
     // resulting fault (or HLT exit), and retires only this guest.

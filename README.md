@@ -35,6 +35,14 @@ intercepts port I/O, MSRs, exceptions and unrecognized guest calls. An
 unexpected guest exit retires that VM. Retiring the driver also disables PCI
 bus mastering.
 
+Before enabling NIC DMA, the VMM requires the I350 to be the only device on
+a dedicated secondary bus directly below a PCIe root port. It locates the
+port’s ACS v1 registers through ACPI MCFG, requires source validation,
+translation blocking, request/completion redirection and upstream forwarding,
+disables direct translated P2P, then reads back the control register. Boot
+fails if this assignment cannot be verified. The current implementation
+supports segment zero and ECAM in its uncached 2–4 GiB window.
+
 The monitor locates the I350's DMA remapping hardware through ACPI DMAR.
 It enumerates all functions at the selected PCI device and requires them to be
 I350 functions 0–3 behind the same remapping unit. Each present function gets
@@ -96,6 +104,15 @@ Build the diagnostic image to exercise application failure containment.
 The diagnostic sends a privileged instruction from the CPL3 guest, after first
 checking normal service. UDP then stops and ICMP must continue. Boot the
 normal image to restore the application. The normal image excludes the trigger.
+
+On a fresh diagnostic boot, `python3 smoke.py SERVER_IP --ept-test` tests the
+application's read-only view of the kernel request page. The attempted write
+targets unused padding. The kernel reports a positive verdict only if the
+monitor observed a CPL3 EPT write violation at that exact guest physical
+address with read-only EPT permissions. The probe checks the verdict before
+and after the fault and checks that the surviving guests still answer ICMP.
+The diagnostic status byte occupies a kernel-private page mapped read-only.
+The normal build omits that mapping and the diagnostic requests.
 
 ## Historical IPC benchmark
 
