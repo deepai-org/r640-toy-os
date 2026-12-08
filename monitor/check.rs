@@ -1,5 +1,7 @@
 #[allow(dead_code)]
 mod abi;
+#[allow(dead_code)]
+mod acpi;
 mod channel;
 #[test]
 fn only_the_intended_peer_receives_each_message() {

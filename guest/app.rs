@@ -4,9 +4,6 @@ use crate::link::Link;
 // The monitor starts this entire guest at CPL3. Its only endpoint is the
 // kernel service, and its protocol exposes only length and prefix.
 pub fn run() -> ! {
-    if !crate::link::userspace() {
-        crate::link::stop();
-    }
     let mut kernel = Link::first();
     let mut reply = [0; 12];
     loop {

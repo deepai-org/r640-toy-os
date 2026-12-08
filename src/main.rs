@@ -6,9 +6,9 @@ mod cpu;
 #[path = "../monitor/mod.rs"]
 mod monitor;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
-use core::ptr::{addr_of_mut, null, null_mut};
+use core::ptr::{null, null_mut};
 use uefi_raw::{
     protocol::loaded_image::LoadedImageProtocol, table::system::SystemTable, Handle, Status,
 };
@@ -47,19 +47,17 @@ impl Tables {
 
 #[repr(align(16))]
 struct MemoryMap {
-    _bytes: [u8; 256 * 1024],
+    words: [AtomicU32; 64 * 1024],
 }
-static mut MAP: MemoryMap = MemoryMap {
-    _bytes: [0; 256 * 1024],
+static MAP: MemoryMap = MemoryMap {
+    words: [const { AtomicU32::new(0) }; 64 * 1024],
 };
 
 #[no_mangle]
 pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable) -> Status {
     // SAFETY: UEFI supplies a live system and boot-services table to this entry point.
-    let boot = unsafe { &*(*system).boot_services };
-    if unsafe { monitor::platform::discover(&*system) }.is_none() {
-        return Status::UNSUPPORTED;
-    }
+    let system = unsafe { &*system };
+    let boot = unsafe { &*system.boot_services };
     let mut image = null_mut();
     // SAFETY: use our firmware image handle and a writable protocol out-pointer.
     let status = unsafe { (boot.handle_protocol)(handle, &LoadedImageProtocol::GUID, &mut image) };
@@ -96,7 +94,7 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
         let status = unsafe {
             (boot.get_memory_map)(
                 &mut size,
-                addr_of_mut!(MAP).cast(),
+                MAP.words.as_ptr().cast_mut().cast(),
                 &mut key,
                 &mut stride,
                 &mut version,
@@ -104,6 +102,16 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
         };
         if status != Status::SUCCESS {
             return status;
+        }
+        if stride < 40 || stride % 4 != 0 || size % stride != 0 {
+            return Status::UNSUPPORTED;
+        }
+        let Some(words) = MAP.words.get(..size / 4) else {
+            return Status::UNSUPPORTED;
+        };
+        // SAFETY: these descriptors and configuration entries came from live UEFI.
+        if unsafe { monitor::platform::discover(system, words, stride / 4) }.is_none() {
+            return Status::UNSUPPORTED;
         }
         // SAFETY: same handle and latest map key; no boot calls on the success path.
         match unsafe { (boot.exit_boot_services)(handle, key) } {

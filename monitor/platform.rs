@@ -1,7 +1,7 @@
 // Firmware-owned ACPI bytes are read before ExitBootServices. Keep only the
 // selected PCI function, its BAR, and the responsible VT-d remapping unit.
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use uefi_raw::table::system::SystemTable;
 
 pub static NIC: AtomicU64 = AtomicU64::new(0);
@@ -38,23 +38,6 @@ pub fn word(bytes: &[u8], i: usize) -> Option<u16> {
 }
 pub fn quad(bytes: &[u8], i: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.get(i..i + 8)?.try_into().ok()?))
-}
-fn sum(bytes: &[u8]) -> u8 {
-    bytes.iter().fold(0u8, |a, b| a.wrapping_add(*b))
-}
-unsafe fn sdt(address: u64) -> Option<&'static [u8]> {
-    if address == 0 {
-        return None;
-    }
-    // Trusted UEFI ACPI table physical addresses are identity mapped here.
-    let ptr = address as *const u8;
-    let header = unsafe { core::slice::from_raw_parts(ptr, 36) };
-    let len = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
-    if !(36..=1024 * 1024).contains(&len) {
-        return None;
-    }
-    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
-    (sum(bytes) == 0).then_some(bytes)
 }
 fn scope_bdf(scope: &[u8]) -> Option<u16> {
     let size = scope.len();
@@ -95,7 +78,7 @@ fn scope_matches(mut bytes: &[u8], nic: u16) -> Option<bool> {
     }
     Some(false)
 }
-pub unsafe fn discover(system: &SystemTable) -> Option<()> {
+pub unsafe fn discover(system: &SystemTable, map: &[AtomicU32], stride: usize) -> Option<()> {
     let nic = (0..8192)
         .map(|slot| slot << 3)
         .find(|bdf| pci(*bdf, 0) == 0x15218086)?;
@@ -117,18 +100,7 @@ pub unsafe fn discover(system: &SystemTable) -> Option<()> {
         .iter()
         .find(|t| t.vendor_guid == uefi_raw::guid!("8868e871-e4f1-11d3-bc22-0080c73c8881"))?
         .vendor_table;
-    let root = unsafe { core::slice::from_raw_parts(rsdp.cast::<u8>(), 36) };
-    if &root[..8] != b"RSD PTR " || root[15] < 2 || sum(&root[..20]) != 0 || sum(root) != 0 {
-        return None;
-    }
-    let xsdt = unsafe { sdt(quad(root, 24)?)? };
-    if &xsdt[..4] != b"XSDT" {
-        return None;
-    }
-    let dmar = xsdt[36..]
-        .chunks_exact(8)
-        .filter_map(|p| unsafe { sdt(quad(p, 0)?) })
-        .find(|t| &t[..4] == b"DMAR")?;
+    let dmar = unsafe { super::acpi::dmar(rsdp as u64, map, stride) }?;
     let unit = unit_for(dmar, nic)?;
     check_reserved_regions(dmar, unit)?;
     if unit % 4096 != 0 || unit == 0 || unit >= 1 << 32 {

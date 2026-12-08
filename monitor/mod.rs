@@ -1,4 +1,5 @@
 mod abi;
+mod acpi;
 mod channel;
 mod fields;
 mod memory;
@@ -68,7 +69,7 @@ impl Monitor {
                 if !cpu.alive {
                     continue;
                 }
-                let reason = cpu.run()?;
+                let reason = cpu.run(role)?;
                 if reason == 52 {
                     continue;
                 } // VMX preemption timer

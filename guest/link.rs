@@ -1,3 +1,4 @@
+#[cfg(all(role = "app", app_fault_test))]
 use core::arch::asm;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
@@ -18,9 +19,9 @@ fn request(operation: u32, endpoint: u32, length: usize) -> usize {
 }
 
 pub fn stop() -> ! {
-    // An intercepted invalid opcode retires just the calling VM.
-    unsafe {
-        asm!("ud2", options(noreturn, nostack));
+    // An unknown CPUID leaf retires the caller under the monitor ABI.
+    loop {
+        core::arch::x86_64::__cpuid_count(0, 0);
     }
 }
 
@@ -71,12 +72,4 @@ pub fn exercise_app_fault() -> ! {
     unsafe {
         asm!("hlt", "ud2", options(noreturn, nostack));
     }
-}
-#[cfg(role = "app")]
-pub fn userspace() -> bool {
-    let cs: u16;
-    unsafe {
-        asm!("mov {:x},cs",out(reg)cs,options(nomem,nostack,preserves_flags));
-    }
-    cs & 3 == 3
 }

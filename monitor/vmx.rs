@@ -293,13 +293,17 @@ impl Cpu {
         }
         Some(())
     }
-    pub fn run(&mut self) -> Option<u64> {
+    pub fn run(&mut self, role: Role) -> Option<u64> {
         self.select()?;
         write(PREEMPTION_TIMER, 64000)?;
         // SWAPGS accesses an MSR outside the VMCS. No guest inherits another
         // domain's alternate GS base. The monitor itself never uses SWAPGS.
         write_msr(0xc0000102, 0);
         if unsafe { run_vcpu(&mut self.regs, u32::from(self.launched)) } != 0 {
+            return None;
+        }
+        // On the first exit, verify the application's actual hardware privilege.
+        if !self.launched && role == Role::App && read(GUEST_CS_SELECTOR)? & 3 != 3 {
             return None;
         }
         self.launched = true;
