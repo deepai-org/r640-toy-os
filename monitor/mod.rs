@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 use super::{channel, fields, interrupt, memory, nic, nic_abi, platform, vmx, vtd};
 use super::capability::{Right, Space};
 use channel::{Role, SQL_RECOVERY_TEST};
@@ -281,7 +282,7 @@ impl Manager {
         let mut allocation = Allocation::new();
         self.ept.init(&MANAGER_RAM, Role::Manager, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf")))?;
         if CHECK_TABLES { self.ept.check_isolation(&MANAGER_RAM, Role::Manager); }
-        self.cpu.init(hw, self.ept.pointer(), MANAGER_RAM.start(Role::Manager), 64000)?;
+        self.cpu.init(hw, self.ept.pointer(), vmx::Entry::User(MANAGER_RAM.start(Role::Manager)), 64000)?;
         loop {
             match self.cpu.run(false)? {
                 (52, true) => continue,
@@ -365,7 +366,13 @@ impl Monitor {
                     cpu.init(
                         &hw,
                         pointer,
-                        RAM[i].start(role),
+                        if role.linux_abi() && id == i {
+                            let (rip, rsp) = RAM[i].start(role);
+                            vmx::Entry::Supervisor {
+                                pc_sp: (memory::SHIM_ENTRY as u64, memory::SHIM_STACK_TOP as u64),
+                                args: [rip, rsp],
+                            }
+                        } else { vmx::Entry::User(RAM[i].start(role)) },
                         allocation.quanta[i],
                     )?;
                     cpu.generation = if id == LINUX_ID || role.linux_abi() && id < LINUX_ID {
@@ -498,6 +505,14 @@ fn step(
     } else {
         cpu.run(changed_vm)?
     };
+    // Host interrupts and preemption may interrupt the initial guest IRET frame.
+    let in_shim = !ring3 && role.linux_abi() && {
+        let rip = usize::try_from(vmx::read(fields::GUEST_RIP)?).ok()?;
+        (memory::SHIM_ENTRY..memory::SHIM_ENTRY + memory::PAGE).contains(&rip)
+    };
+    if in_shim && reason == TIMER_EXIT {
+        return Some(());
+    }
     let syscall_exit = role.linux_abi()
         && reason == 0
         && vmx::read(fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0306;
@@ -705,7 +720,7 @@ fn step(
             return vmx::advance();
         }
     }
-    if ring3 && matches!(reason, interrupt::EXCEPTION_OR_NMI | interrupt::EXTERNAL) {
+    if (ring3 || in_shim) && matches!(reason, interrupt::EXCEPTION_OR_NMI | interrupt::EXTERNAL) {
         match interrupt::decode(reason, vmx::read(fields::EXIT_INTERRUPTION_INFO)?) {
             Some(interrupt::Interrupt::Nmi) => return Some(()),
             Some(interrupt::Interrupt::External(vector))

@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
 set -eu
 out=$1
 mkdir -p "$out"
@@ -9,3 +10,6 @@ ld=$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld
 rustc linux/httpd.rs --edition 2021 --target "$target" --crate-type staticlib -C panic=abort -C opt-level=z -C lto=fat -C relocation-model=static -o "$out/libhttp.a"
 "$ld" -flavor gnu -static --gc-sections -z separate-code --image-base=0x100000 -s -o "$out/httpd" "$lib/crt1.o" "$out/libhttp.a" "$lib/libc.a"
 readelf -lW "$out/httpd"
+rustc linux/shim/main.rs --target x86_64-unknown-none --edition 2021 --crate-type lib --emit=obj -C panic=abort -o "$out/shim.o"
+"$ld" -flavor gnu -m elf_x86_64 --oformat=binary --gc-sections -T linux/shim/layout.ld -o "$out/shim.bin" "$out/shim.o"
+test "$(wc -c < "$out/shim.bin")" -eq 4096

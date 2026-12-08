@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 // Process-local descriptors for the Linux event loop. The bounded tables
 // belong to the kernel sibling, which already owns file and socket state.
 pub const BASE: u64 = 32;

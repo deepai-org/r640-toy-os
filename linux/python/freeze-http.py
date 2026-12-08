@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 """Add the pure-Python imports for the stdlib HTTP CLI to CPython's freezer."""
 import argparse
 import encodings.idna

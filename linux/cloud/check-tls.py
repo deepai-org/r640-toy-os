@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 """Check the completed s_client process on a diagnostic toy OS image."""
 import argparse
 import socket

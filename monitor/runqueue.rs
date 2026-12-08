@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Ready bits are vCPU identifiers. A successful claim removes one bit until

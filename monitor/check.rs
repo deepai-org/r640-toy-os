@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 #[allow(dead_code)] // The host tests supply safe byte slices in place of firmware.
 mod acpi;
 mod capability;

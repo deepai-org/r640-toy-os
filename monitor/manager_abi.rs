@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 // Subleaf is the requested value. The low byte of each leaf selects a
 // scheduling capability in the manager's private namespace.
 pub const SET_QUANTUM: u32 = 0x4000_7100;

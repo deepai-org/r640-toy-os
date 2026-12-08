@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 // VT-d legacy root/context mode, four-level second-level translation. Configure
 // exactly the DRHD covering the NIC. Unmapped pages and interrupt entries fault.
 use super::page::{DmaPages, Table, PAGE};

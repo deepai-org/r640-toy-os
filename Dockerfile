@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 FROM scratch AS linux-payload
 FROM rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS build
 RUN rustup component add clippy && rustup target add x86_64-unknown-uefi x86_64-unknown-none x86_64-unknown-linux-musl
@@ -25,6 +26,7 @@ ARG VM_QUANTA
 ARG APP_FAULT_TEST=0
 ARG TOY_GATEWAY=0x0a000202
 ARG TOY_IPV4=0x0a00020f
+ENV SHIM_IMAGE=/tmp/linux/shim.bin
 ENV RUSTFLAGS="-C link-arg=/timestamp:0"
 RUN --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
     export WORKLOAD_FILES=/tmp/workload-files.rs && python3 linux/ubuntu/package.py /tmp/extra-linux "$WORKLOAD_FILES" "$LINUX_EXECUTABLE" && \

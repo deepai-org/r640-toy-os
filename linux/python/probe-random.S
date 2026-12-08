@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 # Independent Linux ABI probe for the bounded getrandom syscall.
 .global _start
 .section .text

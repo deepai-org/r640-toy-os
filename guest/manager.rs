@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 #[path = "../monitor/manager_abi.rs"]
 mod abi;
 #[path = "policy.rs"]

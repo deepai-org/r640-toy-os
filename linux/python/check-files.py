@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 """Check the static file handler and optionally exercise simultaneous clients."""
 import argparse
 import http.client

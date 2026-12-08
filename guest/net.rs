@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 
 // All packet processing is safe Rust. The driver supplies a completed Ethernet frame.
 const fn ipv4(hex: &str) -> [u8; 4] {

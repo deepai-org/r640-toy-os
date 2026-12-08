@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Only these constructors can produce the address part of a leaf.
 use super::{Direction, Ram, Role, MAILBOXES, PAGE, WB};
 
@@ -19,6 +20,9 @@ impl OwnedPage {
     }
     pub fn jit(ram: &Ram, index: usize) -> Option<Self> {
         Some(Self(ram.3?.1.chunks_exact(PAGE).nth(index)?.as_ptr() as u64))
+    }
+    pub fn shim_code() -> EptLeaf {
+        Self(super::SHIM.0.as_ptr() as u64).leaf(Perms::Execute)
     }
     pub fn mailbox(role: Role, direction: Direction, slot: usize) -> Option<EptLeaf> {
         if role.linux_abi() || slot >= direction.pages() {

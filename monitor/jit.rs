@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 // One V8 code-range reservation. Only its first two MiB have physical backing.
 // Remaining addresses stay non-present, including the alignment tail that
 // V8 releases immediately after reserving the range.

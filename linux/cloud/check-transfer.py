@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 """Fetch the nginx fixture with a small receive window and a pause halfway through."""
 import argparse
 import hashlib

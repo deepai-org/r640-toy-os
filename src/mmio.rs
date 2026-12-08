@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Checked accesses to a device aperture. The scalar types accepted by the
 // public methods fix the transaction width and accept every possible bit pattern.
 use core::marker::PhantomData;

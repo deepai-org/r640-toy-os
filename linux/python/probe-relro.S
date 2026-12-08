@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 # A read-only transition of one private page, as used by static glibc.
 .global _start
 .section .text

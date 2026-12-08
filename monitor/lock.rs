@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Exclusive access to permanent monitor-owned state.
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};

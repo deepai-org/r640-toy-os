@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 // Private CPUID leaf. Only the NIC role can start its queues and ring a tail.
 pub const LEAF: u32 = 0x4000_0640;
 pub const SLOTS: usize = 16;

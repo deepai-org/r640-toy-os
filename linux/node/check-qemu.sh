@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
 # Run as root for a temporary chroot and private loopback network.
 set -eu
 payload=$(realpath "${1:?provide the packaged Node executable}")

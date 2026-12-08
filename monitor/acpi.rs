@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // ACPI tables may be read only while the firmware's identity mapping is live.
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 

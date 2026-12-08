@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 // VM-exit interruption information, Intel SDM vol. 3C. Exception exits
 // share reason zero with NMIs. The vector alone cannot distinguish them.
 pub const EXCEPTION_OR_NMI: u64 = 0;

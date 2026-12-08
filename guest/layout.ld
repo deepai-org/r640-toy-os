@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 ENTRY(guest_start)
 PHDRS {
     library PT_LOAD FLAGS(4);

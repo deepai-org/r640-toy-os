@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 mod acpi;
 mod capability;
 mod manager_abi;

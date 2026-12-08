@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 use crate::link::{
     channel::{TOKEN_BYTES, WEB_LIMIT},
     Link,

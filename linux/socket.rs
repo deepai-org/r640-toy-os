@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Linux x86-64 musl socket ABI. Only this module owns raw descriptors.
 use core::ffi::c_int;
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 from functools import partial
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 import sys

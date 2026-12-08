@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 // Microsoft x64 ABI: RCX = physical PML4, RDX = aligned stack top, R8 = GDTR operand, R9 = CR4 with PGE cleared.
 .text
 .globl enter_kernel

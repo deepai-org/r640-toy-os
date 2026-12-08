@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 use crate::dma::{RECEIVED, RX, SENDING, TX};
 // The boot CPU exclusively controls function zero. Descriptors and buffers have
 // identity DMA addresses; the NIC and CPU exchange ownership at the queue tails.

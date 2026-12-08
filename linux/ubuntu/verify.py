@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 """Check a linux/python/status.py report for an Ubuntu workload."""
 import argparse
 import ast

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 """Read the Linux task report from a LINUX_DIAGNOSTIC=1 toy image."""
 import argparse
 import socket

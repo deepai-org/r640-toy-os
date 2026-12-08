@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-2.0-only
 SELECT 'before='||v FROM t;
 BEGIN IMMEDIATE;
 BEGIN IMMEDIATE;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 #include <sys/mman.h>
 #include <stddef.h>
 int main(void) {

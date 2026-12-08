@@ -9,7 +9,10 @@ initial VM slots to query capacity and request each VM's vCPU count, affinity
 and preemption timer. The monitor
 checks each handle, core mask, timer value and device locality before it
 starts the workload and service guests. The manager currently finishes after
-boot configuration. Only the monitor runs at ring 0. By default one global run queue dispatches vCPUs on five physical cores
+boot configuration. A Linux workload starts in VMX non-root ring 0 on a private
+stack. Its shim uses a shared, read-only executable page to enter the ELF
+payload at ring 3. The monitor still handles syscall traps. By default the
+scheduler dispatches vCPUs on five physical cores
 (`SMP=pool`). The NIC stays on the core that owns its MMIO handle. The other
 VMs can run on all five cores. Each Linux thread has its own VMCS, registers
 and mailbox and shares its process's EPT. `SMP=1` pins each VM, `SMP=cross`

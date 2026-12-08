@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 FROM debian:bookworm-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential gcc-x86-64-linux-gnu libc6-dev-amd64-cross \

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 // Immutable filesystem. Each open descriptor has an independent cursor.
 #[path = "ram_file.rs"]
 mod ram_file;

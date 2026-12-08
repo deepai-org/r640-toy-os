@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 """Package upstream Python sources needed by the HTTP demo, without compiling Python."""
 import argparse
 import calendar

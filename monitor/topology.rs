@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 // Number of logical processors reserved for the monitor.
 pub const CORES: usize = match option_env!("SMP") {
     Some(mode) if matches!(mode.as_bytes(), b"pool") => {

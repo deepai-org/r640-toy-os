@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 # Standalone Linux ABI probe. Exit zero only after a page can be acquired,
 # written at both ends, and returned to the original process break.
 .global _start

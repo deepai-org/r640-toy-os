@@ -2,6 +2,7 @@
 name = "toy"
 version = "0.3.0"
 edition = "2021"
+license = "GPL-2.0-only"
 publish = false
 
 [dependencies]

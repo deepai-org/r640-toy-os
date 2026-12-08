@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 // x86-64 Linux syscall numbers. A call is four little-endian words (number
 // and three scalar arguments) followed by optional copied bytes. A return
 // is a signed word followed by read data. Each thread slot can have one call in flight.

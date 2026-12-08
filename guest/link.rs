@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 
 #[path = "../monitor/channel.rs"]
 #[allow(dead_code)]

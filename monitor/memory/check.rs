@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Walk only known table objects. Compare a hardware pointer before following
 // it, so a corrupted pointer produces a test failure without a raw host load.
 use super::*;
@@ -126,6 +127,16 @@ impl Ept {
                         assert_eq!(leaf, expected);
                         continue;
                     }
+                }
+                if role.linux_abi() && gpa == SHIM_STACK_TOP - PAGE {
+                    assert_eq!(ram.table_word(0x6000 + gpa / PAGE * 8), gpa as u64 | 0x63);
+                    assert_eq!(leaf, ram.physical(gpa).unwrap() | WB | 3);
+                    continue;
+                }
+                if role.linux_abi() && gpa == SHIM_ENTRY {
+                    assert_eq!(ram.table_word(0x6000 + gpa / PAGE * 8), gpa as u64 | 0x63);
+                    assert_eq!(leaf, SHIM.0.as_ptr() as u64 | WB | READ | EXEC);
+                    continue;
                 }
                 if leaf == 0 {
                     continue;

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 """Measure diagnostic jit-bench HTTP requests and their hardware counter deltas."""
 import argparse
 import http.client

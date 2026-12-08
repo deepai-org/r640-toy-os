@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 use core::arch::{asm, global_asm};
 use core::mem::{size_of, size_of_val};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};

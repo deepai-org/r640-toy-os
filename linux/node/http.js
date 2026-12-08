@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 const http = require('node:http');
 const fs = require('node:fs');
 

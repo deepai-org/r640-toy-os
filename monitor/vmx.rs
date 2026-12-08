@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 use super::fields::*;
 use crate::cpu::{cr0, cr3, cr4, fixed, msr, write_msr, MsrRead, MsrWrite};
 // Intel SDM vol. 3, VMCS field encodings and VM-entry checks. Single physical CPU.
@@ -177,6 +178,11 @@ impl Hardware {
         })
     }
 }
+pub enum Entry {
+    User((u64, u64)),
+    Supervisor { pc_sp: (u64, u64), args: [u64; 2] },
+}
+
 pub struct Cpu {
     pub regs: Registers,
     pub generation: u32,
@@ -264,9 +270,18 @@ mod vmcs {
             &mut self,
             hw: &Hardware,
             ept: u64,
-            start: (u64, u64),
+            entry: Entry,
             quantum: u32,
         ) -> Option<()> {
+            let supervisor = matches!(entry, Entry::Supervisor { .. });
+            let start = match entry {
+                Entry::User(pc_sp) => pc_sp,
+                Entry::Supervisor { pc_sp, args: [rdi, rsi] } => {
+                    self.regs.gpr[5] = rdi;
+                    self.regs.gpr[4] = rsi;
+                    pc_sp
+                }
+            };
             self.quantum = quantum;
             self.alive = true;
             self.regs.fx[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
@@ -382,9 +397,11 @@ mod vmcs {
             }
             for idx in 0..8 {
                 let (sel, attr, base, limit) = match idx {
+                    1 if supervisor => (8, 0xa09b, 0, 0xffffffff),
                     1 => (35, 0xa0fb, 0, 0xffffffff),
                     6 => (0, 1 << 16, 0, 0),
                     7 => (40, 0x8b, TSS as u64, 103),
+                    _ if supervisor => (16, 0xc093, 0, 0xffffffff),
                     _ => (27, 0xc0f3, 0, 0xffffffff),
                 };
                 write(GUEST_ES_SELECTOR + 2 * idx, sel)?;

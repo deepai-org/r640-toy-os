@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 // Win64 RCX = GPR/FX context, EDX = previously launched. Enter with IF=0.
 // VM exits restore host RIP/RSP from the VMCS, but leave GPRs and FP state live.
 .text

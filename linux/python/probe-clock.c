@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 #include <time.h>
 int main(void) {
     struct timespec real, before, after;

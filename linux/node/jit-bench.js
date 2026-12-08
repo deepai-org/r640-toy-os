@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Diagnostic workload. Force repeated optimization, execute the result and
 // discard it, so the next iteration has to generate machine code again.
 const http = require('node:http');

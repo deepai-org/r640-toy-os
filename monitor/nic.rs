@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 // Function zero is exclusively assigned. Only the monitor maps its BAR.
 // No guest operand is interpreted as a register offset, DMA base or host pointer.
 use super::memory::DMA;

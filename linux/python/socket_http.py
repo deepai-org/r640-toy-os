@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 """Serve the existing Linux HTTP smoke suite using only the socket module."""
 import socket
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 """Probe the precompiled service on a booted toy OS guest."""
 import argparse
 import http.client

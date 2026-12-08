@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 #[path = "../monitor/topology.rs"]
 mod topology;
 use topology::{settings, CORES};

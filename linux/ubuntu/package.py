@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 """Embed optional read-only workload files listed as guest-path / payload-filename."""
 import json
 import pathlib

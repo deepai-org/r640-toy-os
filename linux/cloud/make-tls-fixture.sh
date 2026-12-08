@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
 # Create a short-lived CA and a server identity in a new local directory.
 set -eu
 umask 077

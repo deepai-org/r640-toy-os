@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 """Exercise two independent memcached clients while one receive window is full."""
 import argparse
 import array

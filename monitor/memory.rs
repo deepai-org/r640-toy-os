@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 // Each guest owns its RAM. Only endpoint pages alias between guest EPTs.
 use super::{channel::Role, jit};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
@@ -13,6 +14,12 @@ use super::channel::{Direction, Page as Mailbox, MAILBOX_COUNT};
 static MAILBOXES: [Mailbox; MAILBOX_COUNT] = [const { Mailbox::empty() }; MAILBOX_COUNT];
 pub const DMA: usize = 0x18_0000;
 pub const STACK_TOP: usize = 0x20_0000;
+pub const SHIM_ENTRY: usize = 0x80000;
+pub const SHIM_STACK_TOP: usize = SHIM_ENTRY + 2 * PAGE;
+#[repr(C, align(4096))]
+struct SharedCode([u8; PAGE]);
+static SHIM: SharedCode = SharedCode(*include_bytes!(env!("SHIM_IMAGE")));
+
 pub const GDT: usize = 0x4000;
 pub const TSS: usize = 0x5000;
 
@@ -652,10 +659,14 @@ impl Ept {
                 self.low_directory.link_leaves(jit::BASE / STACK_TOP + alias, table);
             }
         }
+        if role.linux_abi() {
+            self.ram[0].0[SHIM_ENTRY / PAGE].set(OwnedPage::shim_code());
+            self.map(ram, SHIM_ENTRY + PAGE, SHIM_STACK_TOP, Perms::Write)?;
+        }
         for (i, desc) in [
             0,
-            0,
-            0,
+            if role.linux_abi() { 0x00af9b000000ffff } else { 0 },
+            if role.linux_abi() { 0x00cf93000000ffff } else { 0 },
             0x00cff3000000ffff,
             0x00affb000000ffff,
             0x00008b0050000067,

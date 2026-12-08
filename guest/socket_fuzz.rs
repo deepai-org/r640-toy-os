@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 #![allow(dead_code)]
 #[path = "../monitor/socket_abi.rs"]
 mod abi;

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 // Each direction has a dedicated 4 KiB page. Its sender writes the payload,
 // publication counter and acknowledgment for the reverse direction.
 use core::mem::size_of;

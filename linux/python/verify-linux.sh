@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
 # On x86-64 Linux, trace the unprivileged executable in a fresh, empty root.
 set -eu
 binary=$(realpath "${1:?path to static python}")

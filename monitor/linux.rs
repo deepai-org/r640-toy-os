@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 const MAP_FIXED: u64 = 0x10;
 use super::{
     channel::Received,

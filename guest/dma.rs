@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 use crate::nic::{BUFFER, SLOTS};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 // Both advanced descriptors have a buffer address and two 32-bit words.

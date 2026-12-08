@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 // Position-independent SIPI entry. The BSP fills the trailer once at reservation.
 // DS=CS in real mode; ESI keeps the physical base across the long-mode jump.
 .text

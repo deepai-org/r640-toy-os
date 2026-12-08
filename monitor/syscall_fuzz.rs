@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 use super::{
     channel::{Direction, Endpoint, Received, Role},
     linux::Process,

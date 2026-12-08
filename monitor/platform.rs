@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 // Firmware-owned ACPI bytes are read before ExitBootServices. Keep only the
 // selected PCI function, its BAR, and the responsible VT-d remapping unit.
 use core::arch::asm;

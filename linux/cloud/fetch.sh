@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
 # Fetch published x86-64 ELF payloads. UPX is needed to unpack the SQLite release.
 set -eu
 out=${1:?usage: fetch.sh OUTPUT_DIRECTORY}

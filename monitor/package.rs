@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 use super::memory::{workload::FILES, Ram};
 use super::socket_abi::{CLOSE, NEWFSTATAT, OPENAT, PREAD, READ, STAT_BYTES};
 use core::sync::atomic::{AtomicUsize, Ordering::{Acquire, AcqRel, Relaxed, Release}};

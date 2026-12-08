@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 // One private duplex channel between the SSH session and the shell VM.
 pub struct ShellIo {
     input: Buffer,

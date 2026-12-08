@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 // Intel SDM VMCS component encodings. The segment fields begin with ES and
 // advance by two in ES, CS, SS, DS, FS, GS, LDTR, TR order.
 pub const PIN_CONTROLS: u64 = 0x4000;

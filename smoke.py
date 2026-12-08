@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 """Probe the native monitor's UDP and HTTP services from a different machine."""
 import argparse
 import http.client

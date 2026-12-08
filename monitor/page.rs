@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
 pub const PAGE: usize = 4096;
 #[repr(C, align(4096))]
 pub struct Table(pub [u64; 512]);
