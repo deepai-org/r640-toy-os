@@ -5,6 +5,8 @@
 #[cfg(role = "app")]
 mod app;
 
+#[cfg(role = "driver")]
+mod dma;
 #[cfg(role = "kernel")]
 mod kernel;
 mod link;

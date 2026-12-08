@@ -1,16 +1,5 @@
-mod acpi;
-#[allow(dead_code)] // The monitor uses the page layout; guests use the accessors.
-mod channel;
-mod fields;
-mod interrupt;
-mod memory;
-mod nic;
-mod nic_abi;
-mod pcie;
-pub mod platform;
-mod vmx;
-mod vtd;
-
+#![forbid(unsafe_code)]
+use super::{channel, fields, interrupt, memory, nic, nic_abi, platform, vmx, vtd};
 use channel::Role;
 use core::sync::atomic::Ordering::Relaxed;
 use memory::{Ept, Ram, Table};
@@ -51,7 +40,7 @@ impl Monitor {
     fn start(&mut self) -> Option<()> {
         platform::command(false);
         platform::isolate_port()?;
-        let bars = platform::apertures()?;
+        let bar = platform::aperture()?;
         let hw = vmx::Hardware::enable(&mut self.vmxon, &mut self.tss, &crate::cpu::GDT)?;
         let mut dma_size = 0;
         for (i, role) in ROLES.into_iter().enumerate() {
@@ -68,7 +57,7 @@ impl Monitor {
             }
         }
         self.domain.install(
-            platform::DRHD.load(Relaxed),
+            platform::remapping_registers()?,
             platform::NIC.load(Relaxed) as u16,
             &RAM[2],
             dma_size,
@@ -78,7 +67,7 @@ impl Monitor {
             crate::smp::launch(2)?;
         }
         platform::command(true);
-        let mut device = nic::Device::open(bars[0].0, bars[0].1)?;
+        let mut device = nic::Device::open(bar)?;
         loop {
             for (i, role) in ROLES.into_iter().enumerate() {
                 if crate::smp::enabled() && role != Role::Nic {

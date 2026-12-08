@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 // VM-exit interruption information, Intel SDM vol. 3C. Exception exits
 // share reason zero with NMIs. The vector alone cannot distinguish them.
 pub const EXCEPTION_OR_NMI: u64 = 0;

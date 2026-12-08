@@ -192,24 +192,30 @@ in the monitor. The current device assignment is static at boot.
 
 ### Unsafe Rust audit
 
-At this revision the repository has 49 explicit Rust `unsafe` blocks by source
-location. Of these, 48 are used by the production configuration and one only
+At this revision the repository has 43 explicit Rust `unsafe` blocks by source
+location. Of these, 42 are used by the production configuration and one only
 by the privileged-instruction fault diagnostic. There are no mutable statics.
 This inventory excludes assembly files, linker scripts and
 dependencies.
 
 | Boundary | Blocks | Operations |
 |---|---:|---|
-| Firmware entry and handoff | 9 | Firmware table and protocol access, boot-service calls, transition to the monitor |
-| Platform discovery and PCI | 7 | ECAM, PCI configuration ports, ACS control, configuration-table slice, ACPI root acquisition |
+| Firmware entry and handoff | 7 | Firmware table and protocol access, boot-service calls, transition to the monitor |
+| Platform discovery and PCI | 9 | Construct ECAM, ACS, BAR and DRHD windows, PCI configuration ports, configuration-table slice, ACPI root acquisition |
 | Firmware ACPI memory | 1 | Make a byte slice after validating the physical range against a firmware descriptor |
 | Monitor CPU support | 7 | Descriptor tables, control register, MSRs, entry and halt |
-| Secondary CPU startup and APIC | 5 | Allocate firmware pages, xAPIC MMIO, borrow startup pages and assembly bytes |
+| Secondary CPU startup and APIC | 3 | Allocate and initialize trampoline pages from the linked assembly, construct the local APIC window |
 | VMX | 11 | VMCS, VMX entry/exit, host control registers and descriptor state |
-| VT-d | 4 | Volatile 32- and 64-bit register reads and writes |
-| Guest/device support | 5 | Two monitor NIC MMIO operations, monitor timestamp reader, guest panic trap, diagnostic privileged instruction |
+| Checked MMIO | 2 | Volatile integer read and write after checking the entire access and alignment |
+| Clock and guest instructions | 3 | Monitor timestamp reader, guest panic trap, diagnostic privileged instruction |
 
 IPC endpoints and their diagnostic canary are Rust atomic statics placed at
 linker-checked addresses. EPT supplies the backing pages and permissions.
-The application, kernel packet parser and kernel service forbid unsafe Rust.
+The scheduler, EPT builder, IPC and PCIe policy, interrupt decoder, VT-d
+setup, NIC register logic and guest packet logic forbid unsafe Rust. The NIC
+guest’s four DMA placement attributes live in [dma.rs](guest/dma.rs).
+All volatile register transactions use [Mmio](src/mmio.rs); PCI/ACPI and APIC
+discovery establish the device addresses. Bounds checks cannot authenticate a
+firmware-supplied address or establish that a register value is appropriate.
+The application, kernel packet parser and kernel service also forbid unsafe Rust.
 The older single-kernel design remains available at commit `f178b18`.

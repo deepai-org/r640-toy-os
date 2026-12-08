@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 // Each direction has a dedicated 4 KiB page. Its sender writes the payload,
 // publication counter and acknowledgment for the reverse direction.
 use core::mem::size_of;

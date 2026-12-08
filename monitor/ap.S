@@ -1,4 +1,4 @@
-// Position-independent SIPI entry. The BSP fills the trailer before each launch.
+// Position-independent SIPI entry. The BSP fills the trailer once at reservation.
 // DS=CS in real mode; ESI keeps the physical base across the long-mode jump.
 .text
 .globl ap_blob
@@ -34,8 +34,10 @@ ap_blob:
     mov %ax,%ss
     mov {host_cr3}(%rsi),%rax
     mov %rax,%cr3
-    mov {stack_top}(%rsi),%rsp
-    mov {cpu_index}(%rsi),%rcx
+    mov {stack_top}(%rsi),%rax
+    mov (%rax),%rsp
+    mov {cpu_index}(%rsi),%rax
+    mov (%rax),%rcx
     sub $40,%rsp
     jmp *{rust_entry}(%rsi)
 .org ap_blob + {gdtr}

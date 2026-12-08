@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 // Each guest owns its RAM. Only endpoint pages alias between guest EPTs.
 use super::channel::Role;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};

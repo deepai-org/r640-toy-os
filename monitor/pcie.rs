@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 // The supported assignment is one controller directly below a PCIe root port.
 pub fn root_port(mut config: impl FnMut(u8) -> u32) -> bool {
     if config(8) >> 16 != 0x0604 || (config(12) >> 16) & 0x7f != 1 || config(4) & (1 << 20) == 0 {
@@ -16,13 +17,13 @@ pub fn root_port(mut config: impl FnMut(u8) -> u32) -> bool {
     }
     false
 }
-pub fn acs_offset(mut read: impl FnMut(usize) -> u32) -> Option<usize> {
+pub fn acs_offset(mut read: impl FnMut(usize) -> Option<u32>) -> Option<usize> {
     let mut offset = 0x100;
     for _ in 0..960 {
         if !(0x100..=0xffc).contains(&offset) || offset % 4 != 0 {
             return None;
         }
-        let cap = read(offset);
+        let cap = read(offset)?;
         if cap == 0 || cap == u32::MAX {
             return None;
         }
@@ -66,9 +67,9 @@ mod tests {
             _ => 0,
         }));
         assert_eq!(
-            acs_offset(|o| if o == 0x100 { 0x11010001 } else { 0x1000d }),
+            acs_offset(|o| Some(if o == 0x100 { 0x11010001 } else { 0x1000d })),
             Some(0x114)
         );
-        assert_eq!(acs_offset(|_| 0x10010001), None);
+        assert_eq!(acs_offset(|_| Some(0x10010001)), None);
     }
 }

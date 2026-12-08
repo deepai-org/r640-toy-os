@@ -1,7 +1,8 @@
+#![forbid(unsafe_code)]
 // VT-d legacy root/context mode, four-level second-level translation. Configure
 // exactly the DRHD covering the NIC. Unmapped pages and interrupt entries fault.
 use super::memory::{Ram, Table, DMA, PAGE};
-use core::ptr::{read_volatile, write_volatile};
+use crate::mmio::Mmio;
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 
 // VT-d legacy-mode register offsets in bytes from the remapping unit base.
@@ -14,33 +15,18 @@ const IQT: usize = 0x88;
 const IQA: usize = 0x90;
 const IRTA: usize = 0xb8;
 
-struct Registers(usize);
-impl Registers {
-    fn r32(&self, o: usize) -> u32 {
-        unsafe { read_volatile((self.0 + o) as *const u32) }
-    }
-    fn r64(&self, o: usize) -> u64 {
-        unsafe { read_volatile((self.0 + o) as *const u64) }
-    }
-    fn w32(&self, o: usize, v: u32) {
-        unsafe { write_volatile((self.0 + o) as *mut u32, v) }
-    }
-    fn w64(&self, o: usize, v: u64) {
-        unsafe { write_volatile((self.0 + o) as *mut u64, v) }
-    }
-    fn wait(&self, bit: u32, set: bool) -> Option<()> {
-        for _ in 0..1_000_000 {
-            if (self.r32(GSTS) & bit != 0) == set {
-                return Some(());
-            }
-            core::hint::spin_loop();
+fn wait(regs: &Mmio, bit: u32, set: bool) -> Option<()> {
+    for _ in 0..1_000_000 {
+        if (regs.r32(GSTS)? & bit != 0) == set {
+            return Some(());
         }
-        None
+        core::hint::spin_loop();
     }
-    fn cmd(&self, value: u32, bit: u32) -> Option<()> {
-        self.w32(GCMD, value);
-        self.wait(bit, true)
-    }
+    None
+}
+fn cmd(regs: &Mmio, value: u32, bit: u32) -> Option<()> {
+    regs.w32(GCMD, value)?;
+    wait(regs, bit, true)
 }
 pub struct Domain {
     root: Table,
@@ -88,10 +74,9 @@ impl Domain {
             self.l1.0[addr / PAGE] = ram.physical(addr) | permissions;
         }
     }
-    pub fn install(&mut self, unit: u64, bdf: u16, ram: &Ram, size: usize) -> Option<()> {
-        let r = Registers(unit as usize);
-        let cap = r.r64(CAP);
-        let ecap = r.r64(ECAP);
+    pub fn install(&mut self, r: Mmio, bdf: u16, ram: &Ram, size: usize) -> Option<()> {
+        let cap = r.r64(CAP)?;
+        let ecap = r.r64(ECAP)?;
         const SET_ROOT_TABLE: u32 = 1 << 30;
         const FLUSH_WRITE_BUFFER: u32 = 1 << 27;
         const SET_INTERRUPT_TABLE: u32 = 1 << 24;
@@ -108,7 +93,7 @@ impl Domain {
             return None;
         }
         // Do not replace a live firmware DMA/interrupt domain.
-        if r.r32(GSTS) & (QI | TE | IR) != 0 {
+        if r.r32(GSTS)? & (QI | TE | IR) != 0 {
             return None;
         }
         self.map_nic(bdf, ram, size, cap);
@@ -121,17 +106,17 @@ impl Domain {
         self.queue.0[7] = self.complete.as_ptr() as u64;
         fence(Ordering::SeqCst);
         if cap & (1 << 4) != 0 {
-            r.w32(GCMD, FLUSH_WRITE_BUFFER);
-            r.wait(FLUSH_WRITE_BUFFER, false)?;
+            r.w32(GCMD, FLUSH_WRITE_BUFFER)?;
+            wait(&r, FLUSH_WRITE_BUFFER, false)?;
         }
-        r.w64(RTADDR, self.root.addr());
-        r.cmd(SET_ROOT_TABLE, SET_ROOT_TABLE)?;
-        r.w64(IQT, 0);
-        r.w64(IQA, self.queue.addr());
-        r.cmd(QI, QI)?;
-        r.w64(IRTA, self.irq.addr()); // two empty interrupt-remapping entries
-        r.cmd(QI | SET_INTERRUPT_TABLE, SET_INTERRUPT_TABLE)?;
-        r.w64(IQT, 64);
+        r.w64(RTADDR, self.root.addr())?;
+        cmd(&r, SET_ROOT_TABLE, SET_ROOT_TABLE)?;
+        r.w64(IQT, 0)?;
+        r.w64(IQA, self.queue.addr())?;
+        cmd(&r, QI, QI)?;
+        r.w64(IRTA, self.irq.addr())?; // two empty interrupt-remapping entries
+        cmd(&r, QI | SET_INTERRUPT_TABLE, SET_INTERRUPT_TABLE)?;
+        r.w64(IQT, 64)?;
         for _ in 0..1_000_000 {
             if self.complete.load(Ordering::Acquire) == 1 {
                 break;
@@ -141,9 +126,9 @@ impl Domain {
         if self.complete.load(Ordering::Acquire) != 1 {
             return None;
         }
-        r.cmd(QI | IR, IR)?;
-        r.wait(COMPATIBILITY_INTERRUPTS, false)?; // block compatibility-format interrupts
-        r.cmd(QI | IR | TE, TE)
+        cmd(&r, QI | IR, IR)?;
+        wait(&r, COMPATIBILITY_INTERRUPTS, false)?; // block compatibility-format interrupts
+        cmd(&r, QI | IR | TE, TE)
     }
 }
 

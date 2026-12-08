@@ -3,7 +3,8 @@
 #![deny(unsafe_op_in_unsafe_fn, static_mut_refs)]
 
 mod cpu;
-#[path = "../monitor/mod.rs"]
+mod mmio;
+#[path = "../monitor/root.rs"]
 mod monitor;
 mod smp;
 mod ticks;
@@ -57,19 +58,13 @@ static MAP: MemoryMap = MemoryMap {
 
 #[no_mangle]
 pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable) -> Status {
-    // SAFETY: UEFI supplies a live system and boot-services table to this entry point.
-    let system = unsafe { &*system };
-    let boot = unsafe { &*system.boot_services };
-    let mut image = null_mut();
-    // SAFETY: use our firmware image handle and a writable protocol out-pointer.
-    let status = unsafe { (boot.handle_protocol)(handle, &LoadedImageProtocol::GUID, &mut image) };
-    if status != Status::SUCCESS {
-        return status;
-    }
-    // SAFETY: success above supplied the specific requested interface.
-    let image = unsafe { &*image.cast::<LoadedImageProtocol>() };
-    let start = image.image_base as u64;
-    let Some(end) = start.checked_add(image.image_size) else {
+    // SAFETY: UEFI supplies a live system table and image handle on the BSP.
+    let mut boot = unsafe { Boot::from_entry(handle, system) };
+    let (start, size) = match boot.image() {
+        Ok(bounds) => bounds,
+        Err(status) => return status,
+    };
+    let Some(end) = start.checked_add(size) else {
         return Status::UNSUPPORTED;
     };
     if end <= start || end > (1 << 39) {
@@ -85,43 +80,16 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
         }
     }
     tables.root[0].store(tables.pointers.as_ptr() as u64 | 3, Relaxed);
-    // SAFETY: disable the timer while boot services are still live; no data buffer.
-    let status = unsafe { (boot.set_watchdog_timer)(0, 0, 0, null()) };
-    if status != Status::SUCCESS {
+    if let Err(status) = boot.prepare() {
         return status;
     }
-    if smp::enabled() && smp::reserve(boot).is_none() {
-        return Status::OUT_OF_RESOURCES;
-    }
     loop {
-        let (mut size, mut key, mut stride, mut version) = (size_of::<MemoryMap>(), 0, 0, 0);
-        // SAFETY: MAP is aligned firmware scratch, exclusively owned by this boot invocation.
-        let status = unsafe {
-            (boot.get_memory_map)(
-                &mut size,
-                MAP.words.as_ptr().cast_mut().cast(),
-                &mut key,
-                &mut stride,
-                &mut version,
-            )
+        let key = match boot.discover() {
+            Ok(key) => key,
+            Err(status) => return status,
         };
-        if status != Status::SUCCESS {
-            return status;
-        }
-        if stride < 40 || stride % 4 != 0 || size % stride != 0 {
-            return Status::UNSUPPORTED;
-        }
-        let Some(words) = MAP.words.get(..size / 4) else {
-            return Status::UNSUPPORTED;
-        };
-        // SAFETY: these descriptors and configuration entries came from live UEFI.
-        if unsafe { monitor::platform::discover(system, words, stride / 4) }.is_none() {
-            return Status::UNSUPPORTED;
-        }
-        // SAFETY: same handle and latest map key; no boot calls on the success path.
-        match unsafe { (boot.exit_boot_services)(handle, key) } {
-            // SAFETY: the identity map covers the executing image and MMIO; boot services have exited.
-            Status::SUCCESS => {
+        match boot.exit(key) {
+            Ok(()) => {
                 // Firmware has released the map and discovery has finished reading it.
                 let top = MAP
                     .words
@@ -131,8 +99,89 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
                     .cast();
                 unsafe { cpu::enter(tables.root.as_ptr().cast(), top) }
             }
-            Status::INVALID_PARAMETER => continue, // The map changed; acquire a fresh key.
-            other => return other,
+            Err((still_live, Status::INVALID_PARAMETER)) => boot = still_live,
+            Err((_, status)) => return status,
+        }
+    }
+}
+
+// This token is private to EFI entry. A successful exit consumes it.
+struct Boot<'a> {
+    handle: Handle,
+    system: &'a SystemTable,
+    services: &'a uefi_raw::table::boot::BootServices,
+}
+impl<'a> Boot<'a> {
+    unsafe fn from_entry(handle: Handle, table: *mut SystemTable) -> Self {
+        // SAFETY: the caller supplies UEFI's live tables for this boot invocation.
+        unsafe {
+            Self {
+                handle,
+                system: &*table,
+                services: &*(*table).boot_services,
+            }
+        }
+    }
+    fn image(&self) -> Result<(u64, u64), Status> {
+        let mut ptr = null_mut();
+        // SAFETY: use the current image handle and the matching protocol GUID.
+        // Success gives a live interface; copy the bounds before leaving boot services.
+        unsafe {
+            let status =
+                (self.services.handle_protocol)(self.handle, &LoadedImageProtocol::GUID, &mut ptr);
+            if status != Status::SUCCESS {
+                return Err(status);
+            }
+            let image = ptr
+                .cast::<LoadedImageProtocol>()
+                .as_ref()
+                .ok_or(Status::UNSUPPORTED)?;
+            Ok((image.image_base as u64, image.image_size))
+        }
+    }
+    fn prepare(&mut self) -> Result<(), Status> {
+        // SAFETY: disabling the live boot watchdog requires no data buffer.
+        let status = unsafe { (self.services.set_watchdog_timer)(0, 0, 0, null()) };
+        if status != Status::SUCCESS {
+            return Err(status);
+        }
+        if smp::enabled() {
+            smp::reserve(self.services).ok_or(Status::OUT_OF_RESOURCES)?;
+        }
+        Ok(())
+    }
+    fn discover(&mut self) -> Result<usize, Status> {
+        let (mut size, mut key, mut stride, mut version) = (size_of::<MemoryMap>(), 0, 0, 0);
+        // SAFETY: this unique boot invocation owns MAP. The firmware call
+        // finishes before the validated descriptors are read for discovery.
+        unsafe {
+            let status = (self.services.get_memory_map)(
+                &mut size,
+                MAP.words.as_ptr().cast_mut().cast(),
+                &mut key,
+                &mut stride,
+                &mut version,
+            );
+            if status != Status::SUCCESS {
+                return Err(status);
+            }
+            if stride < 40 || stride % 4 != 0 || size % stride != 0 {
+                return Err(Status::UNSUPPORTED);
+            }
+            let words = MAP.words.get(..size / 4).ok_or(Status::UNSUPPORTED)?;
+            monitor::platform::discover(self.system, words, stride / 4)
+                .ok_or(Status::UNSUPPORTED)?;
+        }
+        Ok(key)
+    }
+    fn exit(self, key: usize) -> Result<(), (Self, Status)> {
+        // SAFETY: same image handle and most recent map key. Only a failed
+        // call returns the boot token for another attempt.
+        let status = unsafe { (self.services.exit_boot_services)(self.handle, key) };
+        if status == Status::SUCCESS {
+            Ok(())
+        } else {
+            Err((self, status))
         }
     }
 }

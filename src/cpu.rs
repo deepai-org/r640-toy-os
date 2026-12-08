@@ -105,7 +105,44 @@ pub(crate) fn msr(index: u32) -> u64 {
     }
     (u64::from(hi) << 32) | u64::from(lo)
 }
-pub(crate) fn write_msr(index: u32, value: u64) {
+#[derive(Clone, Copy)]
+pub(crate) enum Ipi {
+    InitAssert,
+    InitDeassert,
+    Startup(u8),
+}
+impl Ipi {
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::InitAssert => 0xc500,
+            Self::InitDeassert => 0x8500,
+            Self::Startup(vector) => 0x600 | u32::from(vector),
+        }
+    }
+}
+pub(crate) enum MsrWrite {
+    ClearFs,
+    ClearGs,
+    ClearKernelGs,
+    RestrictSpeculation,
+    PredictorBarrier,
+    FlushL1d,
+    Icr(u32, Ipi),
+    Eoi,
+}
+pub(crate) fn write_msr(operation: MsrWrite) {
+    use MsrWrite::*;
+    let (index, value): (u32, u64) = match operation {
+        ClearFs => (0xc0000100, 0),
+        ClearGs => (0xc0000101, 0),
+        ClearKernelGs => (0xc0000102, 0),
+        RestrictSpeculation => (0x48, msr(0x48) | 3),
+        PredictorBarrier => (0x49, 1),
+        FlushL1d => (0x10b, 1),
+        Icr(id, signal) => (0x830, u64::from(id) << 32 | u64::from(signal.bits())),
+        Eoi => (0x80b, 0),
+    };
+    // SAFETY: CPL0; operations encode their supported value and callers check feature availability.
     unsafe {
         asm!("wrmsr",in("ecx")index,in("eax")value as u32,in("edx")(value>>32)as u32,options(nostack));
     }

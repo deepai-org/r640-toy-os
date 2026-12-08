@@ -4,6 +4,9 @@ mod acpi;
 mod channel;
 #[allow(dead_code)]
 mod memory;
+#[path = "../src/mmio.rs"]
+#[allow(dead_code)]
+mod mmio;
 mod pcie;
 #[allow(dead_code)]
 mod vtd;

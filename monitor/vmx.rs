@@ -1,9 +1,22 @@
 use super::fields::*;
-use crate::cpu::{cr4, msr, write_msr};
+use crate::cpu::{cr4, msr, write_msr, MsrWrite};
 // Intel SDM vol. 3, VMCS field encodings and VM-entry checks. Single physical CPU.
 use super::memory::{Table, ENTRY, GDT, STACK_TOP, TSS};
 use core::arch::{asm, global_asm};
-global_asm!(include_str!("switch.S"), options(att_syntax));
+type Gprs = [u64; 15];
+type Fx = [u8; 512];
+// The assembly pushes exactly fifteen GPRs; FXSAVE64 always transfers 512 bytes.
+const _: () = assert!(
+    size_of::<Gprs>() == 15 * size_of::<u64>()
+        && size_of::<Fx>() == 512
+        && core::mem::offset_of!(Registers, fx) % 16 == 0
+);
+global_asm!(include_str!("switch.S"),
+    gpr=const core::mem::offset_of!(Registers,gpr), cr2=const core::mem::offset_of!(Registers,cr2),
+    fx=const core::mem::offset_of!(Registers,fx), word=const size_of::<u64>(),
+    gpr_bytes=const size_of::<Gprs>(), gpr_count=const size_of::<Gprs>()/size_of::<u64>(),
+    fx_bytes=const size_of::<Fx>(), host_frame=const size_of::<Fx>() + size_of::<u64>(),
+    options(att_syntax));
 extern "win64" {
     fn vm_exit();
     fn run_vcpu(context: *mut Registers, launched: u32) -> u32;
@@ -11,9 +24,9 @@ extern "win64" {
 
 #[repr(C, align(16))]
 pub struct Registers {
-    pub gpr: [u64; 15],
+    pub gpr: Gprs,
     cr2: u64,
-    fx: [u8; 512],
+    fx: Fx,
 }
 impl Registers {
     const fn new() -> Self {
@@ -32,13 +45,6 @@ pub fn read(field: u64) -> Option<u64> {
         asm!("vmread {v}, {f}","setna {b}",v=out(reg)val,f=in(reg)field,b=lateout(reg_byte)bad,options(nostack));
     }
     (bad == 0).then_some(val)
-}
-fn write(field: u64, val: u64) -> Option<()> {
-    let bad: u8;
-    unsafe {
-        asm!("vmwrite {f}, {v}","setna {b}",f=in(reg)field,v=in(reg)val,b=lateout(reg_byte)bad,options(nostack));
-    }
-    (bad == 0).then_some(())
 }
 fn fixed(value: u64, first: u32) -> u64 {
     (value | msr(first)) & msr(first + 1)
@@ -124,7 +130,7 @@ impl Hardware {
         }
         // All domains use the same restrictive speculation policy. The guests
         // cannot write MSRs. Preserve additional restrictions set by firmware.
-        write_msr(0x48, msr(0x48) | 3);
+        write_msr(MsrWrite::RestrictSpeculation);
         // This polling monitor has no maskable interrupt consumers. CR8 masks
         // ordinary local-APIC fixed vectors before they can cause VM exits.
         unsafe {
@@ -160,8 +166,8 @@ impl Hardware {
         }
         // VM exits specify CS, SS and TR bases explicitly. Clear old firmware
         // FS/GS bases so guest context never inherits firmware-private pointers.
-        write_msr(0xc0000100, 0);
-        write_msr(0xc0000101, 0);
+        write_msr(MsrWrite::ClearFs);
+        write_msr(MsrWrite::ClearGs);
         Some(Self {
             revision,
             efer: msr(0xc0000080),
@@ -194,132 +200,15 @@ impl Cpu {
         }
         (b == 0).then_some(())
     }
-    pub fn init(&mut self, hw: &Hardware, ept: u64) -> Option<()> {
-        self.alive = true;
-        self.regs.fx[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
-        self.regs.fx[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
-        self.vmcs.0[0] = hw.revision.into();
-        let addr = self.vmcs.addr();
-        let b: u8;
-        unsafe {
-            asm!("vmclear [{p}]","setna {b}",p=in(reg)&addr,b=out(reg_byte)b,options(nostack));
-        }
-        if b != 0 {
-            return None;
-        }
-        self.select()?;
-        write(HOST_RIP, vm_exit as *const () as u64)?;
-        // External interrupts, NMIs, preemption timer. All port I/O, MSRs,
-        // debug/control-register accesses and exceptions trap to the monitor.
-        write(PIN_CONTROLS, control(0x48d, 1 | 8 | (1 << 6))?)?;
-        const HLT: u32 = 1 << 7;
-        const RDPMC: u32 = 1 << 11;
-        const RDTSC: u32 = 1 << 12;
-        const CR3: u32 = (1 << 15) | (1 << 16);
-        const CR8: u32 = (1 << 19) | (1 << 20);
-        const MOV_DR: u32 = 1 << 23;
-        const IO: u32 = 1 << 24;
-        const SECONDARY: u32 = 1 << 31;
-
-        write(
-            CPU_CONTROLS,
-            control(
-                0x48e,
-                HLT | RDPMC | RDTSC | CR3 | CR8 | MOV_DR | IO | SECONDARY,
-            )?,
-        )?;
-        write(SECONDARY_CONTROLS, control(0x48b, (1 << 1) | (1 << 6))?)?; // EPT and WBINVD exiting
-        write(
-            EXIT_CONTROLS,
-            control(
-                0x48f,
-                (1 << 9) | (1 << 12) | (1 << 15) | (1 << 19) | (1 << 20) | (1 << 21),
-            )?,
-        )?;
-        write(
-            ENTRY_CONTROLS,
-            control(
-                0x490,
-                (1 << 2) | (1 << 9) | (1 << 13) | (1 << 14) | (1 << 15),
-            )?,
-        )?;
-        for (field, val) in [
-            (EXCEPTION_BITMAP, u32::MAX as u64),
-            (EPT_POINTER, ept),
-            (GUEST_VMCS_LINK, u64::MAX),
-            (GUEST_DEBUGCTL, 0),
-            (GUEST_PERF_GLOBAL_CTRL, 0),
-            (GUEST_PAT, 0x0007_0406_0007_0406), // architectural reset PAT
-            (HOST_PAT, msr(0x277)),
-            (HOST_PERF_GLOBAL_CTRL, 0), // monitor uses no performance counters
-            (GUEST_EFER, hw.efer & !1),
-            (HOST_EFER, hw.efer),
-            (CR0_MASK, u64::MAX),
-            (CR4_MASK, u64::MAX),
-            (HOST_CR0, cr0()),
-            (HOST_CR3, cr3()),
-            (HOST_CR4, cr4()),
-            (HOST_FS_BASE, 0),
-            (HOST_GS_BASE, 0),
-            (HOST_TR_BASE, hw.tr),
-            (HOST_GDTR_BASE, hw.gdt),
-            (HOST_IDTR_BASE, hw.idt),
-            (HOST_ES, 16),
-            (HOST_CS, 8),
-            (HOST_SS, 16),
-            (HOST_DS, 16),
-            (HOST_FS, 0),
-            (HOST_GS, 0),
-            (HOST_TR, 24),
-        ] {
-            write(field, val)?;
-        }
-        let guest_cr0 = fixed(0x80010033, 0x486);
-        let guest_cr4 = fixed((1 << 5) | (1 << 9) | (1 << 10), 0x488);
-        for (f, v) in [
-            (GUEST_CR0, guest_cr0),
-            (GUEST_CR3, 0x1000),
-            (GUEST_CR4, guest_cr4),
-            (CR0_SHADOW, guest_cr0),
-            (CR4_SHADOW, guest_cr4 & !(1 << 13)),
-            (GUEST_DR7, 0x400),
-            (GUEST_RSP, STACK_TOP as u64 - 8),
-            (GUEST_RIP, ENTRY as u64),
-            (GUEST_RFLAGS, 2),
-            (GUEST_GDTR_BASE, GDT as u64),
-            (GUEST_IDTR_BASE, 0),
-            (GUEST_GDTR_LIMIT, 55),
-            (GUEST_IDTR_LIMIT, 0),
-            (GUEST_INTERRUPTIBILITY, 0),
-            (GUEST_ACTIVITY, 0),
-            (GUEST_SYSENTER_CS, 0),
-            (PREEMPTION_TIMER, 64000),
-        ] {
-            write(f, v)?;
-        }
-        for idx in 0..8 {
-            let (sel, attr, base, limit) = match idx {
-                1 => (35, 0xa0fb, 0, 0xffffffff),
-                6 => (0, 1 << 16, 0, 0),
-                7 => (40, 0x8b, TSS as u64, 103),
-                _ => (27, 0xc0f3, 0, 0xffffffff),
-            };
-            write(GUEST_ES_SELECTOR + 2 * idx, sel)?;
-            write(GUEST_ES_LIMIT + 2 * idx, limit)?;
-            write(GUEST_ES_ACCESS + 2 * idx, attr)?;
-            write(GUEST_ES_BASE + 2 * idx, base)?;
-        }
-        Some(())
-    }
     pub fn run(&mut self) -> Option<(u64, bool)> {
         self.select()?;
-        write(PREEMPTION_TIMER, 64000)?;
+        vmcs::reload_timer()?;
         // SWAPGS accesses an MSR outside the VMCS. No guest inherits another
         // domain's alternate GS base. The monitor itself never uses SWAPGS.
-        write_msr(0xc0000102, 0);
+        write_msr(MsrWrite::ClearKernelGs);
         if !crate::smp::enabled() {
-            write_msr(0x49, 1); // IA32_PRED_CMD.IBPB
-            write_msr(0x10b, 1); // IA32_FLUSH_CMD.L1D_FLUSH also clears MDS buffers
+            write_msr(MsrWrite::PredictorBarrier); // IA32_PRED_CMD.IBPB
+            write_msr(MsrWrite::FlushL1d); // IA32_FLUSH_CMD.L1D_FLUSH also clears MDS buffers
         }
         if unsafe { run_vcpu(&mut self.regs, u32::from(self.launched)) } != 0 {
             return None;
@@ -331,9 +220,143 @@ impl Cpu {
     }
 }
 
-pub fn advance() -> Option<()> {
-    write(
-        GUEST_RIP,
-        read(GUEST_RIP)?.checked_add(read(EXIT_INSTRUCTION_LENGTH)?)?,
-    )
+pub use vmcs::advance;
+mod vmcs {
+    use super::*;
+    fn write(field: u64, val: u64) -> Option<()> {
+        let bad: u8;
+        unsafe {
+            asm!("vmwrite {f}, {v}","setna {b}",f=in(reg)field,v=in(reg)val,b=lateout(reg_byte)bad,options(nostack));
+        }
+        (bad == 0).then_some(())
+    }
+    impl Cpu {
+        pub fn init(&mut self, hw: &Hardware, ept: u64) -> Option<()> {
+            self.alive = true;
+            self.regs.fx[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
+            self.regs.fx[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+            self.vmcs.0[0] = hw.revision.into();
+            let addr = self.vmcs.addr();
+            let b: u8;
+            unsafe {
+                asm!("vmclear [{p}]","setna {b}",p=in(reg)&addr,b=out(reg_byte)b,options(nostack));
+            }
+            if b != 0 {
+                return None;
+            }
+            self.select()?;
+            write(HOST_RIP, vm_exit as *const () as u64)?;
+            // External interrupts, NMIs, preemption timer. All port I/O, MSRs,
+            // debug/control-register accesses and exceptions trap to the monitor.
+            write(PIN_CONTROLS, control(0x48d, 1 | 8 | (1 << 6))?)?;
+            const HLT: u32 = 1 << 7;
+            const RDPMC: u32 = 1 << 11;
+            const RDTSC: u32 = 1 << 12;
+            const CR3: u32 = (1 << 15) | (1 << 16);
+            const CR8: u32 = (1 << 19) | (1 << 20);
+            const MOV_DR: u32 = 1 << 23;
+            const IO: u32 = 1 << 24;
+            const SECONDARY: u32 = 1 << 31;
+
+            write(
+                CPU_CONTROLS,
+                control(
+                    0x48e,
+                    HLT | RDPMC | RDTSC | CR3 | CR8 | MOV_DR | IO | SECONDARY,
+                )?,
+            )?;
+            write(SECONDARY_CONTROLS, control(0x48b, (1 << 1) | (1 << 6))?)?; // EPT and WBINVD exiting
+            write(
+                EXIT_CONTROLS,
+                control(
+                    0x48f,
+                    (1 << 9) | (1 << 12) | (1 << 15) | (1 << 19) | (1 << 20) | (1 << 21),
+                )?,
+            )?;
+            write(
+                ENTRY_CONTROLS,
+                control(
+                    0x490,
+                    (1 << 2) | (1 << 9) | (1 << 13) | (1 << 14) | (1 << 15),
+                )?,
+            )?;
+            for (field, val) in [
+                (EXCEPTION_BITMAP, u32::MAX as u64),
+                (EPT_POINTER, ept),
+                (GUEST_VMCS_LINK, u64::MAX),
+                (GUEST_DEBUGCTL, 0),
+                (GUEST_PERF_GLOBAL_CTRL, 0),
+                (GUEST_PAT, 0x0007_0406_0007_0406), // architectural reset PAT
+                (HOST_PAT, msr(0x277)),
+                (HOST_PERF_GLOBAL_CTRL, 0), // monitor uses no performance counters
+                (GUEST_EFER, hw.efer & !1),
+                (HOST_EFER, hw.efer),
+                (CR0_MASK, u64::MAX),
+                (CR4_MASK, u64::MAX),
+                (HOST_CR0, cr0()),
+                (HOST_CR3, cr3()),
+                (HOST_CR4, cr4()),
+                (HOST_FS_BASE, 0),
+                (HOST_GS_BASE, 0),
+                (HOST_TR_BASE, hw.tr),
+                (HOST_GDTR_BASE, hw.gdt),
+                (HOST_IDTR_BASE, hw.idt),
+                (HOST_ES, 16),
+                (HOST_CS, 8),
+                (HOST_SS, 16),
+                (HOST_DS, 16),
+                (HOST_FS, 0),
+                (HOST_GS, 0),
+                (HOST_TR, 24),
+            ] {
+                write(field, val)?;
+            }
+            let guest_cr0 = fixed(0x80010033, 0x486);
+            let guest_cr4 = fixed((1 << 5) | (1 << 9) | (1 << 10), 0x488);
+            for (f, v) in [
+                (GUEST_CR0, guest_cr0),
+                (GUEST_CR3, 0x1000),
+                (GUEST_CR4, guest_cr4),
+                (CR0_SHADOW, guest_cr0),
+                (CR4_SHADOW, guest_cr4 & !(1 << 13)),
+                (GUEST_DR7, 0x400),
+                (GUEST_RSP, STACK_TOP as u64 - 8),
+                (GUEST_RIP, ENTRY as u64),
+                (GUEST_RFLAGS, 2),
+                (GUEST_GDTR_BASE, GDT as u64),
+                (GUEST_IDTR_BASE, 0),
+                (GUEST_GDTR_LIMIT, 55),
+                (GUEST_IDTR_LIMIT, 0),
+                (GUEST_INTERRUPTIBILITY, 0),
+                (GUEST_ACTIVITY, 0),
+                (GUEST_SYSENTER_CS, 0),
+                (PREEMPTION_TIMER, QUANTUM),
+            ] {
+                write(f, v)?;
+            }
+            for idx in 0..8 {
+                let (sel, attr, base, limit) = match idx {
+                    1 => (35, 0xa0fb, 0, 0xffffffff),
+                    6 => (0, 1 << 16, 0, 0),
+                    7 => (40, 0x8b, TSS as u64, 103),
+                    _ => (27, 0xc0f3, 0, 0xffffffff),
+                };
+                write(GUEST_ES_SELECTOR + 2 * idx, sel)?;
+                write(GUEST_ES_LIMIT + 2 * idx, limit)?;
+                write(GUEST_ES_ACCESS + 2 * idx, attr)?;
+                write(GUEST_ES_BASE + 2 * idx, base)?;
+            }
+            Some(())
+        }
+    }
+    const QUANTUM: u64 = 64000;
+    pub(super) fn reload_timer() -> Option<()> {
+        write(PREEMPTION_TIMER, QUANTUM)
+    }
+    pub fn advance() -> Option<()> {
+        write(
+            GUEST_RIP,
+            read(GUEST_RIP)?.checked_add(read(EXIT_INSTRUCTION_LENGTH)?)?,
+        )
+    }
 }

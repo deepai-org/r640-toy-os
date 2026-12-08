@@ -1,11 +1,10 @@
+#![forbid(unsafe_code)]
 // Function zero is exclusively assigned. Only the monitor maps its BAR.
 // No guest operand is interpreted as a register offset, DMA base or host pointer.
 use super::memory::DMA;
+use crate::mmio::Mmio;
 use crate::ticks;
-use core::{
-    hint::spin_loop,
-    ptr::{read_volatile, write_volatile},
-};
+use core::hint::spin_loop;
 
 const RCTL: usize = 0x100;
 const TCTL: usize = 0x400;
@@ -26,18 +25,13 @@ const BUFFER: usize = 2048;
 const QUEUE_ENABLE: u32 = 1 << 25;
 const SRRCTL_ADVANCED_ONE_BUFFER: u32 = 1 << 25;
 
-struct Port(*mut u32);
+struct Port {
+    regs: Mmio,
+}
 impl Port {
-    fn read(&self, offset: usize) -> u32 {
-        // SAFETY: offsets are aligned NIC registers inside the validated BAR0.
-        unsafe { read_volatile(self.0.wrapping_add(offset / 4)) }
-    }
-    fn write(&self, offset: usize, val: u32) {
-        unsafe { write_volatile(self.0.wrapping_add(offset / 4), val) }
-    }
     fn wait_for(&self, offset: usize, mask: u32, expected: u32) -> Option<()> {
         let start = ticks::read();
-        while self.read(offset) & mask != expected {
+        while self.regs.r32(offset)? & mask != expected {
             if ticks::read().wrapping_sub(start) > 3_000_000_000 {
                 return None;
             }
@@ -46,42 +40,42 @@ impl Port {
         Some(())
     }
     fn queue(&self, base: usize, addr: u64) -> Option<()> {
-        self.write(base, addr as u32);
-        self.write(base + BASE_HIGH, (addr >> 32) as u32);
-        self.write(base + RING_LENGTH, RING_BYTES as u32);
-        self.write(base + HEAD, 0);
-        self.write(base + TAIL, 0);
+        self.regs.w32(base, addr as u32)?;
+        self.regs.w32(base + BASE_HIGH, (addr >> 32) as u32)?;
+        self.regs.w32(base + RING_LENGTH, RING_BYTES as u32)?;
+        self.regs.w32(base + HEAD, 0)?;
+        self.regs.w32(base + TAIL, 0)?;
         // Writeback threshold 1, host threshold 1, prefetch threshold 8.
-        self.write(
+        self.regs.w32(
             base + QUEUE_CONTROL,
             QUEUE_ENABLE | (1 << 16) | (1 << 8) | 8,
-        );
+        )?;
         self.wait_for(base + QUEUE_CONTROL, QUEUE_ENABLE, QUEUE_ENABLE)
     }
-    fn open(base: u64) -> Option<(Self, [u8; 6])> {
-        let port = Self(base as *mut u32);
+    fn open(bar: Mmio) -> Option<(Self, [u8; 6])> {
+        let port = Self { regs: bar };
         const CTRL: usize = 0;
         const IMC: usize = 0xd8;
         const RESET: u32 = 1 << 26;
-        port.write(IMC, u32::MAX);
-        port.write(RCTL, 0);
-        port.write(TCTL, 0);
-        port.write(CTRL, port.read(CTRL) | RESET);
+        port.regs.w32(IMC, u32::MAX)?;
+        port.regs.w32(RCTL, 0)?;
+        port.regs.w32(TCTL, 0)?;
+        port.regs.w32(CTRL, port.regs.r32(CTRL)? | RESET)?;
         const STATUS: usize = 0x08;
         const RESET_SETTLE_TSC_TICKS: u64 = 300_000_000;
-        port.read(STATUS); // flush the posted reset before waiting for auto-load
+        port.regs.r32(STATUS)?; // flush the posted reset before waiting for auto-load
         let start = ticks::read();
         while ticks::read().wrapping_sub(start) < RESET_SETTLE_TSC_TICKS {
             spin_loop();
         }
         port.wait_for(CTRL, RESET, 0)?;
-        port.write(IMC, u32::MAX);
-        port.write(
+        port.regs.w32(IMC, u32::MAX)?;
+        port.regs.w32(
             CTRL,
-            (port.read(CTRL) | 0x60) & !((1 << 3) | (1 << 11) | (1 << 12)),
-        );
-        let low = port.read(RAL).to_le_bytes();
-        let high = port.read(RAH);
+            (port.regs.r32(CTRL)? | 0x60) & !((1 << 3) | (1 << 11) | (1 << 12)),
+        )?;
+        let low = port.regs.r32(RAL)?.to_le_bytes();
+        let high = port.regs.r32(RAH)?;
         let mac = [
             low[0],
             low[1],
@@ -90,7 +84,7 @@ impl Port {
             high as u8,
             (high >> 8) as u8,
         ];
-        port.write(RAH, high | (1 << 31));
+        port.regs.w32(RAH, high | (1 << 31))?;
         Some((port, mac))
     }
 }
@@ -101,11 +95,8 @@ pub struct Device {
     started: bool,
 }
 impl Device {
-    pub fn open(base: u64, size: usize) -> Option<Self> {
-        if !(0x8000_0000..0x1_0000_0000).contains(&base) || size != 1 << 20 {
-            return None;
-        }
-        let (port, bytes) = Port::open(base)?;
+    pub fn open(bar: Mmio) -> Option<Self> {
+        let (port, bytes) = Port::open(bar)?;
         let mut mac = [0; 8];
         mac[..6].copy_from_slice(&bytes);
         Some(Self {
@@ -118,14 +109,15 @@ impl Device {
         use super::nic_abi::*;
         if op == START && !self.started {
             let port = &self.port;
-            port.write(SRRCTL, SRRCTL_ADVANCED_ONE_BUFFER | (BUFFER as u32 / 1024)); // single-buffer advanced RX
+            port.regs
+                .w32(SRRCTL, SRRCTL_ADVANCED_ONE_BUFFER | (BUFFER as u32 / 1024))?; // single-buffer advanced RX
             port.queue(TXQ, (DMA + RING_BYTES) as u64)?;
             port.queue(RXQ, DMA as u64)?;
-            port.write(TIPG, (6 << 20) | (8 << 10) | 10); // interpacket gap timings
-            port.write(TCTL, (64 << 12) | (15 << 4) | 0xa); // enable TX and pad short packets
-            port.write(RCTL, (1 << 26) | (1 << 15) | 2); // strip CRC, accept broadcasts, enable RX
+            port.regs.w32(TIPG, (6 << 20) | (8 << 10) | 10)?; // interpacket gap timings
+            port.regs.w32(TCTL, (64 << 12) | (15 << 4) | 0xa)?; // enable TX and pad short packets
+            port.regs.w32(RCTL, (1 << 26) | (1 << 15) | 2)?; // strip CRC, accept broadcasts, enable RX
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            port.write(RXQ + TAIL, (SLOTS - 1) as u32);
+            port.regs.w32(RXQ + TAIL, (SLOTS - 1) as u32)?;
             self.started = true;
             return Some(self.mac);
         }
@@ -137,7 +129,7 @@ impl Device {
             Queue::Rx => RXQ,
             Queue::Tx => TXQ,
         };
-        self.port.write(reg + TAIL, tail);
+        self.port.regs.w32(reg + TAIL, tail)?;
         Some(0)
     }
 }

@@ -30,6 +30,8 @@ extern "C" {
 pub fn enabled() -> bool {
     matches!(option_env!("SMP"), Some("1" | "cross"))
 }
+static LAUNCH_STACK: AtomicU64 = AtomicU64::new(0);
+static LAUNCH_INDEX: AtomicU64 = AtomicU64::new(0);
 static LOW: AtomicU64 = AtomicU64::new(0);
 static IDS: [AtomicU32; 3] = [const { AtomicU32::new(u32::MAX) }; 3];
 static ARRIVED: AtomicU32 = AtomicU32::new(0);
@@ -93,29 +95,75 @@ pub fn reserve(boot: &BootServices) -> Option<()> {
     {
         return None;
     }
-    LOW.store(addr, Relaxed);
-    Some(())
-}
-fn ipi(id: u32, command: u32) -> Option<()> {
-    let apic = crate::cpu::msr(0x1b);
-    if apic & (1 << 11) == 0 {
+    let base = usize::try_from(addr).ok()?;
+    if base == 0 || base % PAGE != 0 || base.checked_add(STARTUP_PAGES * PAGE)? > 1 << 20 {
         return None;
     }
-    if apic & (1 << 10) != 0 {
-        crate::cpu::write_msr(0x830, (u64::from(id) << 32) | u64::from(command));
-    } else {
-        if id > 255 || apic & 0xffff_f000 != 0xfee00000 {
-            return None;
-        }
-        let base = 0xfee00000usize as *mut u32;
-        unsafe {
-            let icr = base.add(0x300 / 4);
-            while icr.read_volatile() & (1 << 12) != 0 {
+    let start = &raw const ap_blob;
+    let len = (&raw const ap_blob_end as usize).checked_sub(start as usize)?;
+    if len > PAGE {
+        return None;
+    }
+    // SAFETY: EFI just allocated four writable pages exclusively for the BSP.
+    // The linker labels enclose the immutable trampoline. The borrow ends
+    // here before any secondary processor can execute or walk these pages.
+    let (pages, code) = unsafe {
+        (
+            &mut *(base as *mut [core::mem::MaybeUninit<u8>; STARTUP_PAGES * PAGE]),
+            core::slice::from_raw_parts(start, len),
+        )
+    };
+    pages.fill(core::mem::MaybeUninit::new(0));
+    pages[..code.len()].write_copy_of_slice(code);
+    let mut put = |offset: usize, value: u64| {
+        pages[offset..offset + 8].write_copy_of_slice(&value.to_le_bytes());
+    };
+    let gdt_limit = (GDT_ENTRIES * size_of::<u64>() - 1) as u64;
+    put(GDTR, gdt_limit | (((base + GDT) as u64) << 16));
+    put(FAR_JUMP, (base + LONG_MODE) as u64 | (8u64 << 32));
+    put(HOST_CR3, crate::TABLES.root.as_ptr() as u64);
+    put(STACK_TOP, &LAUNCH_STACK as *const _ as u64);
+    put(CPU_INDEX, &LAUNCH_INDEX as *const _ as u64);
+    put(RUST_ENTRY, ap_entry as *const () as u64);
+    put(PAGE, (base + 2 * PAGE) as u64 | 3);
+    put(2 * PAGE, (base + 3 * PAGE) as u64 | 3);
+    put(3 * PAGE, 0x83); // present, writable, large page at physical zero
+    LOW.store(addr, Release);
+    Some(())
+}
+enum Apic {
+    X2,
+    Local(crate::mmio::Mmio),
+}
+fn apic() -> Option<Apic> {
+    let config = crate::cpu::msr(0x1b);
+    if config & (1 << 11) == 0 {
+        return None;
+    }
+    if config & (1 << 10) != 0 {
+        return Some(Apic::X2);
+    }
+    let base = config & 0x000f_ffff_ffff_f000;
+    if base != 0xfee00000 {
+        return None;
+    }
+    // SAFETY: the enabled CPU-local APIC reports the architectural MMIO
+    // base, and the host identity maps this page uncached.
+    Some(Apic::Local(unsafe { crate::mmio::Mmio::new(base, PAGE) }?))
+}
+fn ipi(id: u32, signal: crate::cpu::Ipi) -> Option<()> {
+    match apic()? {
+        Apic::X2 => crate::cpu::write_msr(crate::cpu::MsrWrite::Icr(id, signal)),
+        Apic::Local(regs) => {
+            if id > 255 {
+                return None;
+            }
+            while regs.r32(0x300)? & (1 << 12) != 0 {
                 core::hint::spin_loop();
             }
-            base.add(0x310 / 4).write_volatile(id << 24);
-            icr.write_volatile(command);
-            while icr.read_volatile() & (1 << 12) != 0 {
+            regs.w32(0x310, id << 24)?;
+            regs.w32(0x300, signal.bits())?;
+            while regs.r32(0x300)? & (1 << 12) != 0 {
                 core::hint::spin_loop();
             }
         }
@@ -129,46 +177,21 @@ fn delay(ticks: u64) {
     }
 }
 pub fn launch(index: usize) -> Option<()> {
-    let base = LOW.load(Relaxed) as usize;
+    let base = LOW.load(Acquire);
+    let stack = &STACKS.get(index.checked_sub(1)?)?.0;
     let id = IDS[index].load(Relaxed);
-    let p = base as *mut u8;
-    let start = &raw const ap_blob;
-    let len = (&raw const ap_blob_end as usize).checked_sub(start as usize)?;
-    if base == 0 || len > PAGE {
+    if base == 0 {
         return None;
     }
-    // EFI allocated these pages. Launch one AP at a time; the previous AP
-    // acknowledges only after switching to permanent page tables and stack.
-    // Firmware allocation and linked assembly are the two external memory
-    // ranges. All offsets and writes below are checked by Rust.
-    let (pages, code) = unsafe {
-        (
-            &mut *p.cast::<[core::mem::MaybeUninit<u8>; STARTUP_PAGES * PAGE]>(),
-            core::slice::from_raw_parts(start, len),
-        )
-    };
-    pages.fill(core::mem::MaybeUninit::new(0));
-    pages[..code.len()].write_copy_of_slice(code);
-    let mut put = |offset: usize, value: u64| {
-        pages[offset..offset + 8].write_copy_of_slice(&value.to_le_bytes());
-    };
-    let gdt_limit = (GDT_ENTRIES * size_of::<u64>() - 1) as u64;
-    put(GDTR, gdt_limit | (((base + GDT) as u64) << 16));
-    put(FAR_JUMP, (base + LONG_MODE) as u64 | (8u64 << 32));
-    put(HOST_CR3, crate::TABLES.root.as_ptr() as u64);
-    let stack = &STACKS[index - 1].0;
-    put(STACK_TOP, stack.as_ptr().wrapping_add(stack.len()) as u64);
-    put(CPU_INDEX, index as u64);
-    put(RUST_ENTRY, ap_entry as *const () as u64);
-    put(PAGE, (base + 2 * PAGE) as u64 | 3);
-    put(2 * PAGE, (base + 3 * PAGE) as u64 | 3);
-    put(3 * PAGE, 0x83); // present, writable, large page at physical zero
+    // launch waits for each AP to acknowledge its permanent stack before reuse.
+    LAUNCH_STACK.store(stack.as_ptr().wrapping_add(stack.len()) as u64, Relaxed);
+    LAUNCH_INDEX.store(index as u64, Relaxed);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    ipi(id, 0xc500)?;
+    ipi(id, crate::cpu::Ipi::InitAssert)?;
     delay(30_000_000);
-    ipi(id, 0x8500)?;
+    ipi(id, crate::cpu::Ipi::InitDeassert)?;
     delay(1_000_000);
-    let sipi = 0x600 | (base >> 12) as u32;
+    let sipi = crate::cpu::Ipi::Startup(u8::try_from(base >> 12).ok()?);
     ipi(id, sipi)?;
     delay(1_000_000);
     if ARRIVED.load(Acquire) < index as u32 {
@@ -197,33 +220,24 @@ pub fn ready(index: usize) {
 // VM exit has acknowledged this vector. An APIC spurious vector has no
 // in-service bit and takes no EOI. Only dismiss the highest in-service vector.
 pub fn finish_interrupt(vector: u8) -> Option<()> {
-    let apic = crate::cpu::msr(0x1b);
-    let x2 = apic & (1 << 10) != 0;
-    let base = (apic & 0x000f_ffff_ffff_f000) as usize;
-    if apic & (1 << 11) == 0 || (!x2 && base != 0xfee00000) {
-        return None;
-    }
-    let read = |offset: usize| {
-        if x2 {
-            crate::cpu::msr(0x800 + (offset / 16) as u32) as u32
-        } else {
-            unsafe { ((base + offset) as *const u32).read_volatile() }
-        }
+    let apic = apic()?;
+    let read = |offset: usize| match &apic {
+        Apic::X2 => Some(crate::cpu::msr(0x800 + (offset / 16) as u32) as u32),
+        Apic::Local(regs) => regs.r32(offset),
     };
     for group in (0..8).rev() {
-        let bits = read(0x100 + group * 16);
+        let bits = read(0x100 + group * 16)?;
         if bits == 0 {
             continue;
         }
         if 32 * group + 31 - bits.leading_zeros() as usize != usize::from(vector) {
-            return (vector == read(0xf0) as u8).then_some(());
+            return (vector == read(0xf0)? as u8).then_some(());
         }
-        if x2 {
-            crate::cpu::write_msr(0x80b, 0);
-        } else {
-            unsafe { ((base + 0xb0) as *mut u32).write_volatile(0) }
+        match apic {
+            Apic::X2 => crate::cpu::write_msr(crate::cpu::MsrWrite::Eoi),
+            Apic::Local(regs) => regs.w32(0xb0, 0)?,
         }
         return Some(());
     }
-    (vector == read(0xf0) as u8).then_some(())
+    (vector == read(0xf0)? as u8).then_some(())
 }

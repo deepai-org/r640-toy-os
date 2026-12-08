@@ -11,33 +11,33 @@ run_vcpu:
     push %r13
     push %r14
     push %r15
-    sub $520, %rsp
+    sub ${host_frame}, %rsp
     fxsave64 (%rsp)
     mov %cr2, %rax
-    mov %rax, 512(%rsp)
+    mov %rax, {fx_bytes}(%rsp)
     push %rcx
     mov $0x6c14, %eax       // HOST_RSP
     vmwrite %rsp, %rax
     jbe enter_failed
-    fxrstor64 128(%rcx)
-    mov 120(%rcx), %rax
+    fxrstor64 {fx}(%rcx)
+    mov {cr2}(%rcx), %rax
     mov %rax, %cr2
     test %edx, %edx
-    mov 0(%rcx), %rax
-    mov 8(%rcx), %rbx
-    mov 24(%rcx), %rdx
-    mov 32(%rcx), %rsi
-    mov 40(%rcx), %rdi
-    mov 48(%rcx), %rbp
-    mov 56(%rcx), %r8
-    mov 64(%rcx), %r9
-    mov 72(%rcx), %r10
-    mov 80(%rcx), %r11
-    mov 88(%rcx), %r12
-    mov 96(%rcx), %r13
-    mov 104(%rcx), %r14
-    mov 112(%rcx), %r15
-    mov 16(%rcx), %rcx
+    mov {gpr}+0*{word}(%rcx), %rax
+    mov {gpr}+1*{word}(%rcx), %rbx
+    mov {gpr}+3*{word}(%rcx), %rdx
+    mov {gpr}+4*{word}(%rcx), %rsi
+    mov {gpr}+5*{word}(%rcx), %rdi
+    mov {gpr}+6*{word}(%rcx), %rbp
+    mov {gpr}+7*{word}(%rcx), %r8
+    mov {gpr}+8*{word}(%rcx), %r9
+    mov {gpr}+9*{word}(%rcx), %r10
+    mov {gpr}+10*{word}(%rcx), %r11
+    mov {gpr}+11*{word}(%rcx), %r12
+    mov {gpr}+12*{word}(%rcx), %r13
+    mov {gpr}+13*{word}(%rcx), %r14
+    mov {gpr}+14*{word}(%rcx), %r15
+    mov {gpr}+2*{word}(%rcx), %rcx
     jnz resume
     vmlaunch
     jmp enter_failed
@@ -64,21 +64,24 @@ vm_exit:
     push %rbx
     push %rax
     cld
-    mov 120(%rsp), %rdi
-    fxsave64 128(%rdi)
+    mov {gpr_bytes}(%rsp), %rdi
+    fxsave64 {fx}(%rdi)
     mov %cr2, %rax
-    mov %rax, 120(%rdi)
+    mov %rax, {cr2}(%rdi)
+    .if {gpr}
+    add ${gpr}, %rdi
+    .endif
     mov %rsp, %rsi
-    mov $15, %ecx
+    mov ${gpr_count}, %ecx
     rep movsq
-    add $120, %rsp
+    add ${gpr_bytes}, %rsp
     xor %eax, %eax
 restore_host:
-    add $8, %rsp
-    mov 512(%rsp), %r8
+    add ${word}, %rsp
+    mov {fx_bytes}(%rsp), %r8
     mov %r8, %cr2
     fxrstor64 (%rsp)
-    add $520, %rsp
+    add ${host_frame}, %rsp
     pop %r15
     pop %r14
     pop %r13
