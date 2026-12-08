@@ -1,7 +1,18 @@
 #![forbid(unsafe_code)]
 // VT-d legacy root/context mode, four-level second-level translation. Configure
 // exactly the DRHD covering the NIC. Unmapped pages and interrupt entries fault.
-use super::memory::{Ram, Table, DMA, PAGE};
+use super::page::{DmaPages, Table, PAGE};
+
+#[derive(Clone, Copy)]
+pub enum Access {
+    Read,
+    Write,
+    ReadWrite,
+}
+const ZERO_LENGTH_READ: u64 = 1 << 22;
+pub fn supports_write_only(regs: &Mmio) -> Option<bool> {
+    Some(regs.r64(CAP)? & ZERO_LENGTH_READ != 0)
+}
 use crate::mmio::Mmio;
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 
@@ -53,7 +64,24 @@ impl Domain {
             complete: AtomicU32::new(0),
         }
     }
-    fn map_nic(&mut self, bdf: u16, ram: &Ram, size: usize, cap: u64) -> Option<()> {
+    fn map(
+        &mut self,
+        bdf: u16,
+        base: usize,
+        pages: &DmaPages,
+        access: &[Access],
+        cap: u64,
+    ) -> Option<()> {
+        let first = base / PAGE;
+        let end = first.checked_add(access.len())?;
+        if base % PAGE != 0
+            || pages.frames().len() != access.len()
+            || end > self.l1.0.len()
+            || (cap & ZERO_LENGTH_READ == 0 && access.iter().any(|p| matches!(p, Access::Write)))
+            || self.root.0.iter().any(|entry| *entry != 0)
+        {
+            return None;
+        }
         self.root.0[usize::from(bdf >> 8) * 2] = self.context.addr() | 1;
         let slot = usize::from(bdf & 255) * 2;
         self.context.0[slot] = self.l4.addr() | 1;
@@ -61,21 +89,29 @@ impl Domain {
         self.l4.0[0] = self.l3.addr() | 3;
         self.l3.0[0] = self.l2.addr() | 3;
         self.l2.0[0] = self.l1.addr() | 3;
-        for addr in (DMA..DMA + size).step_by(PAGE) {
-            let page = (addr - DMA) / PAGE;
-            // Descriptor rings are bidirectional. TX payloads are read-only.
-            // Some VT-d units require read permission for zero-length RX reads.
-            let permissions = match page {
-                0 => 3,
-                1..=8 if cap & (1 << 22) != 0 => 2,
-                1..=8 => 3,
-                _ => 1,
+        for ((leaf, frame), permission) in self.l1.0[first..end]
+            .iter_mut()
+            .zip(pages.frames())
+            .zip(access)
+        {
+            // Without zero-length read support a DMA write buffer also needs read permission.
+            let bits = match permission {
+                Access::Read => 1,
+                Access::Write => 2,
+                Access::ReadWrite => 3,
             };
-            self.l1.0[addr / PAGE] = ram.physical(addr)? | permissions;
+            *leaf = frame | bits;
         }
         Some(())
     }
-    pub fn install(&mut self, r: Mmio, bdf: u16, ram: &Ram, size: usize) -> Option<()> {
+    pub fn install(
+        &mut self,
+        r: Mmio,
+        bdf: u16,
+        base: usize,
+        pages: DmaPages,
+        access: &[Access],
+    ) -> Option<()> {
         let cap = r.r64(CAP)?;
         let ecap = r.r64(ECAP)?;
         const SET_ROOT_TABLE: u32 = 1 << 30;
@@ -85,19 +121,14 @@ impl Domain {
         const QI: u32 = 1 << 26;
         const TE: u32 = 1 << 31;
         const IR: u32 = 1 << 25;
-        if cap & (1 << 10) == 0
-            || ecap & 0xb != 0xb
-            || size == 0
-            || size % PAGE != 0
-            || size != 17 * PAGE
-        {
+        if cap & (1 << 10) == 0 || ecap & 0xb != 0xb {
             return None;
         }
         // Do not replace a live firmware DMA/interrupt domain.
         if r.r32(GSTS)? & (QI | TE | IR) != 0 {
             return None;
         }
-        self.map_nic(bdf, ram, size, cap)?;
+        self.map(bdf, base, &pages, access, cap)?;
         // Global context-cache, IOTLB and interrupt-entry invalidations, followed
         // by a write-completion descriptor. No requester has bus mastering yet.
         self.queue.0[0] = 0x11;
@@ -136,12 +167,23 @@ impl Domain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::{Ram, DMA};
     #[test]
     fn only_assigned_requester_and_dma_pages_are_present() {
         static RAM: Ram = Ram::new();
         let mut domain = Domain::new();
         let bdf = 0x1900;
-        domain.map_nic(bdf, &RAM, 17 * PAGE, 1 << 22).unwrap();
+        let pages = RAM.dma_pages(DMA, 17 * PAGE).unwrap();
+        let mut access = [Access::Read; 17];
+        access[0] = Access::ReadWrite;
+        access[1..9].fill(Access::Write);
+        assert!(domain.map(bdf, DMA, &pages, &access[1..], 0).is_none());
+        assert!(domain.map(bdf, usize::MAX, &pages, &access, 0).is_none());
+        assert!(domain.map(bdf, DMA, &pages, &access, 0).is_none());
+        assert!(domain.root.0.iter().all(|e| *e == 0));
+        domain
+            .map(bdf, DMA, &pages, &access, ZERO_LENGTH_READ)
+            .unwrap();
         assert_eq!(domain.root.0.iter().filter(|e| **e != 0).count(), 1);
         assert_eq!(domain.root.0[2 * 0x19], domain.context.addr() | 1);
         for (f, entry) in domain.context.0.chunks_exact(2).enumerate() {

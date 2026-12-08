@@ -7,6 +7,7 @@ mod jit;
 mod linux;
 mod lock;
 mod memory;
+mod page;
 mod package;
 mod nic;
 mod nic_abi;

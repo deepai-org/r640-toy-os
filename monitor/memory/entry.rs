@@ -15,7 +15,7 @@ impl OwnedPage {
         if page % PAGE != 0 {
             return None;
         }
-        Some(Self(ram.bytes(page, PAGE)?.as_ptr() as u64))
+        Some(Self(ram.backing(page, PAGE)?.as_ptr() as u64))
     }
     pub fn jit(ram: &Ram, index: usize) -> Option<Self> {
         Some(Self(ram.3?.1.chunks_exact(PAGE).nth(index)?.as_ptr() as u64))

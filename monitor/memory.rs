@@ -7,7 +7,7 @@ mod entry;
 use entry::{AtomicLeaf, EptDirectory, EptLeaf, GuestPage, OwnedPage, Perms};
 
 pub mod workload { include!(env!("WORKLOAD_FILES")); }
-pub const PAGE: usize = 4096;
+pub use super::page::{Table, PAGE};
 pub const ENTRY: usize = 0x10_0000;
 use super::channel::{Direction, Page as Mailbox, MAILBOX_COUNT};
 static MAILBOXES: [Mailbox; MAILBOX_COUNT] = [const { Mailbox::empty() }; MAILBOX_COUNT];
@@ -271,7 +271,7 @@ impl Ram {
             false
         }
     }
-    fn bytes(&self, addr: usize, len: usize) -> Option<&[AtomicU8]> {
+    pub(super) fn backing(&self, addr: usize, len: usize) -> Option<&[AtomicU8]> {
         let (backing, start) = if addr < STACK_TOP {
             (&self.0[..], addr)
         } else {
@@ -306,7 +306,7 @@ impl Ram {
         }
         for page in (before.min(after)..before.max(after)).step_by(PAGE) {
             if after > before {
-                let Some(bytes) = self.bytes(page, PAGE) else {
+                let Some(bytes) = self.backing(page, PAGE) else {
                     return old;
                 };
                 for byte in bytes {
@@ -386,7 +386,7 @@ impl Ram {
             available += PAGE;
             if available == size {
                 for p in (page..page + size).step_by(PAGE) {
-                    for byte in self.bytes(p, PAGE).ok_or(12)? {
+                    for byte in self.backing(p, PAGE).ok_or(12)? {
                         byte.store(0, Relaxed);
                     }
                     self.anon_protection(p, prot);
@@ -448,7 +448,7 @@ impl Ram {
         {
             return Err(12);
         }
-        for byte in self.bytes(addr, end - addr).ok_or(12)? {
+        for byte in self.backing(addr, end - addr).ok_or(12)? {
             byte.store(0, Relaxed);
         }
         Ok(())
@@ -485,7 +485,7 @@ impl Ram {
         }
         for page in pages.clone() { self.revoke_file_exec(page); }
         if zero {
-            for byte in self.bytes(addr, end - addr).ok_or(12)? {
+            for byte in self.backing(addr, end - addr).ok_or(12)? {
                 byte.store(0, Relaxed);
             }
         }
@@ -523,10 +523,10 @@ impl Ram {
         Ok(())
     }
     pub fn physical(&self, guest: usize) -> Option<u64> {
-        Some(self.bytes(guest, 1)?.as_ptr() as u64)
+        Some(self.backing(guest, 1)?.as_ptr() as u64)
     }
     pub fn write(&self, addr: usize, bytes: &[u8]) -> bool {
-        let Some(range) = self.bytes(addr, bytes.len()) else {
+        let Some(range) = self.backing(addr, bytes.len()) else {
             return false;
         };
         for (slot, b) in range.iter().zip(bytes) {
@@ -561,11 +561,11 @@ impl Ram {
     pub fn code_pair(&self, rip: usize, bytes: [u8; 2]) -> bool {
         self.permitted(rip, 2, EXEC)
             && self
-                .bytes(rip, 2)
+                .backing(rip, 2)
                 .is_some_and(|v| v[0].load(Relaxed) == bytes[0] && v[1].load(Relaxed) == bytes[1])
     }
     pub fn read(&self, addr: usize, dst: &mut [u8]) -> bool {
-        let Some(range) = self.bytes(addr, dst.len()) else {
+        let Some(range) = self.backing(addr, dst.len()) else {
             return false;
         };
         for (b, slot) in dst.iter_mut().zip(range) {
@@ -578,16 +578,6 @@ impl Ram {
     }
 }
 
-#[repr(C, align(4096))]
-pub struct Table(pub [u64; 512]);
-impl Table {
-    pub const fn empty() -> Self {
-        Self([0; 512])
-    }
-    pub fn addr(&self) -> u64 {
-        self.0.as_ptr() as u64
-    }
-}
 #[repr(C)]
 pub struct Ept {
     root: EptDirectory,

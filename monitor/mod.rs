@@ -296,11 +296,18 @@ impl Monitor {
                 })??;
             }
         }
+        // Bootstrap layout for the I350 driver: rings, eight RX pages, eight TX pages.
+        let mut access = [vtd::Access::Read; 17];
+        access[0] = vtd::Access::ReadWrite;
+        let remapper = platform::remapping_registers()?;
+        let rx = if vtd::supports_write_only(&remapper)? { vtd::Access::Write } else { vtd::Access::ReadWrite };
+        access[1..9].fill(rx);
         self.domain.install(
-            platform::remapping_registers()?,
+            remapper,
             platform::nic_bdf(),
-            &RAM[2],
-            dma_size,
+            memory::DMA,
+            RAM[2].dma_pages(memory::DMA, dma_size)?,
+            &access,
         )?;
         if crate::smp::enabled() {
             for index in 1..super::policy::CORES {
