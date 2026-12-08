@@ -95,3 +95,27 @@ The client sets a small receive window before connecting, reads 65,536 bytes,
 pauses for two seconds and verifies the entire 131,072-byte file against an
 independently generated SHA-256. The direct nginx test passed on DV758M2
 with digest `24d98187632642b864816e74af2a632fd3280189b235c3575927c8a32795fc43`.
+
+### File-backed SQLite recovery
+
+Build the test image with `LINUX_EXECUTABLE=sqlite3`, `LINUX_MODE=sqlite-file`
+and `LINUX_DIAGNOSTIC=1`. Each of three process images starts the same static
+SQLite CLI with private RAM and a new register state. The kernel guest retains
+the RAM files `/db` and `/db-journal`, each bounded to 64 KiB.
+
+On DV768M2 the first process committed the value 17. The second opened the
+database, read 17, began a transaction, updated it to 99 and forced dirty
+pages out of SQLite's small cache. The test interrupts that writer only
+after an existing database page has changed with a hot rollback journal
+present. The kernel drops the writer's open descriptors and record locks
+while keeping the files. A third process then opens the database with the
+ordinary SQLite Unix VFS and runs an integrity check. Its observed output:
+
+    committed=17
+    fresh=17
+    recovered=17 count=12
+    ok
+
+Read the output with `python3 linux/python/status.py "$R640" --files --threads`.
+This verifies process interruption and rollback while the RAM filesystem
+stays powered. Rebooting the machine discards both files.
