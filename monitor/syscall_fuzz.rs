@@ -139,3 +139,25 @@ fn generated_linux_syscalls_preserve_private_memory_and_bound_ipc() {
         }
     }
 }
+
+#[test]
+fn changing_credentials_preserves_the_only_guest_identity() {
+    static RAM: Ram = Ram::new();
+    let mut threads = Threads::new();
+    for nr in [117, 119] {
+        for (ids, expected) in [
+            ([u32::MAX, 65534, u32::MAX], 0),
+            ([65534; 3], 0),
+            ([0, 65534, 65534], -1),
+            ([65534, 0, 65534], -1),
+            ([65534, 65534, 0], -1),
+        ] {
+            let mut regs = Registers::new();
+            regs.gpr[0] = nr;
+            for (index, id) in [5, 4, 3].into_iter().zip(ids) {
+                regs.gpr[index] = u64::from(id);
+            }
+            assert_eq!(threads.call(&RAM, &mut regs), Some(expected as u64));
+        }
+    }
+}

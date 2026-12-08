@@ -133,9 +133,8 @@ struct Monitor {
     domain: vtd::Domain,
 }
 // Leave room in the former EFI map for page alignment and nested monitor calls.
-const _: () = assert!(
-    2 * core::mem::size_of::<Monitor>() + 64 * 1024 <= core::mem::size_of::<crate::MemoryMap>()
-);
+pub const BOOT_STACK_BYTES: usize = 2 * core::mem::size_of::<Monitor>() + 64 * 1024;
+const _: () = assert!(BOOT_STACK_BYTES <= core::mem::size_of::<crate::MemoryMap>());
 pub fn run() -> ! {
     let mut monitor = Monitor {
         vmxon: Table::empty(),

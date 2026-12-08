@@ -22,4 +22,4 @@ mod vtd;
 
 #[path = "mod.rs"]
 mod scheduler;
-pub use scheduler::{ap, run};
+pub use scheduler::{ap, run, BOOT_STACK_BYTES};

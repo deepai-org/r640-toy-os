@@ -48,7 +48,7 @@ impl Tables {
     }
 }
 
-const MAP_WORDS: usize = if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node") { 1024 * 1024 } else { 512 * 1024 };
+const MAP_WORDS: usize = monitor::BOOT_STACK_BYTES.next_power_of_two() / size_of::<AtomicU32>();
 #[repr(align(16))]
 struct MemoryMap {
     words: [AtomicU32; MAP_WORDS],

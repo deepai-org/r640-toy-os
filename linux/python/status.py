@@ -7,6 +7,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("address")
 parser.add_argument("--threads", action="store_true", help="show last syscall in each thread slot")
 parser.add_argument("--files", action="store_true", help="show the last open and stat calls")
+parser.add_argument("--mappings", action="store_true", help="show the latest memory and thread setup calls")
 args = parser.parse_args()
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
     client.settimeout(3)
@@ -26,6 +27,11 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
             print(f"last fault at guest RIP {rip:#x}, interruption info {interrupt:#x}")
     except socket.timeout:
         pass
+    if args.mappings:
+        client.send(b"linux-mappings".ljust(128, b"\0"))
+        records = struct.iter_unpack("<QQQq", client.recv(129))
+        for name, (a, b, c, result) in zip(("mmap", "mprotect", "clone", "arch_prctl"), records):
+            print(f"{name}({a:#x}, {b:#x}, {c:#x}) = {result:#x}")
     if args.files:
         client.send(b"last-file".ljust(128, b"\0"))
         for name, (fd, flags, result, path) in zip(

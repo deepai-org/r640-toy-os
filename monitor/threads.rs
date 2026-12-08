@@ -127,6 +127,10 @@ impl Threads {
         Some(match g[0] {
             39 => 1, // One Linux process, with main thread ID 1.
             102 | 104 | 107 | 108 => 65534,
+            // This VM has one unprivileged identity. Linux permits setting a
+            // real, effective or saved ID to itself, or leaving it unchanged.
+            117 | 119 if [a, b, c].iter().all(|&id| matches!(id as u32, 65534 | u32::MAX)) => 0,
+            117 | 119 => (-1i64) as u64, // EPERM
             13 if d == 8 && (1..=64).contains(&a) && !(b != 0 && matches!(a, 9 | 19)) => {
                 if (b != 0 && !ram.user_range(b as usize, 32, false))
                     || (c != 0 && !ram.user_range(c as usize, 32, true))
