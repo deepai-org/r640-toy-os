@@ -6,6 +6,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Right {
     Signal(usize),
+    Namespace(usize),
     Reply { mailbox: usize, vcpu: usize },
     Schedule { vm: usize, vcpus: usize, cores: u32 },
     Wait,
@@ -29,14 +30,55 @@ impl<const N: usize> Space<N> {
         Some(())
     }
 
+    fn remove(&mut self, slot: usize, expected: Right) -> Option<()> {
+        let entry = self.0.get_mut(slot)?;
+        if *entry != Some(expected) { return None; }
+        *entry = None;
+        Some(())
+    }
+
     pub fn get(&self, handle: u64) -> Option<Right> {
         *self.0.get(usize::try_from(handle).ok()?)?
+    }
+}
+
+// A caller must hold both the destination namespace and the exact right.
+pub struct Transfer { pub vm: usize, slot: usize, right: Right }
+impl Transfer {
+    pub fn resolve<const N: usize>(caller: &Space<N>, namespace: u64, operand: u32) -> Option<Self> {
+        let Right::Namespace(vm) = caller.get(namespace)? else { return None };
+        let right = caller.get(u64::from(operand >> 8))?;
+        if !matches!(right, Right::Wait | Right::Signal(_)) { return None; }
+        Some(Self { vm, slot: (operand & 255) as usize, right })
+    }
+    pub fn apply<const N: usize>(&self, dest: &mut Space<N>, revoke: bool) -> Option<()> {
+        if revoke { dest.remove(self.slot, self.right) } else { dest.install(self.slot, self.right) }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grants_require_both_handles_and_revocation_matches_the_installed_right() {
+        let mut root = Space::<4>::new();
+        root.install(0, Right::Namespace(2)).unwrap();
+        root.install(1, Right::Signal(3)).unwrap();
+        root.install(2, Right::Device).unwrap();
+        root.install(3, Right::Wait).unwrap();
+        let mut dest = Space::<2>::new();
+        let grant = Transfer::resolve(&root, 0, 0x101).unwrap();
+        assert_eq!(grant.vm, 2);
+        assert!(Transfer::resolve(&root, 1, 0x101).is_none());
+        assert!(Transfer::resolve(&root, 0, 0x201).is_none());
+        assert!(Transfer::resolve(&root, 0, 0x1000101).is_none());
+        assert_eq!(grant.apply(&mut dest, false), Some(()));
+        assert_eq!(grant.apply(&mut dest, false), None);
+        assert_eq!(Transfer::resolve(&root, 0, 0x301).unwrap().apply(&mut dest, true), None);
+        assert_eq!(dest.get(1), Some(Right::Signal(3)));
+        assert_eq!(grant.apply(&mut dest, true), Some(()));
+        assert_eq!(dest.get(1), None);
+    }
     #[test]
     fn handles_resolve_only_in_the_callers_namespace() {
         let mut sender = Space::<2>::new();

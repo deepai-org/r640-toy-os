@@ -125,14 +125,9 @@ const CAP_SLOTS: usize = channel::SOCKET_BELL_BASE as usize + channel::THREAD_SL
 static CAPS: [super::lock::Lock<Space<CAP_SLOTS>>; 5] =
     [const { super::lock::Lock::new(Space::new()) }; 5];
 
-// The existing images specify their initial slots through their guest ABI.
-// This bootstrap is the sole issuer until the resource manager takes over.
+// The monitor binds the physical device right during hardware setup.
 fn install_boot_caps() -> Option<()> {
     for (id, role) in ROLES.iter().enumerate() {
-        if matches!(role, Role::App | Role::Web) {
-            CAPS[id].wait(|space| space.install(0, Right::Wait))?;
-            CAPS[1].wait(|space| space.install(id, Right::Signal(id)))?;
-        }
         if *role == Role::Nic {
             CAPS[id].wait(|space| space.install(0, Right::Device))?;
         }
@@ -287,7 +282,7 @@ static REMAINING: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
 static QUANTA: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
-struct Manager { cpu: vmx::Cpu, ept: Ept, authority: Space<6> }
+struct Manager { cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::SIGNAL_BASE as usize + ROLES.len() }> }
 static MANAGER: super::lock::Lock<Manager> =
     super::lock::Lock::new(Manager { cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
@@ -298,7 +293,11 @@ impl Manager {
         for (vm, vcpus) in capacities.into_iter().enumerate() {
             let cores = if CAPS[vm].wait(|s| s.get(0)) == Some(Right::Device) { 1 }
                 else { u32::MAX >> (32 - super::CORES) };
+            self.authority.install(NAMESPACE_BASE as usize + vm, Right::Namespace(vm))?;
             self.authority.install(vm, Right::Schedule { vm, vcpus, cores })?;
+        }
+        for id in 0..ROLES.len() {
+            self.authority.install(SIGNAL_BASE as usize + id, Right::Signal(id))?;
         }
         let mut allocation = Allocation::new();
         self.ept.init(&MANAGER_RAM, Role::Manager, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf")))?;
@@ -326,10 +325,19 @@ impl Manager {
                 return Some(allocation);
             }
             let value = self.cpu.regs.gpr[2] as u32;
-            let result = allocation.request(&self.authority, op, value).unwrap_or(u32::MAX);
+            let result = if matches!(op & !255, GRANT | REVOKE) {
+                self.transfer(op, value)
+            } else {
+                allocation.request(&self.authority, op, value)
+            }.unwrap_or(u32::MAX);
             self.cpu.regs.gpr[..4].copy_from_slice(&[u64::from(result), 0, 0, 0]);
             vmx::advance()?;
         }
+    }
+    fn transfer(&self, op: u32, operand: u32) -> Option<u32> {
+        let t = super::capability::Transfer::resolve(&self.authority, u64::from(op & 255), operand)?;
+        CAPS.get(t.vm)?.wait(|space| t.apply(space, op & !255 == super::manager_abi::REVOKE))?;
+        Some(0)
     }
     // The manager stays on the boot core. Its VMCS remains active on that
     // core and run() selects it again after other vCPUs have used the CPU.
@@ -358,11 +366,14 @@ impl Manager {
                 QUANTA.get(vm)?.store(ticks, core::sync::atomic::Ordering::Release);
                 0
             }
+            None if matches!(op & !255, GRANT | REVOKE) => self.transfer(op, value).unwrap_or(u32::MAX),
             None => u32::MAX,
         };
         if DIAGNOSTIC && result != u32::MAX {
-            let offset = match op & !255 { WAIT => 5, REMAINING_COUNT => 6, SET_QUANTUM => 7, _ => return None };
-            RAM[1].write(channel::TEST_REPORT + channel::REPORT_VCPUS + offset, &[1]);
+            let offset = match op & !255 { WAIT => Some(5), REMAINING_COUNT => Some(6), SET_QUANTUM => Some(7), _ => None };
+            if let Some(offset) = offset {
+                RAM[1].write(channel::TEST_REPORT + channel::REPORT_VCPUS + offset, &[1]);
+            }
         }
         self.cpu.regs.gpr[..4].copy_from_slice(&[u64::from(result), 0, 0, 0]);
         vmx::advance()
@@ -742,7 +753,11 @@ fn step(
     const CPUID_EXIT: u64 = 10;
     let caps = &CAPS[id.min(LINUX_ID)];
     if ring3 && reason == CPUID_EXIT && cpu.regs.gpr[0] as u32 == channel::DOORBELL_LEAF {
-        let right = caps.wait(|space| space.get(cpu.regs.gpr[2]));
+        let right = caps.wait(|space| {
+            let right = space.get(cpu.regs.gpr[2]);
+            if let Some(Right::Signal(target)) = right { BELLS.ring(target); }
+            right
+        });
         match right {
             Some(Right::Reply { mailbox, vcpu }) => {
                 let endpoint = memory::socket_endpoint(mailbox)?;
@@ -752,10 +767,7 @@ fn step(
                 if DIAGNOSTIC { REPLY_BELLS.fetch_add(1, Relaxed); }
                 return vmx::advance();
             }
-            Some(Right::Signal(target)) => {
-                BELLS.ring(target);
-                return vmx::advance();
-            }
+            Some(Right::Signal(_)) => return vmx::advance(),
             _ => {} // Unrecognized CPUID leaf follows the guest's usual CPUID path.
         }
     }
@@ -763,14 +775,15 @@ fn step(
         && (reason == 12
             || (reason == 0 && vmx::read(fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0b0d))
     {
-        if caps.wait(|space| space.get(0)) == Some(Right::Wait) {
+        let parked = caps.wait(|space| {
+            if space.get(0) != Some(Right::Wait) { return Some(false); }
             let rip = vmx::read(fields::GUEST_RIP)? as usize;
-            if RAM[id].code_pair(rip, [0xf4, 0xc3]) {
-                vmx::resume_syscall(rip.checked_add(1)? as u64)?;
-                BELLS.wait(id);
-                return Some(());
-            }
-        }
+            if !ram.code_pair(rip, [0xf4, 0xc3]) { return Some(false); }
+            vmx::resume_syscall(rip.checked_add(1)? as u64)?;
+            BELLS.wait(id);
+            Some(true)
+        })?;
+        if parked { return Some(()); }
     }
     if ring3 && reason == CPUID_EXIT && role.linux_abi() {
         let [eax, ebx, ecx, edx] = super::linux::cpuid(cpu.regs.gpr[0] as u32);

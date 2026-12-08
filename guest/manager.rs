@@ -21,6 +21,15 @@ pub fn run() -> ! {
             assert_eq!(__cpuid_count(op + slot as u32, value).eax, 0);
         }
     }
+    let sql_test = cfg!(linux_diagnostic) && option_env!("LINUX_EXECUTABLE") == Some("sqlite3")
+        && matches!(option_env!("LINUX_MODE"), Some("sqlite-file" | "sqlite-contention"));
+    for vm in [0, 3] {
+        if sql_test || vm == 3 && option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") { continue; }
+        // Install wait in the receiver and the matching signal in the kernel service.
+        assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + vm, abi::WAIT_SLOT << 8).eax, 0);
+        let signal = ((abi::SIGNAL_BASE + vm) << 8) | vm;
+        assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, signal).eax, 0);
+    }
     __cpuid_count(abi::READY, 0);
     loop {
         assert_eq!(__cpuid_count(abi::WAIT + abi::WAIT_SLOT, 0).eax, 0);

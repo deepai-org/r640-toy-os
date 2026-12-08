@@ -10,3 +10,7 @@ pub const SET_COUNT: u32 = 0x4000_7500;
 pub const WAIT: u32 = 0x4000_7600;
 pub const WAIT_SLOT: u32 = 5;
 pub const REMAINING_COUNT: u32 = 0x4000_7700;
+pub const GRANT: u32 = 0x4000_7800;
+pub const REVOKE: u32 = 0x4000_7900;
+pub const NAMESPACE_BASE: u32 = 6;
+pub const SIGNAL_BASE: u32 = 11;
