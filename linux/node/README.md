@@ -78,3 +78,49 @@ file and 404 requests over the LAN and WireGuard. The diagnostic query was
 silent between successful UDP pings. Native HTTP and the 1,400-byte UDP nonce
 echo passed on the LAN. The same large echo timed out over WireGuard.
 The original PXE configuration was restored after the transfer.
+
+### Measuring JIT page flips
+
+Build a `test-image` with the Node payload, `LINUX_DIAGNOSTIC=1` and
+`LINUX_MODE=jit-bench`. Once booted, run
+`python3 linux/node/measure-jit.py ADDRESS`. Each of three HTTP requests
+forces V8 to optimize, execute and deoptimize a function 512 times. Every
+iteration verifies optimized status, and the client verifies the checksum.
+The monitor counts actual changes between writable and executable EPT leaves.
+Initial allocation, revocation to absent, and retrying an already handled fault
+do not count as flips. INVEPT is counted per logical processor. The reported
+rate uses client-observed request time and machine-wide diagnostic counter
+deltas, so run one benchmark client at a time.
+
+To walk the live EPTs, also pass `--build-arg CHECK_GUEST_TABLES=1`.
+The monitor walks each image before first entry, then walks the affected VM
+after mmap, mprotect, munmap, brk, madvise and handled JIT faults while it
+holds the translation rendezvous for the multivCPU Linux VM. Other Linux
+roles have a single vCPU. An assertion failure halts the checking core before
+the affected VM can resume. Read completed walks with
+`python3 linux/python/status.py ADDRESS --jit`. The production build rejects
+this option. The walker reads page tables in RAM; it cannot inspect a core's
+translation cache.
+
+On December 8, 2026, DV768M2 booted the production Node v22.23.5 image from
+`3750799` and passed the file, 404 and overlapping HTTP tests. On the same
+server the dynamically linked Ubuntu mawk ran its 20,000-iteration file
+workload in 1.385 s, printed 20000 and exited zero.
+
+| Node JIT run | HTTP seconds | RW→RX | RX→RW | Flips/s | INVEPT | Table walks during request |
+|---|---:|---:|---:|---:|---:|---:|
+| Counter only, 1 | 0.652 | 515 | 483 | 1,530 | 2,119 | 0 |
+| Counter only, 2 | 0.637 | 518 | 482 | 1,571 | 2,124 | 0 |
+| Counter only, 3 | 0.629 | 514 | 480 | 1,580 | 2,122 | 0 |
+| Live checker, 1 | 35.352 | 521 | 485 | 28.5 | 2,176 | 29,709 |
+| Live checker, 2 | 34.076 | 532 | 497 | 30.2 | 2,164 | 28,817 |
+
+Each row verified the same checksum. The third consecutive request on the
+checked boot timed out. The native diagnostic service was still reachable
+and reported 60,467 completed walks, a V8 fatal `Check failed: 0 == ret`
+and guest INT3 at RIP 0x221e80d. The address corresponds to the breakpoint
+in this Node binary's fatal-error path. The underlying failed operation is
+unknown. The main Linux vCPU visited all five cores on both boots.
+
+A separate checked Ubuntu mawk boot printed 20000 and exited zero in 1.809 s.
+It recorded 26 completed table walks, seven INVEPTs and no JIT flips.

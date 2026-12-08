@@ -10,6 +10,7 @@ parser.add_argument("--files", action="store_true", help="show the last open and
 parser.add_argument("--mappings", action="store_true", help="show the latest memory and thread setup calls")
 parser.add_argument("--sockets", action="store_true", help="show completed kernel socket calls, last fd and result")
 parser.add_argument("--scheduler", action="store_true", help="show guest runtime and scheduler counters")
+parser.add_argument("--jit", action="store_true", help="show JIT page flips and completed table checks")
 args = parser.parse_args()
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
     client.settimeout(3)
@@ -37,6 +38,10 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         print(f"Linux elapsed milliseconds: {ms}")
         for label, value in zip(("socket parks", "socket bells", "MWAIT returns", "INVEPT"), counts):
             print(f"{label}: {value}")
+    if args.jit:
+        client.send(b"jit-counts-v1".ljust(32, b"\0"))
+        publish, reopen, checks, _ = struct.unpack("<4Q", client.recv(33))
+        print(f"JIT RW->RX: {publish}, RX->RW: {reopen}, completed table walks: {checks}")
     if args.mappings:
         client.send(b"linux-allocation".ljust(32, b"\0"))
         base, heap, free, largest = struct.unpack("<4Q", client.recv(33))

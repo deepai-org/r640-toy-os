@@ -68,6 +68,17 @@ fn socket_vcpu(slot: usize) -> usize {
 
 const DIAGNOSTIC: bool = matches!(option_env!("LINUX_DIAGNOSTIC"), Some(v) if matches!(v.as_bytes(), b"1"));
 use core::sync::atomic::AtomicU64;
+const CHECK_TABLES: bool = matches!(option_env!("CHECK_GUEST_TABLES"), Some(v) if matches!(v.as_bytes(), b"1"));
+const _: () = assert!(!CHECK_TABLES || DIAGNOSTIC);
+static CHECKED_EPTS: [super::lock::Lock<Ept>; if CHECK_TABLES { 5 } else { 0 }] =
+    [const { super::lock::Lock::new(Ept::new()) }; if CHECK_TABLES { 5 } else { 0 }];
+fn check_tables(index: usize) {
+    if CHECK_TABLES {
+        CHECKED_EPTS[index].wait(|ept| ept.check_isolation(&RAM[index], ROLES[index]));
+        TABLE_CHECKS.fetch_add(1, Relaxed);
+    }
+}
+static TABLE_CHECKS: AtomicU64 = AtomicU64::new(0);
 static PARKS: AtomicU64 = AtomicU64::new(0);
 static REPLY_BELLS: AtomicU64 = AtomicU64::new(0);
 static IDLE_RETURNS: AtomicU64 = AtomicU64::new(0);
@@ -83,6 +94,9 @@ fn wake_finished_futex(group: &super::threads::Threads, id: usize) {
 
 fn service_timers(ms: u64) {
     if DIAGNOSTIC {
+        for (i, count) in [&memory::JIT_PUBLISH, &memory::JIT_REOPEN, &TABLE_CHECKS].into_iter().enumerate() {
+            RAM[1].write(channel::TEST_REPORT + channel::REPORT_JIT + 8 * i, &count.load(Relaxed).to_le_bytes());
+        }
         for (i, count) in [&PARKS, &REPLY_BELLS, &IDLE_RETURNS, &INVALIDATIONS].into_iter().enumerate() {
             RAM[1].write(channel::TEST_REPORT + channel::REPORT_SCHEDULER + 8 * i, &count.load(Relaxed).to_le_bytes());
         }
@@ -244,7 +258,13 @@ impl Monitor {
         let hw = vmx::Hardware::enable(&mut self.vmxon, &mut self.tss, &crate::cpu::GDT)?;
         let mut dma_size = 0;
         for (i, role) in ROLES.into_iter().enumerate() {
-            let size = self.epts[i].init(&RAM[i], role, IMAGES[i])?;
+            let initialize = |ept: &mut Ept| Some((ept.init(&RAM[i], role, IMAGES[i])?, ept.pointer()));
+            let (size, pointer) = if CHECK_TABLES {
+                CHECKED_EPTS[i].wait(initialize)?
+            } else {
+                initialize(&mut self.epts[i])?
+            };
+            check_tables(i);
             if role.linux_abi() {
                 for word in 0..2 {
                     RAM[i].write(
@@ -260,7 +280,7 @@ impl Monitor {
                 CPUS[id].with(|cpu| {
                     cpu.init(
                         &hw,
-                        self.epts[i].pointer(),
+                        pointer,
                         RAM[i].start(role),
                         super::policy::QUANTA[i],
                     )?;
@@ -473,6 +493,9 @@ fn step(
                 }
                 Some(alive)
             })?;
+            if matches!(nr, 9 | 10 | 11 | 12 | 28) {
+                check_tables(id.min(LINUX_ID));
+            }
             if SQL_RECOVERY_TEST && role == Role::Linux && !alive && arg == 0 {
                 SQL_STAGE.store(1, core::sync::atomic::Ordering::Release);
             }
@@ -524,7 +547,11 @@ fn step(
     if ring3 && role == Role::Linux && reason == 48 && {
         let address = vmx::read(fields::GUEST_PHYSICAL_ADDRESS)? as usize;
         let access = vmx::read(fields::EXIT_QUALIFICATION)?;
-        threads.wait(|_| ram.code_fault(address, access))
+        threads.wait(|_| {
+            let handled = ram.code_fault(address, access);
+            if handled { check_tables(LINUX_ID); }
+            handled
+        })
     } {
         return Some(());
     }

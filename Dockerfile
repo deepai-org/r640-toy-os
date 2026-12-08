@@ -14,6 +14,7 @@ ARG LINUX_EXECUTABLE=httpd
 ARG LINUX_MODE=arithmetic
 ARG LINUX_BIND=10.0.2.15
 ARG LINUX_DIAGNOSTIC=0
+ARG CHECK_GUEST_TABLES=0
 ARG SOCKET_FUZZ_SEED=a911c63526b3da1f
 ARG SOCKET_FUZZ_ROUNDS=16000
 ARG SMP=pool
@@ -48,7 +49,7 @@ COPY --from=build /src/target/x86_64-unknown-uefi/release/toy.efi /
 COPY --from=build /tmp/selected-linux/ /
 
 FROM build AS production-check
-RUN test "$LINUX_DIAGNOSTIC" = 0 && test "$APP_FAULT_TEST" = 0
+RUN test "$CHECK_GUEST_TABLES" = 0 && test "$LINUX_DIAGNOSTIC" = 0 && test "$APP_FAULT_TEST" = 0
 
 FROM scratch AS production
 COPY --from=production-check /src/target/x86_64-unknown-uefi/release/toy.efi /

@@ -1,5 +1,5 @@
 // Only these constructors can produce the address part of a leaf.
-use super::{LinuxPages, Mailbox, Ram, PAGE, WB};
+use super::{Direction, Ram, Role, MAILBOXES, PAGE, WB};
 
 #[derive(Clone, Copy)]
 pub(super) enum Perms {
@@ -17,11 +17,22 @@ impl OwnedPage {
         }
         Some(Self(ram.bytes(page, PAGE)?.as_ptr() as u64))
     }
-    pub fn jit(high: &LinuxPages, index: usize) -> Option<Self> {
-        Some(Self(high.1.chunks_exact(PAGE).nth(index)?.as_ptr() as u64))
+    pub fn jit(ram: &Ram, index: usize) -> Option<Self> {
+        Some(Self(ram.3?.1.chunks_exact(PAGE).nth(index)?.as_ptr() as u64))
     }
-    pub fn mailbox(page: &Mailbox) -> Self {
-        Self(core::ptr::from_ref(page) as u64)
+    pub fn mailbox(role: Role, direction: Direction, slot: usize) -> Option<EptLeaf> {
+        if role.linux_abi() || slot >= direction.pages() {
+            return None;
+        }
+        let perms = if role == direction.owner() {
+            Perms::Write
+        } else if role == direction.reverse().owner() {
+            Perms::Read
+        } else {
+            return None;
+        };
+        let page = MAILBOXES.get(direction.index() + slot)?;
+        Some(Self(core::ptr::from_ref(page) as u64).leaf(perms))
     }
     pub fn leaf(self, perms: Perms) -> EptLeaf {
         EptLeaf(self.0 | WB | perms as u64)
@@ -67,5 +78,29 @@ impl AtomicLeaf {
     }
     pub fn set(&self, leaf: EptLeaf) {
         self.0.store(leaf.0, super::Relaxed);
+    }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct DirectoryEntry(u64);
+
+#[repr(C, align(4096))]
+pub(super) struct EptDirectory([DirectoryEntry; 512]);
+impl EptDirectory {
+    pub const fn empty() -> Self {
+        Self([DirectoryEntry(0); 512])
+    }
+    pub fn addr(&self) -> u64 {
+        self.0.as_ptr() as u64
+    }
+    pub fn link(&mut self, slot: usize, child: &Self) {
+        self.0[slot] = DirectoryEntry(child.addr() | 7);
+    }
+    pub fn link_leaves(&mut self, slot: usize, child: &super::LeafTable) {
+        self.0[slot] = DirectoryEntry(child.0.as_ptr() as u64 | 7);
+    }
+    pub fn entries(&self) -> impl Iterator<Item = u64> + '_ {
+        self.0.iter().map(|entry| entry.0)
     }
 }

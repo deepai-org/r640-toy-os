@@ -8,8 +8,9 @@ impl Ept {
             (&self.root, &self.pointers),
             (&self.pointers, &self.low_directory),
         ] {
-            assert_eq!(table.0[0], child.addr() | 7);
-            assert!(table.0[1..].iter().all(|&entry| entry == 0));
+            let mut entries = table.entries();
+            assert_eq!(entries.next(), Some(child.addr() | 7));
+            assert!(entries.all(|entry| entry == 0));
         }
         for slot in 0..512 {
             for (address, child) in [(0x1000, 0x2000), (0x2000, 0x3000)] {
@@ -45,7 +46,7 @@ impl Ept {
             }
         }
         let views = ram.file_views();
-        for (bank, &parent) in self.low_directory.0.iter().enumerate() {
+        for (bank, parent) in self.low_directory.entries().enumerate() {
             let base = bank * STACK_TOP;
             let mut expected = 0;
             if base < ram.limit() {
