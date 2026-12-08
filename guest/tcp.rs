@@ -374,10 +374,15 @@ impl Server {
         Some(packet)
     }
     pub fn retransmit(&mut self, now: u64, out: &mut [u8]) -> Option<usize> {
-        if self.phase != Phase::Reading || self.in_flight == 0 || now < self.retry_at {
+        if self.phase != Phase::Reading || now < self.retry_at || (self.in_flight == 0 && self.peer_window != 0) {
             return None;
         }
         self.retry_at = now.saturating_add(250);
+        if self.in_flight == 0 {
+            // Recover a lost window update. An out-of-window sequence prompts
+            // the receiver to acknowledge its current receive window.
+            return self.emit(out, self.tx.wrapping_sub(1), ACK, &[]);
+        }
         self.emit(out, self.tx, PSH | ACK, &self.unacked[..self.in_flight])
     }
     pub fn stream_close(&mut self, out: &mut [u8]) -> Option<usize> {

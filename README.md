@@ -208,7 +208,7 @@ RIP. An acknowledged APIC interrupt receives EOI only for the matching
 in-service vector. Guest exceptions still retire the offending VM. The
 monitor has no platform watchdog recovery service or general host NMI handler.
 
-All guests trap RDTSC and RDPMC. While a Linux thread waits for socket readiness or an outbound connection,
+All guests trap RDTSC and RDPMC. While a Linux thread waits for socket readiness, a connection, or stream I/O,
 the monitor updates `monotonic_ms` on that thread’s request page when it
 checks for a reply. The kernel sibling can read this millisecond clock for
 timeouts and TCP handshake retries. It can observe when the monitor services

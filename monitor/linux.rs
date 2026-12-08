@@ -8,6 +8,7 @@ use super::{
 };
 
 const WRITEV: u64 = 20;
+const IOV_MAX: usize = 1024; // Linux UIO_MAXIOV. IPC still carries at most LIMIT bytes.
 const CLOCK_GETTIME: u64 = 228;
 
 // Every argument form of a listed call must preserve guest mappings and JIT
@@ -88,6 +89,7 @@ pub struct Process {
     slot: usize,
     // A blocked syscall yields to the other guests, including on one CPU.
     pending: Option<Reply>,
+    socket_io: bool,
 }
 fn now_ms() -> u64 {
     crate::ticks::clock(1).map_or(0, |(s, n)| s * 1000 + n / 1_000_000)
@@ -97,6 +99,7 @@ impl Process {
         Self {
             slot,
             pending: None,
+            socket_io: false,
         }
     }
     pub fn ready(&mut self, ram: &Ram, result: &mut u64) -> bool {
@@ -108,7 +111,7 @@ impl Process {
             *result = (-5i64) as u64;
             return true;
         };
-        if matches!(
+        if self.socket_io || matches!(
             expected,
             Reply::Connect | Reply::Poll { .. } | Reply::Events { .. } | Reply::Select { .. }
         ) {
@@ -643,7 +646,8 @@ impl Process {
                     let vectors = word(&header, 2)? as usize;
                     let count = word(&header, 3)? as usize;
                     if !receive && (word(&header, 1)? as u32 != 0 || word(&header, 5)? != 0) { Some(95) }
-                    else if count > 16 || !ram.user_range(vectors, count * 16, false) { Some(14) }
+                    else if count > IOV_MAX { Some(90) } // EMSGSIZE
+                    else if !ram.user_range(vectors, count * 16, false) { Some(14) }
                     else {
                         let mut dst = 0;
                         let mut capacity = 0;
@@ -841,6 +845,7 @@ impl Process {
             slot.copy_from_slice(&arg.to_le_bytes());
         }
         if socket_endpoint(self.slot)?.send(&packet[..size]) {
+            self.socket_io = matches!(args[0], READ | WRITE) && matches!(args[1], 3..=6);
             self.pending = Some(expected);
         } else {
             gpr[0] = (-11i64) as u64;
@@ -871,6 +876,7 @@ mod tests {
         let mut process = Process {
             slot: 0,
             pending: Some(Reply::Scalar),
+            socket_io: false,
         };
         let mut result = 17;
         assert!(!process.complete(&RAM, &mut result, Received::Empty, &[]));
@@ -914,6 +920,7 @@ mod tests {
             let mut process = Process {
                 slot: 0,
                 pending: Some(expected),
+                socket_io: false,
             };
             let mut packet = [0; 16];
             packet[..8].copy_from_slice(&ret.to_le_bytes());
@@ -968,6 +975,28 @@ mod tests {
         let mut out = [0; 4];
         MAPPED.read(dst, &mut out);
         assert_eq!(&out, b"test");
+        // Memcached batches responses into a single sendmsg. A partial write
+        // can use the first nonempty vector even when many more follow it.
+        let header = dst + 512;
+        MAPPED.write(header, &[0; 56]);
+        MAPPED.write(header + 16, &(vector as u64).to_ne_bytes());
+        MAPPED.write(header + 24, &32u64.to_ne_bytes());
+        let mut regs = [0; 15];
+        regs[0] = SENDMSG;
+        regs[4] = header as u64;
+        assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+        let mut send = [0; HEADER + 4];
+        assert_eq!(kernel.receive(&mut send), Received::Message(send.len()));
+        assert_eq!(word(&send, 0), Some(WRITE));
+        assert_eq!(&send[HEADER..], b"test");
+        assert!(kernel.send(&4u64.to_ne_bytes()));
+        assert!(process.ready(&MAPPED, &mut regs[0]));
+        assert_eq!(regs[0], 4);
+        MAPPED.write(header + 24, &1025u64.to_ne_bytes());
+        regs[0] = SENDMSG;
+        assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+        assert_eq!(regs[0] as i64, -90);
+        assert_eq!(kernel.receive(&mut send), Received::Empty);
         MAPPED.write(dst, &[0; 4]);
         for nr in (0..=1024).chain([0x4000_0000, u64::MAX]) {
             let mut process = Process::new(0);
