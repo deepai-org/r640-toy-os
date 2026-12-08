@@ -71,6 +71,9 @@ impl Process {
             poll: None,
         }
     }
+    pub fn ipc_pending(&self) -> bool {
+        self.pending.is_some()
+    }
     pub fn ready(&mut self, ram: &Ram, result: &mut u64) -> bool {
         if self.pending.is_none() {
             if let Some(poll) = self.poll {

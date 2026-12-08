@@ -22,6 +22,7 @@ struct Thread {
     regs: Registers,
     state: UserState,
     signal_mask: u64,
+    syscall: super::linux::Process,
 }
 impl Thread {
     const fn empty() -> Self {
@@ -32,6 +33,7 @@ impl Thread {
             regs: Registers::new(),
             state: UserState::new(),
             signal_mask: 0,
+            syscall: super::linux::Process::new(),
         }
     }
 }
@@ -87,6 +89,9 @@ impl Threads {
             return Some(true);
         }
         Some(false)
+    }
+    pub fn syscall(&mut self) -> &mut super::linux::Process {
+        &mut self.slots[self.active].syscall
     }
     pub fn diagnostic_slot(&self) -> usize {
         self.active
@@ -174,6 +179,7 @@ impl Threads {
                     regs: child,
                     state,
                     signal_mask: self.slots[self.active].signal_mask,
+                    syscall: super::linux::Process::new(),
                 };
                 ram.write(c as usize, &id.to_ne_bytes());
                 u64::from(id)

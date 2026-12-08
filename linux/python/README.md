@@ -84,3 +84,20 @@ and WireGuard. Both clients fetched the exact 35 bytes of `/www/hello.txt`
 and received HTTP 404 for a missing file. CPython checks the close-on-exec
 descriptor flag on its first file open. On the R640, stat succeeded while
 open raised EINVAL until the guest implemented that descriptor operation.
+
+The stock CLI also passed on DV768M2 with the numeric bind address and
+`--directory /www`. The overlap check holds the first request's headers
+open, finishes a second request, then terminates the first set of headers
+and checks both file bodies. It passed separately on the LAN and WireGuard.
+Waiting for the listener between poll queries must let another Linux thread
+run. Only one kernel IPC transaction can be outstanding on the shared endpoint.
+
+To rebuild the stock CLI image for this server from the repository root:
+
+    docker buildx build -f linux/python/Dockerfile --target http-python \
+      -o type=local,dest=/tmp/toy-http-python linux/python
+    docker buildx build --build-context linux-payload=/tmp/toy-http-python \
+      --build-arg LINUX_EXECUTABLE=python --build-arg LINUX_MODE=threaded \
+      --build-arg LINUX_BIND=192.168.1.253 --build-arg TOY_IPV4=0xc0a801fd \
+      -o type=local,dest=/tmp/toy-stock-server .
+    python3 linux/python/check-files.py 192.168.1.253 --overlap

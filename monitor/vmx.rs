@@ -186,7 +186,6 @@ impl Hardware {
 }
 pub struct Cpu {
     pub regs: Registers,
-    pub linux: super::linux::Process,
     pub threads: super::threads::Threads,
     vmcs: Table,
     launched: bool,
@@ -196,7 +195,6 @@ impl Cpu {
     pub const fn new() -> Self {
         Self {
             regs: Registers::new(),
-            linux: super::linux::Process::new(),
             threads: super::threads::Threads::new(),
             vmcs: Table::empty(),
             launched: false,
