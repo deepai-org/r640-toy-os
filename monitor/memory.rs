@@ -953,37 +953,15 @@ impl Ept {
                 ram.word(tail, 0);
                 tail += 8;
             }
-            for (i, value) in [
-                0, // envp terminator
-                3,
-                phdr_address?,
-                4,
-                56,
-                5,
-                usize::from(u16_at(elf, 56)?),
-                6,
-                PAGE,
-                7, // AT_BASE, load bias of the workload interpreter
-                interpreter_base,
-                9, // AT_ENTRY always belongs to the main executable
-                application_entry,
-                25, // AT_RANDOM, seeded by the monitor before VM entry
-                LINUX_RANDOM,
-                11,
-                65534,
-                12,
-                65534,
-                13,
-                65534,
-                14,
-                65534,
-                0,
-                0,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                ram.word(tail + 8 * i, value as u64);
+            // The shim builds the Linux auxiliary vector from these image facts.
+            // Keep the vector below the random seed and the argument strings.
+            const AUX_WORDS: usize = 24;
+            ram.word(tail, 0); // envp terminator
+            let vector = tail.checked_add(8)?;
+            if vector.checked_add(AUX_WORDS * 8)? > LINUX_RANDOM { return None; }
+            for (i, value) in [vector, phdr_address?, usize::from(u16_at(elf, 56)?),
+                interpreter_base, application_entry, LINUX_RANDOM].into_iter().enumerate() {
+                ram.word(SHIM_STACK_TOP - PAGE + i * 8, value as u64);
             }
             ram.2.store(entry, Relaxed);
         }
