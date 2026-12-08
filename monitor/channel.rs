@@ -128,7 +128,7 @@ pub struct Page {
     pub canary: AtomicU8,
     pub injected_crash: AtomicU8,
     pub writer_closed: AtomicU8,
-    pub monotonic_ms: AtomicU64, // Monitor-written on Linux poll requests only.
+    pub monotonic_ms: AtomicU64, // Monitor-written while waiting for readiness or an outbound connection.
 }
 const _: () = assert!(core::mem::size_of::<Page>() == 4096);
 impl Page {

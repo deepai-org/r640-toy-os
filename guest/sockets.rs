@@ -24,6 +24,7 @@ pub struct Sockets {
     last_file: [u8; 128],
     files: crate::files::Files,
     events: crate::events::Events,
+    console_aliases: [Option<(u64, bool)>; 8],
     stdio_flags: [u64; 3],
     shell_stdio_flags: [u64; 3],
     shell_io: crate::shell_io::ShellIo,
@@ -62,6 +63,7 @@ const CLIENT: u64 = 4;
 const DIAL_SLOT: usize = 2; // The first two slots accept inbound connections.
 const DIAL_FD: u64 = CLIENT + DIAL_SLOT as u64;
 const SHELL_FD: u64 = 7;
+const CONSOLE_ALIAS_BASE: u64 = SHELL_FD + 1;
 impl Sockets {
     pub fn new() -> Self {
         Self {
@@ -78,6 +80,7 @@ impl Sockets {
             last_file: [0; 128],
             files: crate::files::Files::new(),
             events: crate::events::Events::new(),
+            console_aliases: [None; 8],
             stdio_flags: [0; 3],
             shell_stdio_flags: [0; 3],
             shell_io: crate::shell_io::ShellIo::new(),
@@ -244,6 +247,12 @@ impl Sockets {
             .position(|s| s.client.is_none() && s.tcp.stream_id().is_some());
         let outbound = (self.listener == Listener::Dialing && fd == LISTENER) || (fd == DIAL_FD && self.streams[DIAL_SLOT].client.is_some());
         let shell = SSH && self.slot == THREAD_SLOTS - 1;
+        let alias_index = fd.wrapping_sub(CONSOLE_ALIAS_BASE) as usize;
+        let alias = self.console_aliases.get(alias_index).copied().flatten();
+        // Duplicates share stream state. FD_CLOEXEC and close are descriptor-local.
+        let fd = if matches!(nr, WRITE | DUP) || (nr == FCNTL && matches!(b, 3 | 4)) {
+            alias.map_or(fd, |(stream, _)| stream)
+        } else { fd };
         let inetd_fd = SSH && !shell && matches!(fd, 0 | 1);
         // fd 0 is the bidirectional connected socket in inetd mode.
         let fd = if inetd_fd && matches!(nr, READ | WRITE | FCNTL | GETSOCKNAME | GETPEERNAME) {
@@ -485,6 +494,19 @@ impl Sockets {
                     }
                     Err(e) => e,
                 }
+            }
+            DUP if !SSH && !crate::link::channel::SQL_RECOVERY_TEST && matches!(fd, 1 | 2) => {
+                if let Some(i) = self.console_aliases.iter().position(Option::is_none) {
+                    self.console_aliases[i] = Some((fd, false));
+                    (CONSOLE_ALIAS_BASE + i as u64) as i64
+                } else { -24 }
+            }
+            DUP => -9,
+            CLOSE if alias.is_some() => { self.console_aliases[alias_index] = None; 0 }
+            FCNTL if alias.is_some() && b == 1 => i64::from(alias?.1),
+            FCNTL if alias.is_some() && b == 2 => {
+                self.console_aliases[alias_index] = Some((alias?.0, c & 1 != 0));
+                0
             }
             FCNTL if fd <= 2 => {
                 let flags = if shell { &mut self.shell_stdio_flags } else { &mut self.stdio_flags };

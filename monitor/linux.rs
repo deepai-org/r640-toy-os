@@ -54,6 +54,7 @@ pub fn cpuid(leaf: u32) -> [u32; 4] {
 enum Reply {
     StreamMessage { header: usize, dst: usize, capacity: usize },
     Scalar,
+    Connect,
     Select {
         ptr: [usize; 3],
         requested: [u64; 2],
@@ -109,7 +110,7 @@ impl Process {
         };
         if matches!(
             expected,
-            Reply::Poll { .. } | Reply::Events { .. } | Reply::Select { .. }
+            Reply::Connect | Reply::Poll { .. } | Reply::Events { .. } | Reply::Select { .. }
         ) {
             endpoint
                 .own
@@ -235,6 +236,7 @@ impl Process {
                     }
                     true
                 }
+                Reply::Connect => ret == 0 && data.is_empty(),
                 Reply::Scalar => data.is_empty(),
             }
         };
@@ -716,7 +718,7 @@ impl Process {
                     err
                 }
             }
-            EPOLL_CREATE1 | EVENTFD2 => {
+            DUP | EPOLL_CREATE1 | EVENTFD2 => {
                 args = [nr, a, if nr == EVENTFD2 { b } else { 0 }, 0];
                 None
             }
@@ -808,6 +810,7 @@ impl Process {
                         0
                     };
                     if nr == CONNECT {
+                        expected = Reply::Connect;
                         args[2] = crate::cpu::random_word()?;
                     }
                     args[3] = count as u64; // never forward a guest address
@@ -987,7 +990,7 @@ mod tests {
             let received = kernel.receive(&mut wire);
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
-                0 | 1 | 3 | 8 | 17 | 18 | 19 | 20 | 23 | 270 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 72
+                0 | 1 | 3 | 8 | 17 | 18 | 19 | 20 | 23 | 32 | 270 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 72
                 | 74 | 75 | 77 | 79 | 217 | 288 | 290 | 291 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(

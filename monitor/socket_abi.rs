@@ -6,6 +6,7 @@ pub const READ: u64 = 0;
 pub const WRITE: u64 = 1;
 pub const READLINK: u64 = 89;
 pub const LSEEK: u64 = 8;
+pub const DUP: u64 = 32;
 pub const CLOSE: u64 = 3;
 pub const FCNTL: u64 = 72;
 pub const POLL: u64 = 7;

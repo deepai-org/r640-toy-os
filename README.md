@@ -107,7 +107,7 @@ The [kernel sibling](guest/sockets.rs) owns descriptors, TCP state, blocking soc
 |---|---|
 | Socket IPC | `poll(7)` for listener readability, `setsockopt(54)` for SO_REUSEADDR, `read(0)`, `write(1)`, `close(3)`, `socket(41)`, `accept(43)`, `sendto(44)` and `recvfrom(45)` for connected streams, `shutdown(48)` for the write half, `ioctl(16)` for FIONBIO, `bind(49)`, `listen(50)`, `getsockname(51)`, `accept4(288)` |
 | Read-only files and stdio | `open(2)`, `stat(4)`, `fstat(5)`, `lseek(8)`, `readlink(89)`, `openat(257)`, `newfstatat(262)`, `getcwd(79)` for the fixed root, `writev(20)` for descriptor output, `fcntl(72)` for descriptor flags and socket blocking mode |
-| Event loop | `epoll_create1(291)`, `epoll_ctl(233)`, `epoll_pwait(281)` with a null signal mask, `eventfd2(290)`, `pipe2(293)` |
+| Event loop | `epoll_create1(291)`, `epoll_ctl(233)`, `epoll_pwait(281)` with a null signal mask, `eventfd2(290)`, `pipe2(293)`, `dup(32)` for output console descriptors in single-process workloads |
 | Process identity and signals | `getpid(39)`, `getuid(102)`, `getgid(104)`, `geteuid(107)`, `getegid(108)`, `rt_sigaction(13)` to store and query dispositions |
 | Private memory and entropy | `mmap(9)` and `munmap(11)` for private anonymous storage, `mprotect(10)` for data and guard pages, `brk(12)`, `getrandom(318)` (up to 256 bytes per call) |
 | Time | `clock_gettime(228)` for realtime and monotonic clocks, in milliseconds |
@@ -208,11 +208,11 @@ RIP. An acknowledged APIC interrupt receives EOI only for the matching
 in-service vector. Guest exceptions still retire the offending VM. The
 monitor has no platform watchdog recovery service or general host NMI handler.
 
-All guests trap RDTSC and RDPMC. While a Linux thread has a pending poll,
+All guests trap RDTSC and RDPMC. While a Linux thread waits for socket readiness or an outbound connection,
 the monitor updates `monotonic_ms` on that thread’s request page when it
 checks for a reply. The kernel sibling can read this millisecond clock for
-timeouts and can observe when the monitor services the poll. The last sample
-remains readable between polls.
+timeouts and TCP handshake retries. It can observe when the monitor services
+the wait. The last sample remains readable between waits.
 
 The VMM requires IBRS and STIBP and applies
 them on every participating CPU. Shared-core builds also require IBPB,
