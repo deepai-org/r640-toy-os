@@ -88,7 +88,9 @@ impl Link {
         self.endpoint.send(bytes)
     }
     pub fn receive(&mut self) -> Option<&[u8]> {
-        let size = self.endpoint.receive(&mut self.scratch)?;
+        let channel::Received::Message(size) = self.endpoint.receive(&mut self.scratch) else {
+            return None;
+        };
         Some(&self.scratch[..size])
     }
 }

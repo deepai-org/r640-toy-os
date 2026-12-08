@@ -70,13 +70,24 @@ recognizes the two syscall bytes only in executable private pages, reads the
 Linux register arguments, and resumes at the next instruction. Other invalid
 instructions retain the normal fault policy.
 
-The [syscall proxy](monitor/linux.rs) copies bounded buffers after checking
-permissions on every private page. It forwards `socket`, `bind`, `listen`,
-`accept`, `read`, `write` and `close` over the existing mailbox transport to
-the [kernel socket service](guest/sockets.rs). The kernel owns the descriptors
-and TCP state. A waiting accept or read yields the Linux vCPU. The monitor
-also supports musl’s `ARCH_SET_FS`, single-thread `set_tid_address`, and process
-exit. Unknown calls return `-ENOSYS`.
+The [syscall proxy](monitor/linux.rs) accepts these x86-64 Linux syscall numbers.
+The [kernel socket service](guest/sockets.rs) owns the descriptors and TCP state.
+
+| Handler | Allowed syscalls |
+|---|---|
+| Socket IPC | `read(0)`, `write(1)`, `close(3)`, `socket(41)`, `accept(43)`, `bind(49)`, `listen(50)` |
+| Local thread setup | `arch_prctl(158)` with `ARCH_SET_FS`, `set_tid_address(218)` for the single thread |
+| Guest retirement | `exit(60)`, `exit_group(231)` |
+
+Other syscall numbers return `-ENOSYS`. The proxy checks buffer permissions
+on every private page before copying. A blocked accept or read yields the Linux
+vCPU. An invalid published reply completes the call with `-EIO`. A successful
+read must carry exactly the returned byte count within the requested capacity.
+A peer that never publishes a reply can still leave the process waiting.
+
+Each forwarded syscall takes a VM exit and a mailbox round trip, with copying
+for buffer arguments. The shared-word benchmark measures a different operation.
+End-to-end syscall latency has not been measured.
 
 This ABI supports the statically linked server built here. It has one IPv4
 stream listener bound to wildcard port 8080 and one accepted connection.

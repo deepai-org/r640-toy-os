@@ -109,7 +109,7 @@ fn concurrent_mailbox_preserves_sequence_and_payload() {
     assert!(tx.send(&[1; 12]));
     assert!(!tx.send(&[2; 12]));
     let mut buf = [0; 12];
-    assert_eq!(rx.receive(&mut buf), Some(12));
+    assert_eq!(rx.receive(&mut buf), channel::Received::Message(12));
     assert_eq!(buf, [1; 12]);
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -119,7 +119,7 @@ fn concurrent_mailbox_preserves_sequence_and_payload() {
             }
         });
         for seq in 1..=10_000u32 {
-            while rx.receive(&mut buf).is_none() {}
+            while rx.receive(&mut buf) == channel::Received::Empty {}
             assert_eq!(buf.as_slice(), seq.to_le_bytes().repeat(3));
         }
     });
@@ -156,5 +156,14 @@ fn host_interrupts_are_distinguished_from_guest_faults() {
         (0x8000_0000, 0x8000_0202),
     ] {
         assert_eq!(decode(reason, info), None);
+    }
+}
+
+mod linux;
+mod socket_abi;
+// Host tests run the production syscall dispatcher without entering VMX.
+mod vmx {
+    pub fn linux_fs(_: u64) -> Option<()> {
+        Some(())
     }
 }

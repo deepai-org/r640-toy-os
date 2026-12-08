@@ -112,6 +112,13 @@ impl Page {
         }
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+pub enum Received {
+    Empty,
+    Invalid,
+    Message(usize),
+}
+
 pub struct Endpoint<'a> {
     pub outbound: Direction,
     pub own: &'a Page,
@@ -134,12 +141,12 @@ impl Endpoint<'_> {
         self.own.published.store(previous.wrapping_add(1), Release);
         true
     }
-    pub fn receive(&self, dst: &mut [u8]) -> Option<usize> {
+    pub fn receive(&self, dst: &mut [u8]) -> Received {
         let seen = self.own.acknowledged.load(Relaxed);
         let next = self.peer.published.load(Acquire);
         if next == seen {
             core::hint::spin_loop();
-            return None;
+            return Received::Empty;
         }
         let len = self.peer.length.load(Relaxed) as usize;
         // The peer controls all its page bytes. Validate once before indexing,
@@ -153,7 +160,11 @@ impl Endpoint<'_> {
             }
         }
         self.own.acknowledged.store(next, Release);
-        valid.then_some(len)
+        if valid {
+            Received::Message(len)
+        } else {
+            Received::Invalid
+        }
     }
 }
 
@@ -171,13 +182,14 @@ mod tests {
         let mut dst = [9; 12];
         peer.length.store(u32::MAX, Relaxed);
         peer.published.store(1, Release);
-        assert_eq!(endpoint.receive(&mut dst), None);
+        assert_eq!(endpoint.receive(&mut dst), Received::Invalid);
         assert_eq!(dst, [9; 12]);
+        assert_eq!(endpoint.receive(&mut dst), Received::Empty);
         peer.length.store(12, Relaxed);
         peer.published.store(u32::MAX, Release);
-        assert_eq!(endpoint.receive(&mut dst), None);
+        assert_eq!(endpoint.receive(&mut dst), Received::Invalid);
         peer.published.store(0, Release);
-        assert_eq!(endpoint.receive(&mut dst), Some(12));
+        assert_eq!(endpoint.receive(&mut dst), Received::Message(12));
         assert_eq!(dst, [0; 12]);
     }
     #[test]
