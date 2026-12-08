@@ -27,12 +27,17 @@ control works at CPL3. Intel's secondary PAUSE-loop threshold applies at CPL0.
 The UDP app and native web service park on a CPL3 HLT/RET stub when their
 mailbox is empty. A kernel doorbell after message publication makes the
 receiver runnable. A pending bit preserves a notification arriving just before
-HLT. Linux threads waiting for socket replies arm a per-endpoint flag and
-recheck publication before parking. The kernel rings their doorbell only if
-armed. Futex wake and thread exit release matching waiters, and the boot core
-services timed waits at millisecond resolution. Idle secondary cores with
-MONITOR/MWAIT support sleep on a scheduler notification word. The boot core
-and NIC continue polling for external input.
+HLT. A Linux vCPU polls its reply mailbox for up to 40 µs once per submitted
+RPC when the kernel guest can run concurrently on another core. It holds no
+thread-group lock or translation permit during the spin. If the mailbox is
+still empty, the monitor marks the vCPU parked, arms its endpoint and rechecks
+publication. The kernel publishes its reply before checking that flag. An early
+reply cancels sleep and a late reply clears the parked bit through a doorbell.
+Futex wake and thread exit release matching waiters, and the boot core services
+timed waits at millisecond resolution. Idle secondary cores supporting MWAIT
+monitor the word containing the parked bits used to select runnable vCPUs.
+Clearing a parked bit wakes them with the same store. The boot core and NIC
+continue polling for external input.
 
 Linux clone, futex queues and mailbox state share a per-VM lock. For page
 permission changes the monitor closes Linux VM-entry admission, sends an NMI

@@ -206,6 +206,7 @@ impl Hardware {
 pub struct Cpu {
     pub regs: Registers,
     pub generation: u32,
+    pub spin_reply: Option<usize>,
     quantum: u32,
     vmcs: Table,
     launched: bool,
@@ -216,6 +217,7 @@ impl Cpu {
         Self {
             regs: Registers::new(),
             generation: 0,
+            spin_reply: None,
             quantum: 0,
             vmcs: Table::empty(),
             launched: false,

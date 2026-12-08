@@ -8,6 +8,10 @@ static BASE: AtomicU64 = AtomicU64::new(0);
 static PER_MS: AtomicU64 = AtomicU64::new(0);
 static UNIX_SECONDS: AtomicU64 = AtomicU64::new(0);
 
+pub fn ticks_for_us(us: u64) -> u64 {
+    PER_MS.load(Relaxed).saturating_mul(us) / 1000
+}
+
 pub fn initialize(start: u64, end: u64, epoch: Option<u64>) {
     BASE.store(start, Relaxed);
     UNIX_SECONDS.store(epoch.unwrap_or(0), Relaxed);

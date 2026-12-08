@@ -54,19 +54,12 @@ static RAM: [Ram; 5] = [
     Ram::with_linux_pages(&LINUX_PAGES),
 ];
 // VM memory and device ownership are initialized before a core enters this loop.
-static APP_BELL: super::runqueue::Doorbell = super::runqueue::Doorbell::new();
-static WEB_BELL: super::runqueue::Doorbell = super::runqueue::Doorbell::new();
-static LINUX_BELLS: [super::runqueue::Doorbell; VCPUS] =
-    [const { super::runqueue::Doorbell::new() }; VCPUS];
+use super::runqueue::Doorbells;
+const _: () = assert!(VCPUS <= Doorbells::SLOTS);
+static BELLS: Doorbells = Doorbells::new();
 static CLOCK_SLOTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static TIMED_FUTEXES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static FUTEX_SLEEPERS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-#[repr(align(128))]
-struct WakeLine(core::sync::atomic::AtomicU64);
-static WAKE: WakeLine = WakeLine(core::sync::atomic::AtomicU64::new(0));
-
-fn wake_schedulers() { WAKE.0.fetch_add(1, core::sync::atomic::Ordering::Release); }
-
 fn socket_vcpu(slot: usize) -> usize {
     if slot == channel::THREAD_SLOTS - 1 && (SSH || SQL_RECOVERY_TEST) { 3 }
     else if SQL_RECOVERY_TEST && slot == 2 { 0 }
@@ -84,8 +77,7 @@ fn wake_finished_futex(group: &super::threads::Threads, id: usize) {
     if FUTEX_SLEEPERS.load(Relaxed) & (1 << id) != 0 && !group.futex_waiting(id.saturating_sub(LINUX_ID)) {
         FUTEX_SLEEPERS.fetch_and(!(1 << id), Relaxed);
         TIMED_FUTEXES.fetch_and(!(1 << id), Relaxed);
-        LINUX_BELLS[id].ring();
-        wake_schedulers();
+        BELLS.ring(id);
     }
 }
 
@@ -110,15 +102,11 @@ fn service_timers(ms: u64) {
         group.with(|group| wake_finished_futex(group, id));
     }
     // Also release idle pool cores to reconsider affinity and queue transfers.
-    wake_schedulers();
+    BELLS.tick();
 }
 
-fn bell(id: usize) -> Option<&'static super::runqueue::Doorbell> {
-    match id {
-        0 => Some(&APP_BELL),
-        3 if !SSH => Some(&WEB_BELL),
-        _ => None,
-    }
+fn native_bell(id: usize) -> bool {
+    (id == 0 && ROLES[0] == Role::App) || (id == 3 && ROLES[3] == Role::Web)
 }
 static RUN_QUEUE: super::runqueue::RunQueue = super::runqueue::RunQueue::new((1 << VCPUS) - 1);
 
@@ -132,7 +120,7 @@ fn run_core(
     let can_sleep = core != 0 && core::arch::x86_64::__cpuid_count(1, 0).ecx & (1 << 3) != 0;
     let mut last_tick = 0;
     loop {
-        let before = WAKE.0.load(core::sync::atomic::Ordering::Acquire);
+        let before = BELLS.0.load(core::sync::atomic::Ordering::Acquire);
         if core == 0 {
             if let Some((seconds, nanos)) = crate::ticks::clock(1) {
                 let ms = seconds * 1000 + nanos / 1_000_000;
@@ -141,9 +129,7 @@ fn run_core(
         }
         let live = ((1 << LINUX_ID) - 1)
             | (LIVE_THREADS.load(core::sync::atomic::Ordering::Acquire) << LINUX_ID);
-        let sleeping = LINUX_BELLS.iter().enumerate().fold(
-            usize::from(APP_BELL.parked()) | (usize::from(WEB_BELL.parked()) << 3),
-            |mask, (id, bell)| mask | (usize::from(bell.parked()) << id));
+        let sleeping = Doorbells::sleeping(before);
         // The diagnostic recovery fixture deliberately withholds the writer's
         // reply. Its crash notification must reach the parked writer too.
         let sleeping = if SQL_RECOVERY_TEST && memory::socket_endpoint(3)?.peer.injected_crash.load(core::sync::atomic::Ordering::Acquire) == 1 {
@@ -180,7 +166,7 @@ fn run_core(
                 }
             }
         } else if can_sleep {
-            if crate::cpu::wait_for_store(&WAKE.0, before) && DIAGNOSTIC {
+            if crate::cpu::wait_for_store(&BELLS.0, before) && DIAGNOSTIC {
                 IDLE_RETURNS.fetch_add(1, Relaxed);
             }
         } else {
@@ -331,6 +317,18 @@ fn step(
     let slot = id.saturating_sub(LINUX_ID);
     let shares_core = !crate::smp::enabled() || option_env!("SMP") == Some("pool");
     let changed_vm = shares_core && *previous != Some(role);
+    // Spin at most once per submitted syscall. This queue claim owns the
+    // vCPU, but holds neither the thread-group lock nor a translation permit.
+    if let Some(endpoint) = cpu.spin_reply.take() {
+        if affinity(1) & !(1 << core) != 0 {
+            let mailbox = memory::socket_endpoint(endpoint)?;
+            let start = crate::ticks::read();
+            let budget = crate::ticks::ticks_for_us(40);
+            while !mailbox.unread() && crate::ticks::read().wrapping_sub(start) < budget {
+                core::hint::spin_loop();
+            }
+        }
+    }
     let (reason, ring3) = if role.linux_abi() {
         let _guest = if shell {
             None // The shell VM has a single vCPU.
@@ -347,20 +345,25 @@ fn step(
                 if let Some(endpoint) = g.syscall().waiting_slot() {
                     if g.syscall().needs_clock() { CLOCK_SLOTS.fetch_or(1 << endpoint, core::sync::atomic::Ordering::Release); }
                     let mailbox = memory::socket_endpoint(endpoint)?;
+                    BELLS.park_socket(id);
                     if mailbox.arm_for_reply() {
-                        LINUX_BELLS[id].wait();
-                        if DIAGNOSTIC && LINUX_BELLS[id].parked() { PARKS.fetch_add(1, Relaxed); }
+                        if DIAGNOSTIC { PARKS.fetch_add(1, Relaxed); }
+                    } else {
+                        mailbox.own.waiting_for_reply.store(0, Relaxed);
+                        BELLS.wake_socket(id);
                     }
                 } else if g.futex_waiting(slot) {
                     if g.timed_futex(slot) { TIMED_FUTEXES.fetch_or(1 << id, Relaxed); }
                     FUTEX_SLEEPERS.fetch_or(1 << id, core::sync::atomic::Ordering::Release);
-                    LINUX_BELLS[id].wait();
+                    BELLS.wait(id);
                 }
             } else {
                 let endpoint = g.syscall().endpoint_slot();
                 let mailbox = memory::socket_endpoint(endpoint)?;
                 if mailbox.own.waiting_for_reply.load(Relaxed) != 0 {
                     mailbox.own.waiting_for_reply.store(0, Relaxed);
+                }
+                if CLOCK_SLOTS.load(Relaxed) & (1 << endpoint) != 0 {
                     CLOCK_SLOTS.fetch_and(!(1 << endpoint), Relaxed);
                 }
             }
@@ -452,6 +455,7 @@ fn step(
                     return Some(true);
                 }
                 let alive = group.syscall().call(ram, &mut cpu.regs.gpr)?;
+                cpu.spin_reply = group.syscall().waiting_slot();
                 if !alive {
                     for peer in 0..channel::THREAD_SLOTS {
                         if group.live_mask() & (1 << peer) == 0 { continue; }
@@ -542,12 +546,15 @@ fn step(
     {
         let target = cpu.regs.gpr[2] as usize;
         if let Some(slot) = target.checked_sub(channel::SOCKET_BELL_BASE as usize).filter(|&n| n < channel::THREAD_SLOTS) {
+            let mailbox = memory::socket_endpoint(slot)?;
+            if mailbox.unread() && mailbox.own.waiting_for_reply.swap(0, core::sync::atomic::Ordering::AcqRel) != 0 {
+                BELLS.wake_socket(socket_vcpu(slot));
+            }
+            // Count the guest's actual doorbell VM exits, including a race
+            // where the waiter has already observed the published reply.
             if DIAGNOSTIC { REPLY_BELLS.fetch_add(1, Relaxed); }
-            LINUX_BELLS[socket_vcpu(slot)].ring();
-            wake_schedulers();
-        } else if let Some(bell) = bell(target) {
-            bell.ring();
-            wake_schedulers();
+        } else if native_bell(target) {
+            BELLS.ring(target);
         }
         return vmx::advance();
     }
@@ -555,11 +562,11 @@ fn step(
         && (reason == 12
             || (reason == 0 && vmx::read(fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0b0d))
     {
-        if let Some(bell) = bell(id) {
+        if native_bell(id) {
             let rip = vmx::read(fields::GUEST_RIP)? as usize;
             if RAM[id].code_pair(rip, [0xf4, 0xc3]) {
                 vmx::resume_syscall(rip.checked_add(1)? as u64)?;
-                bell.wait();
+                BELLS.wait(id);
                 return Some(());
             }
         }

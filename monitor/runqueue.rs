@@ -92,43 +92,69 @@ mod tests {
     }
 }
 
-// One notification is sufficient: the receiver always rechecks its mailbox.
-pub struct Doorbell(core::sync::atomic::AtomicU8);
-impl Doorbell {
-    const READY: u8 = 0;
-    const NOTIFIED: u8 = 1;
-    const PARKED: u8 = 2;
+// Idle CPUs monitor this scheduler eligibility word. Low bits mean parked,
+// the next field latches early HLT notifications, and the high field advances
+// when timers or pool migration require a fresh eligibility check.
+#[repr(align(128))]
+pub struct Doorbells(pub core::sync::atomic::AtomicU64);
+impl Doorbells {
+    pub const SLOTS: usize = 16;
+    const MASK: u64 = (1 << Self::SLOTS) - 1;
     pub const fn new() -> Self {
-        Self(core::sync::atomic::AtomicU8::new(Self::READY))
+        Self(core::sync::atomic::AtomicU64::new(0))
     }
-    pub fn ring(&self) {
-        self.0.store(Self::NOTIFIED, Ordering::Release);
+    pub fn sleeping(snapshot: u64) -> usize {
+        (snapshot & Self::MASK) as usize
     }
-    pub fn parked(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::PARKED
+    pub fn tick(&self) {
+        self.0.fetch_add(1 << (2 * Self::SLOTS), Ordering::Release);
     }
-    pub fn wait(&self) {
-        // A ring between the empty mailbox read and HLT is consumed here.
-        self.0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| {
-                Some(if s == Self::NOTIFIED {
-                    Self::READY
+    pub fn ring(&self, id: usize) {
+        let bit = 1u64 << id;
+        let _ = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some((v & !bit) | (bit << Self::SLOTS))
+            });
+    }
+    pub fn wait(&self, id: usize) {
+        let bit = 1u64 << id;
+        let notified = bit << Self::SLOTS;
+        let _ = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some(if v & notified != 0 {
+                    v & !notified
                 } else {
-                    Self::PARKED
+                    v | bit
                 })
-            })
-            .ok();
+            });
+    }
+    // Socket completion is level-triggered: an early publication remains
+    // readable. The arm/recheck protocol does not require a sticky ring.
+    pub fn park_socket(&self, id: usize) {
+        self.0.fetch_or(1 << id, Ordering::AcqRel);
+    }
+    pub fn wake_socket(&self, id: usize) -> bool {
+        let bit = 1 << id;
+        self.0.fetch_and(!bit, Ordering::AcqRel) & bit != 0
     }
 }
 #[cfg(test)]
 #[test]
-fn doorbell_handles_both_orders_of_ring_and_halt() {
-    let bell = Doorbell::new();
-    bell.ring();
-    bell.wait();
-    assert!(!bell.parked());
-    bell.wait();
-    assert!(bell.parked());
-    bell.ring();
-    assert!(!bell.parked());
+fn independent_parked_slots_and_early_notifications() {
+    let bells = Doorbells::new();
+    bells.ring(1);
+    bells.wait(1);
+    bells.wait(2);
+    bells.park_socket(4);
+    bells.tick();
+    assert_eq!(
+        Doorbells::sleeping(bells.0.load(Ordering::Acquire)),
+        0b10100
+    );
+    assert!(bells.wake_socket(4));
+    assert!(!bells.wake_socket(4));
+    bells.ring(2);
+    assert_eq!(Doorbells::sleeping(bells.0.load(Ordering::Acquire)), 0);
 }
