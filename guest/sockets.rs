@@ -309,8 +309,13 @@ impl Sockets {
                 2
             }
             PRLIMIT64 => {
-                self.reply[8..16].copy_from_slice(&(512u64 * 1024).to_le_bytes());
-                self.reply[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+                let (soft, hard) = if b == 7 {
+                    (48u64, 48u64)
+                } else {
+                    (512 * 1024, u64::MAX)
+                };
+                self.reply[8..16].copy_from_slice(&soft.to_le_bytes());
+                self.reply[16..24].copy_from_slice(&hard.to_le_bytes());
                 copied = 16;
                 0
             }
@@ -335,6 +340,36 @@ impl Sockets {
                     _ => -22,
                 }
             }
+            UNAME => {
+                self.reply[8..8 + UTS_BYTES].fill(0);
+                for (slot, value) in self.reply[8..8 + UTS_BYTES].chunks_exact_mut(65).zip([
+                    b"Linux".as_slice(),
+                    b"toy",
+                    b"5.10.0",
+                    b"toy ABI",
+                    b"x86_64",
+                    b"",
+                ]) {
+                    slot[..value.len()].copy_from_slice(value);
+                }
+                copied = UTS_BYTES;
+                0
+            }
+            MKDIR => crate::files::Files::mkdir(body),
+            PREAD => match self
+                .files
+                .pread(fd, b, &mut self.reply[8..8 + (c as usize).min(LIMIT)])
+            {
+                Ok(n) => {
+                    copied = n;
+                    n as i64
+                }
+                Err(e) => e,
+            },
+            PWRITE if c == body.len() as u64 => self
+                .files
+                .pwrite(fd, b, body)
+                .map_or_else(|e| e, |n| n as i64),
             READLINK => crate::files::Files::readlink(body),
             LSEEK => self.files.seek(fd, b as i64, c),
             OPENAT => self.files.open(fd, body, c),
@@ -375,7 +410,11 @@ impl Sockets {
                 }
                 body.len() as i64
             }
-            SOCKET if fd != 2 || b & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 1 || c != 0 => -97,
+            SOCKET
+                if fd != 2 || b & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 1 || !matches!(c, 0 | 6) =>
+            {
+                -97
+            }
             SOCKET if self.listener != Listener::Closed => -24,
             SOCKET => {
                 self.listener = Listener::Created;
@@ -394,7 +433,7 @@ impl Sockets {
                 self.listener = Listener::Bound;
                 0
             }
-            LISTEN if self.listener != Listener::Bound => -22,
+            LISTEN if !matches!(self.listener, Listener::Bound | Listener::Listening) => -22,
             LISTEN => {
                 self.listener = Listener::Listening;
                 0
@@ -450,7 +489,8 @@ impl Sockets {
                 if self.streams[index].tcp.readable() {
                     0
                 } else {
-                    return self.wait_or_again(self.streams[index].nonblocking || b == MSG_DONTWAIT);
+                    return self
+                        .wait_or_again(self.streams[index].nonblocking || b == MSG_DONTWAIT);
                 }
             }
             CLOSE => {

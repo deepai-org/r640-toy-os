@@ -12,8 +12,18 @@ const CLOCK_GETTIME: u64 = 228;
 // Every argument form of a listed call must preserve guest mappings and JIT
 // state. Copy validation and reply delivery both run under the Linux VM lock.
 pub fn can_run_with_peers(nr: u64) -> bool {
-    matches!(nr, READ | WRITE | WRITEV | SENDTO | RECVFROM | POLL | EPOLL_CTL
-        | EPOLL_PWAIT | EPOLL_CREATE1 | CLOCK_GETTIME)
+    matches!(
+        nr,
+        READ | WRITE
+            | WRITEV
+            | SENDTO
+            | RECVFROM
+            | POLL
+            | EPOLL_CTL
+            | EPOLL_PWAIT
+            | EPOLL_CREATE1
+            | CLOCK_GETTIME
+    )
 }
 
 // A single baseline x86-64 CPU. Guest state switching preserves x87 and SSE.
@@ -207,7 +217,7 @@ impl Process {
         // Normalize older x86-64 pathname syscalls used by static musl.
         let (nr, a, b, c, stat_flags) = match nr {
             2 => (OPENAT, -100i64 as u64, a, b, 0),
-            READLINK => (READLINK, 0, a, 0, 0),
+            READLINK | MKDIR => (nr, 0, a, 0, 0),
             4 => (NEWFSTATAT, -100i64 as u64, a, b, 0),
             _ => (nr, a, b, c, gpr[9]),
         };
@@ -302,12 +312,12 @@ impl Process {
                     None
                 }
             }
-            PRLIMIT64 if a == 0 && b == 3 && c == 0 => {
+            PRLIMIT64 if a == 0 && matches!(b, 3 | 7) && c == 0 => {
                 let dst = gpr[9] as usize;
                 if !ram.user_range(dst, 16, true) {
                     Some(14)
                 } else {
-                    args = [nr, 0, 0, 0];
+                    args = [nr, 0, b, 0];
                     expected = Reply::Fixed { dst, len: 16 };
                     None
                 }
@@ -398,8 +408,17 @@ impl Process {
                 };
                 None
             }
+            UNAME if !ram.user_range(a as usize, UTS_BYTES, true) => Some(14),
+            UNAME => {
+                args = [nr, 0, 0, 0];
+                expected = Reply::Fixed {
+                    dst: a as usize,
+                    len: UTS_BYTES,
+                };
+                None
+            }
             LSEEK => None,
-            OPENAT | NEWFSTATAT | READLINK => {
+            OPENAT | NEWFSTATAT | READLINK | MKDIR => {
                 if nr == NEWFSTATAT && !ram.user_range(c as usize, STAT_BYTES, true) {
                     Some(14)
                 } else {
@@ -576,20 +595,24 @@ impl Process {
                 }
             }
             BIND if c != 16 => Some(22),
-            BIND | READ | WRITE | GETDENTS64 => {
+            BIND | READ | WRITE | PREAD | PWRITE | GETDENTS64 => {
                 let count = usize::try_from(c.min(LIMIT as u64)).ok()?;
-                if !ram.user_range(b as usize, count, matches!(nr, READ | GETDENTS64)) {
+                if !ram.user_range(b as usize, count, matches!(nr, READ | PREAD | GETDENTS64)) {
                     Some(14)
                 } else {
-                    args[2] = if gpr[0] == RECVFROM { gpr[9] } else { 0 };
+                    args[2] = if matches!(gpr[0], RECVFROM | PREAD | PWRITE) {
+                        gpr[9]
+                    } else {
+                        0
+                    };
                     args[3] = count as u64; // never forward a guest address
-                    if matches!(nr, READ | GETDENTS64) {
+                    if matches!(nr, READ | PREAD | GETDENTS64) {
                         expected = Reply::Read {
                             dst: b as usize,
                             capacity: count,
                         };
                     } else {
-                        if nr == WRITE {
+                        if matches!(nr, WRITE | PWRITE) {
                             expected = Reply::Write { capacity: count };
                         }
                         if count != 0 {
@@ -627,7 +650,11 @@ mod tests {
     fn only_reviewed_syscalls_can_run_with_peers() {
         let allowed = [0, 1, 7, 20, 44, 45, 228, 233, 281, 291];
         for nr in (0..=1024).chain([1 << 30, 1 << 32, u64::MAX]) {
-            assert_eq!(can_run_with_peers(nr), allowed.contains(&nr), "syscall {nr}");
+            assert_eq!(
+                can_run_with_peers(nr),
+                allowed.contains(&nr),
+                "syscall {nr}"
+            );
         }
     }
 
@@ -729,8 +756,8 @@ mod tests {
             let received = kernel.receive(&mut wire);
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
-                0 | 1 | 3 | 8 | 20 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 72 | 79 | 217 | 288
-                | 290 | 291 => {
+                0 | 1 | 3 | 8 | 17 | 18 | 20 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 72 | 79 | 217
+                | 288 | 290 | 291 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
                         received,
@@ -762,7 +789,7 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 51 | 89 | 228 | 257 | 262 | 293 => {
+                        2 | 4 | 5 | 51 | 63 | 83 | 89 | 228 | 257 | 262 | 293 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
                         16 => assert!(alive && regs[0] as i64 == -25),

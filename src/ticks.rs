@@ -20,7 +20,7 @@ pub fn clock(id: u64) -> Option<(u64, u64)> {
         .checked_div(PER_MS.load(Relaxed))?;
     let base = match id {
         0 if UNIX_SECONDS.load(Relaxed) != 0 => UNIX_SECONDS.load(Relaxed),
-        1 => 0,
+        1 | 6 => 0,
         _ => return None,
     };
     Some((base + ms / 1000, (ms % 1000) * 1_000_000))

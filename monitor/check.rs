@@ -129,7 +129,12 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             } else {
                 ENTRY
             };
-            assert_eq!(ept.permissions(base), if memory::NODE { 5 } else { 1 }); // read-only ELF and program headers
+            // These published binaries place their ELF headers in the RX text segment.
+            let header_permissions = match env!("LINUX_EXECUTABLE") {
+                "node" | "bash" | "dropbearmulti" => 5,
+                _ => 1,
+            };
+            assert_eq!(ept.permissions(base), header_permissions);
             assert!(!RAM[i].user_range(base, 1, true));
             assert!(!RAM[i].user_range(0x1000, 1, false));
             assert!(!RAM[i].user_range(usize::MAX, 2, false));

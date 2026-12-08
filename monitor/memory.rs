@@ -19,6 +19,8 @@ const LIBRARY_BYTES: usize = include_bytes!(env!("PYTHON_ZIP")).len();
 pub const NODE: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node");
 pub const LINUX_END: usize = if NODE {
     128 << 20
+} else if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server") {
+    64 << 20
 } else if LIBRARY_BYTES == 0 {
     32 << 20
 } else {
@@ -628,6 +630,18 @@ impl Ept {
             }
             // Linux process entry: argc, argv, envp, then (tag,value) auxv pairs.
             let args: &[&[u8]] = match option_env!("LINUX_EXECUTABLE") {
+                Some("nginx") => &[b"/nginx", b"-p", b"/", b"-e", b"stderr", b"-c", b"/nginx.conf"],
+                Some("redis-server") => &[
+                    b"/redis-server", b"--port", b"8080", b"--bind", env!("LINUX_BIND").as_bytes(),
+                    b"--save", b"", b"--appendonly", b"no", b"--maxclients", b"2",
+                    b"--maxmemory", b"8mb",
+                ],
+                Some("bash") => &[b"/bin/bash", b"--noprofile", b"--norc", b"-c",
+                    br#"for n in 6 7; do ((sum+=n)); done; printf 'bash %s sum=%d\n' "$BASH_VERSION" "$sum""#],
+                Some("sqlite3") => &[
+                    b"/sqlite3", b"-batch", b":memory:",
+                    b"CREATE TABLE t(x); INSERT INTO t VALUES(6),(7); BEGIN; INSERT INTO t VALUES(100); ROLLBACK; SELECT min(x)*max(x) FROM t;",
+                ],
                 Some("node") => &[
                     b"/node",
                     if option_env!("LINUX_DIAGNOSTIC") == Some("1") {

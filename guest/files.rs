@@ -16,6 +16,8 @@ enum Node {
     Hello,
     Library,
     Executable,
+    NginxConfig,
+    Pid,
     Lib,
 }
 impl Node {
@@ -26,6 +28,10 @@ impl Node {
             b"/lib" | b"/lib/" if !LIBRARY.is_empty() => Some(Self::Lib),
             b"/lib/python312.zip" if !LIBRARY.is_empty() => Some(Self::Library),
             b"/node" if option_env!("LINUX_EXECUTABLE") == Some("node") => Some(Self::Executable),
+            b"/nginx.conf" if option_env!("LINUX_EXECUTABLE") == Some("nginx") => {
+                Some(Self::NginxConfig)
+            }
+            b"/nginx.pid" if option_env!("LINUX_EXECUTABLE") == Some("nginx") => Some(Self::Pid),
             b"/www/hello.txt" => Some(Self::Hello),
             _ => None,
         }
@@ -33,6 +39,8 @@ impl Node {
     fn inode(self) -> u64 {
         match self {
             Self::Executable => 10,
+            Self::NginxConfig => 11,
+            Self::Pid => 12,
             Self::Root => 1,
             Self::Www => 2,
             Self::Hello => 3,
@@ -43,12 +51,15 @@ impl Node {
     fn contents(self) -> Option<&'static [u8]> {
         match self {
             Self::Hello => Some(HELLO),
+            Self::NginxConfig => Some(include_bytes!("../linux/cloud/nginx.conf")),
             Self::Library => Some(&LIBRARY),
             _ => None,
         }
     }
     fn mode(self) -> u32 {
-        if self == Self::Executable {
+        if self == Self::Pid {
+            0o100600
+        } else if self == Self::Executable {
             0o100555
         } else if self.contents().is_some() {
             0o100444
@@ -62,13 +73,20 @@ struct Open {
     node: Node,
     pos: usize,
     cloexec: bool,
+    writable: bool,
 }
 pub struct Files {
     handles: [Option<Open>; 4],
+    pid: [u8; 32],
+    pid_len: usize,
 }
 impl Files {
     pub fn new() -> Self {
-        Self { handles: [None; 4] }
+        Self {
+            handles: [None; 4],
+            pid: [0; 32],
+            pid_len: 0,
+        }
     }
     fn index(fd: u64) -> usize {
         fd.wrapping_sub(FILE_FD) as usize
@@ -81,7 +99,12 @@ impl Files {
             return -2;
         };
         // Linux O_NONBLOCK, O_LARGEFILE, O_DIRECTORY, O_CLOEXEC.
-        if flags & !(0x800 | 0x8000 | 0x10000 | 0x80000) != 0 {
+        let writable = if node == Node::Pid {
+            2 | 0x40 | 0x200
+        } else {
+            0
+        };
+        if flags & !(writable | 0x800 | 0x8000 | 0x10000 | 0x80000) != 0 {
             return -30;
         }
         if flags & 0x10000 != 0 && node.mode() & 0o170000 != 0o040000 {
@@ -90,8 +113,13 @@ impl Files {
         let Some(i) = self.handles.iter().position(Option::is_none) else {
             return -24;
         };
+        if node == Node::Pid && flags & 0x200 != 0 {
+            self.pid_len = 0;
+            self.pid.fill(0);
+        }
         self.handles[i] = Some(Open {
             node,
+            writable: flags & 3 == 2,
             pos: 0,
             cloexec: flags & 0x80000 != 0,
         });
@@ -131,6 +159,42 @@ impl Files {
         out[..n].copy_from_slice(&rest[..n]);
         h.pos += n;
         Ok(n)
+    }
+    pub fn pread(&mut self, fd: u64, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
+        let node = self.handle(fd)?.node;
+        if offset > i64::MAX as u64 {
+            return Err(-22);
+        }
+        let bytes = if node == Node::Pid {
+            &self.pid[..self.pid_len]
+        } else {
+            node.contents().ok_or(-22)?
+        };
+        let rest = bytes.get(offset as usize..).unwrap_or_default();
+        let n = out.len().min(rest.len());
+        out[..n].copy_from_slice(&rest[..n]);
+        Ok(n)
+    }
+    pub fn pwrite(&mut self, fd: u64, offset: u64, data: &[u8]) -> Result<usize, i64> {
+        let h = self.handle(fd)?;
+        if h.node != Node::Pid || !h.writable {
+            return Err(-9);
+        }
+        let start = offset as usize;
+        let end = start.checked_add(data.len()).ok_or(-27)?;
+        self.pid
+            .get_mut(start..end)
+            .ok_or(-27)?
+            .copy_from_slice(data);
+        self.pid_len = self.pid_len.max(end);
+        Ok(data.len())
+    }
+    pub fn mkdir(path: &[u8]) -> i64 {
+        if Node::lookup(path).is_some() {
+            -17
+        } else {
+            -30
+        }
     }
     pub fn readlink(path: &[u8]) -> i64 {
         // This filesystem has no symlinks. The loader supplies /python as argv[0].
@@ -186,7 +250,9 @@ impl Files {
                 (Node::Root, b".."),
                 (Node::Hello, b"hello.txt"),
             ],
-            Node::Hello | Node::Library | Node::Executable => return Err(-20),
+            Node::NginxConfig | Node::Pid | Node::Hello | Node::Library | Node::Executable => {
+                return Err(-20)
+            }
         };
         let mut used = 0;
         for &(node, name) in &children[h.pos..] {
