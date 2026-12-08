@@ -34,11 +34,18 @@ pub fn run() -> ! {
                 if let Some(n) = crate::net::reply(&mut frame[..data.len()], mac, &mut udp) {
                     if udp && n >= UDP_DATA + PREFIX_BYTES {
                         #[cfg(linux_diagnostic)]
-                        if n == UDP_DATA + 64 && frame[UDP_DATA..n].starts_with(b"linux-fault-v01")
+                        if n == UDP_DATA + 64
+                            && (frame[UDP_DATA..n].starts_with(b"linux-fault-v01")
+                                || frame[UDP_DATA..n].starts_with(b"linux-threads-v1"))
                         {
+                            let start = if frame[UDP_DATA..n].starts_with(b"linux-threads-v1") {
+                                96
+                            } else {
+                                32
+                            };
                             for (dst, byte) in frame[UDP_DATA..n]
                                 .iter_mut()
-                                .zip(&crate::link::LINUX_REPORT[32..])
+                                .zip(&crate::link::LINUX_REPORT[start..])
                             {
                                 *dst = byte.load(core::sync::atomic::Ordering::Relaxed);
                             }

@@ -88,6 +88,9 @@ impl Threads {
         }
         Some(false)
     }
+    pub fn diagnostic_slot(&self) -> usize {
+        self.active
+    }
     fn wake(&mut self, addr: usize, max: u32, bits: u32) -> u64 {
         let mut woke = 0;
         for t in &mut self.slots {

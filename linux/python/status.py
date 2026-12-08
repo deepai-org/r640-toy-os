@@ -5,6 +5,8 @@ import struct
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("address")
+parser.add_argument("--threads", action="store_true", help="show last syscall in each thread slot")
+parser.add_argument("--files", action="store_true", help="show the last open and stat calls")
 args = parser.parse_args()
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
     client.settimeout(3)
@@ -24,6 +26,17 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
             print(f"last fault at guest RIP {rip:#x}, interruption info {interrupt:#x}")
     except socket.timeout:
         pass
+    if args.files:
+        client.send(b"last-file".ljust(128, b"\0"))
+        for name, (fd, flags, result, path) in zip(
+            ("openat", "newfstatat"), struct.iter_unpack("<QQq40s", client.recv(129))
+        ):
+            print(name, fd, hex(flags), path.rstrip(b"\0"), result)
+    if args.threads:
+        client.send(b"linux-threads-v1".ljust(64, b"\0"))
+        sample = client.recv(65)
+        for i, (number, result) in enumerate(struct.iter_unpack("<Qq", sample)):
+            print(f"slot {i}: syscall {number}, dispatcher register {result}")
     for stream in (b"stdout", b"stderr"):
         client.send(stream.ljust(256, b"\0"))
         try:

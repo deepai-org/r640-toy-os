@@ -335,3 +335,23 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
     RAM.read(sp as usize - 16, &mut tid);
     assert_eq!(tid, [0; 4]);
 }
+
+#[test]
+fn directory_records_fit_entirely_and_eof_is_stable() {
+    let mut files = files::Files::new();
+    let fd = files.open((-100i64) as u64, b"/www", 0x10000) as u64;
+    let mut buf = [0; 128];
+    assert_eq!(files.entries(fd, &mut buf[..8]), Err(-22));
+    let n = files.entries(fd, &mut buf).unwrap();
+    let mut names = Vec::new();
+    let mut pos = 0;
+    while pos < n {
+        let size = u16::from_ne_bytes(buf[pos + 16..pos + 18].try_into().unwrap()) as usize;
+        assert!(size >= 24 && size % 8 == 0 && pos + size <= n);
+        names.push(buf[pos + 19..pos + size].split(|&c| c == 0).next().unwrap());
+        pos += size;
+    }
+    assert_eq!(names, [b".".as_slice(), b"..", b"hello.txt"]);
+    assert_eq!(files.entries(fd, &mut buf), Ok(0));
+    assert_eq!(files.read(fd, &mut buf), Err(-21));
+}

@@ -245,7 +245,8 @@ impl Process {
                 gpr[0] = 0;
                 return Some(true);
             } // F_GETFD on stdio
-            72 => Some(22),
+            FCNTL if matches!(b, 1 | 2) && a > 2 => None,
+            FCNTL => Some(22),
             12 => {
                 gpr[0] = ram.program_break(a as usize) as u64;
                 return Some(true);
@@ -400,7 +401,7 @@ impl Process {
             SOCKET | LISTEN | CLOSE => None,
             ACCEPT4 if !matches!(gpr[9], 0 | SOCK_CLOEXEC) => Some(22),
             ACCEPT | ACCEPT4 if b == 0 => {
-                args = [ACCEPT, a, 0, 0];
+                args = [ACCEPT, a, 0, if nr == ACCEPT4 { gpr[9] } else { 0 }];
                 None
             }
             ACCEPT | ACCEPT4 | GETSOCKNAME => {
@@ -418,20 +419,25 @@ impl Process {
                             len: c as usize,
                             capacity,
                         };
-                        args = [if nr == ACCEPT4 { ACCEPT } else { nr }, a, 1, 0];
+                        args = [
+                            if nr == ACCEPT4 { ACCEPT } else { nr },
+                            a,
+                            1,
+                            if nr == ACCEPT4 { gpr[9] } else { 0 },
+                        ];
                         None
                     }
                 }
             }
             BIND if c != 16 => Some(22),
-            BIND | READ | WRITE => {
+            BIND | READ | WRITE | GETDENTS64 => {
                 let count = usize::try_from(c.min(LIMIT as u64)).ok()?;
-                if !ram.user_range(b as usize, count, nr == READ) {
+                if !ram.user_range(b as usize, count, matches!(nr, READ | GETDENTS64)) {
                     Some(14)
                 } else {
                     args[2] = 0;
                     args[3] = count as u64; // never forward a guest address
-                    if nr == READ {
+                    if matches!(nr, READ | GETDENTS64) {
                         expected = Reply::Read {
                             dst: b as usize,
                             capacity: count,
@@ -570,7 +576,7 @@ mod tests {
             let received = kernel.receive(&mut wire);
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
-                0 | 1 | 3 | 41 | 43 | 44 | 45 | 49 | 50 | 288 => {
+                0 | 1 | 3 | 41 | 43 | 44 | 45 | 49 | 50 | 217 | 288 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
                         received,

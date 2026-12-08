@@ -143,6 +143,9 @@ fn step(cpu: &mut vmx::Cpu, role: Role, device: Option<&mut nic::Device>) -> Opt
             }
             if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
                 let report = channel::TEST_REPORT;
+                let trace = report + 96 + cpu.threads.diagnostic_slot() * 16;
+                RAM[1].write(trace, &nr.to_le_bytes());
+                RAM[1].write(trace + 8, &cpu.regs.gpr[0].to_le_bytes());
                 if cpu.regs.gpr[0] == (-38i64) as u64 {
                     let mut seen = [0];
                     RAM[1].read(report, &mut seen);

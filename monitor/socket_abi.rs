@@ -5,6 +5,7 @@
 pub const READ: u64 = 0;
 pub const WRITE: u64 = 1;
 pub const CLOSE: u64 = 3;
+pub const FCNTL: u64 = 72;
 pub const POLL: u64 = 7;
 pub const SETSOCKOPT: u64 = 54;
 pub const SOCKET: u64 = 41;
@@ -17,6 +18,7 @@ pub const SOCK_CLOEXEC: u64 = 0x80000;
 pub const SOCKADDR_BYTES: usize = 16;
 pub const BIND: u64 = 49;
 pub const LISTEN: u64 = 50;
+pub const GETDENTS64: u64 = 217;
 pub const OPENAT: u64 = 257;
 pub const NEWFSTATAT: u64 = 262;
 pub const STAT_BYTES: usize = 144;

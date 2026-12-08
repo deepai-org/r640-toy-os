@@ -78,3 +78,9 @@ The Python socket stage passed the root, fresh per-request echo, split-header,
 A separate static pthread probe exited zero on the same R640 under the toy OS.
 It created two worker threads, checked independent TLS, synchronized through
 a mutex and condition variable, and joined both threads.
+
+The single-threaded standard-library handler passed on DV768M2 from the LAN
+and WireGuard. Both clients fetched the exact 35 bytes of `/www/hello.txt`
+and received HTTP 404 for a missing file. CPython checks the close-on-exec
+descriptor flag on its first file open. On the R640, stat succeeded while
+open raised EINVAL until the guest implemented that descriptor operation.

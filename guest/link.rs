@@ -39,8 +39,8 @@ pub static FAULT_REPORT: core::sync::atomic::AtomicU8 = core::sync::atomic::Atom
 #[cfg(all(role = "kernel", linux_diagnostic))]
 #[link_section = ".ipc.report"]
 #[no_mangle]
-pub static LINUX_REPORT: [core::sync::atomic::AtomicU8; 96] =
-    [const { core::sync::atomic::AtomicU8::new(0) }; 96];
+pub static LINUX_REPORT: [core::sync::atomic::AtomicU8; 160] =
+    [const { core::sync::atomic::AtomicU8::new(0) }; 160];
 
 pub struct Link {
     endpoint: Endpoint<'static>,

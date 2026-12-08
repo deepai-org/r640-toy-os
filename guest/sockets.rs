@@ -11,8 +11,11 @@ pub struct Sockets {
     console: [[u8; 256]; 2],
     #[cfg(linux_diagnostic)]
     console_len: [usize; 2],
+    #[cfg(linux_diagnostic)]
+    last_file: [u8; 128],
     files: crate::files::Files,
     listener: Listener,
+    listener_cloexec: bool,
     streams: [Stream; 2],
     link: Link,
     call: [u8; HEADER + LIMIT],
@@ -22,6 +25,7 @@ pub struct Sockets {
 }
 struct Stream {
     client: Option<u64>,
+    cloexec: bool,
     tcp: Server,
     output: [u8; crate::link::channel::WEB_LIMIT],
     written: usize,
@@ -42,10 +46,14 @@ impl Sockets {
             console: [[0; 256]; 2],
             #[cfg(linux_diagnostic)]
             console_len: [0; 2],
+            #[cfg(linux_diagnostic)]
+            last_file: [0; 128],
             files: crate::files::Files::new(),
             listener: Listener::Closed,
+            listener_cloexec: false,
             streams: core::array::from_fn(|_| Stream {
                 client: None,
+                cloexec: false,
                 tcp: Server::new(8080),
                 output: [0; crate::link::channel::WEB_LIMIT],
                 written: 0,
@@ -59,6 +67,10 @@ impl Sockets {
     }
     #[cfg(linux_diagnostic)]
     pub fn console(&self, request: &mut [u8]) -> bool {
+        if request.len() == 128 && request.starts_with(b"last-file") {
+            request.copy_from_slice(&self.last_file);
+            return true;
+        }
         if request.len() != 256 {
             return false;
         }
@@ -132,6 +144,39 @@ impl Sockets {
                 0
             } // SO_REUSEADDR on the sole listener
             SETSOCKOPT => -9,
+            GETDENTS64 => {
+                match self
+                    .files
+                    .entries(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)])
+                {
+                    Ok(n) => {
+                        copied = n;
+                        n as i64
+                    }
+                    Err(e) => e,
+                }
+            }
+            FCNTL => {
+                let flag = if fd >= crate::files::FILE_FD {
+                    self.files.cloexec(fd)
+                } else if fd == LISTENER && self.listener != Listener::Closed {
+                    Some(&mut self.listener_cloexec)
+                } else {
+                    self.streams
+                        .get_mut(index)
+                        .filter(|s| s.client.is_some())
+                        .map(|s| &mut s.cloexec)
+                };
+                match (flag, b) {
+                    (Some(flag), 1) => i64::from(*flag),
+                    (Some(flag), 2) => {
+                        *flag = c & 1 != 0;
+                        0
+                    }
+                    (None, _) => -9,
+                    _ => -22,
+                }
+            }
             OPENAT => self.files.open(fd, body, c),
             NEWFSTATAT => {
                 let ret = self
@@ -174,6 +219,7 @@ impl Sockets {
             SOCKET if self.listener != Listener::Closed => -24,
             SOCKET => {
                 self.listener = Listener::Created;
+                self.listener_cloexec = b & SOCK_CLOEXEC != 0;
                 LISTENER as i64
             }
             BIND | LISTEN | ACCEPT if fd != LISTENER || self.listener == Listener::Closed => -9,
@@ -199,6 +245,7 @@ impl Sockets {
                 };
                 let stream = &mut self.streams[i];
                 stream.client = stream.tcp.stream_id();
+                stream.cloexec = c & SOCK_CLOEXEC != 0;
                 stream.written = 0;
                 if b == 1 {
                     copied = SOCKADDR_BYTES;
@@ -261,6 +308,17 @@ impl Sockets {
             }
             _ => -38,
         };
+        #[cfg(linux_diagnostic)]
+        if matches!(nr, OPENAT | NEWFSTATAT) {
+            let base = if nr == OPENAT { 0 } else { 64 };
+            let row = &mut self.last_file[base..base + 64];
+            row.fill(0);
+            for (dst, arg) in row[..24].chunks_exact_mut(8).zip([fd, c, result as u64]) {
+                dst.copy_from_slice(&arg.to_le_bytes());
+            }
+            let n = body.len().min(40);
+            row[24..24 + n].copy_from_slice(&body[..n]);
+        }
         self.reply[..8].copy_from_slice(&result.to_le_bytes());
         self.reply_len = 8 + copied;
         self.call_len = 0;
