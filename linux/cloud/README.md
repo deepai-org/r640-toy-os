@@ -161,3 +161,8 @@ The checker matched the HTTP header and all 131,072 plaintext bytes and the
 client exited 0. A second client boot used the same CA and the name
 `wrong.test`. It reported OpenSSL verification error 62 (hostname mismatch),
 wrote zero bytes to stdout and exited 1.
+
+The two-worker image passed the same test on DV768M2 with 4,096 bytes queued
+and 524,288 bytes verified. Memcached itself reported `STAT threads 2` over
+the second connection while the first was paused. Pass `--workers 1` or
+`--workers 2` to the checker to enforce the expected runtime setting.

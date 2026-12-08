@@ -9,6 +9,7 @@ import time
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("host")
 parser.add_argument("--port", type=int, default=8080)
+parser.add_argument("--workers", type=int, choices=(1, 2), help="expected memcached worker count")
 args = parser.parse_args()
 address = (args.host, args.port)
 value = bytes(range(256)) * 128
@@ -50,6 +51,20 @@ with socket.socket() as slow:
         with socket.create_connection(address, timeout=10) as fast, fast.makefile("rb") as other:
             fast.sendall(b"set small 0 0 3\r\nxyz\r\nget small\r\n")
             expect(other, b"STORED\r\nVALUE small 0 3\r\nxyz\r\nEND\r\n")
+            fast.sendall(b"stats\r\n")
+            workers = None
+            for _ in range(256):
+                line = other.readline(1024)
+                if line == b"END\r\n":
+                    break
+                if not line.startswith(b"STAT ") or not line.endswith(b"\r\n"):
+                    raise RuntimeError(f"invalid stats response: {line[:80]!r}")
+                if line.startswith(b"STAT threads "):
+                    workers = int(line.split()[2])
+            else:
+                raise RuntimeError("unterminated stats response")
+            if workers is None or (args.workers is not None and args.workers != workers):
+                raise RuntimeError(f"unexpected memcached worker count: {workers}")
         for _ in range(copies):
             expect(replies, b"VALUE large 0 32768\r\n" + value + b"\r\nEND\r\n")
-print(f"{previous} bytes queued on paused client; second client completed before first resumed; verified {copies * len(value)} bytes")
+print(f"{workers} workers; {previous} bytes queued on paused client; second client completed before first resumed; verified {copies * len(value)} bytes")
