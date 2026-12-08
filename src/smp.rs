@@ -136,7 +136,7 @@ enum Apic {
     Local(crate::mmio::Mmio),
 }
 fn apic() -> Option<Apic> {
-    let config = crate::cpu::msr(0x1b);
+    let config = crate::cpu::msr(crate::cpu::MsrRead::ApicBase);
     if config & (1 << 11) == 0 {
         return None;
     }
@@ -221,17 +221,21 @@ pub fn ready(index: usize) {
 // in-service bit and takes no EOI. Only dismiss the highest in-service vector.
 pub fn finish_interrupt(vector: u8) -> Option<()> {
     let apic = apic()?;
-    let read = |offset: usize| match &apic {
-        Apic::X2 => Some(crate::cpu::msr(0x800 + (offset / 16) as u32) as u32),
+    use crate::cpu::MsrRead::*;
+    const ISR: [crate::cpu::MsrRead; 8] = [
+        X2Isr0, X2Isr1, X2Isr2, X2Isr3, X2Isr4, X2Isr5, X2Isr6, X2Isr7,
+    ];
+    let read = |offset: usize, register| match &apic {
+        Apic::X2 => Some(crate::cpu::msr(register) as u32),
         Apic::Local(regs) => regs.r32(offset),
     };
-    for group in (0..8).rev() {
-        let bits = read(0x100 + group * 16)?;
+    for (group, register) in ISR.into_iter().enumerate().rev() {
+        let bits = read(0x100 + group * 16, register)?;
         if bits == 0 {
             continue;
         }
         if 32 * group + 31 - bits.leading_zeros() as usize != usize::from(vector) {
-            return (vector == read(0xf0)? as u8).then_some(());
+            return (vector == read(0xf0, X2SpuriousVector)? as u8).then_some(());
         }
         match apic {
             Apic::X2 => crate::cpu::write_msr(crate::cpu::MsrWrite::Eoi),
@@ -239,5 +243,5 @@ pub fn finish_interrupt(vector: u8) -> Option<()> {
         }
         return Some(());
     }
-    (vector == read(0xf0)? as u8).then_some(())
+    (vector == read(0xf0, X2SpuriousVector)? as u8).then_some(())
 }

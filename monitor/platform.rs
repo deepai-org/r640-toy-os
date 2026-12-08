@@ -318,6 +318,9 @@ fn check_reserved_regions(dmar: &[u8], unit: u64) -> Option<()> {
 }
 
 pub fn remapping_registers() -> Option<crate::mmio::Mmio> {
+    // Only fixed registers in the first page are used. Before using fault
+    // records or IOTLB registers, derive the full extent from CAP.FRO/NFR
+    // or ECAP.IRO, then validate the whole range against the UC device window.
     let base = DRHD.load(Relaxed);
     if !(0x8000_0000..0x1_0000_0000).contains(&base) || base % 4096 != 0 {
         return None;

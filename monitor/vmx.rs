@@ -1,5 +1,5 @@
 use super::fields::*;
-use crate::cpu::{cr4, msr, write_msr, MsrWrite};
+use crate::cpu::{cr4, msr, write_msr, MsrRead, MsrWrite};
 // Intel SDM vol. 3, VMCS field encodings and VM-entry checks. Single physical CPU.
 use super::memory::{Table, ENTRY, GDT, STACK_TOP, TSS};
 use core::arch::{asm, global_asm};
@@ -46,10 +46,10 @@ pub fn read(field: u64) -> Option<u64> {
     }
     (bad == 0).then_some(val)
 }
-fn fixed(value: u64, first: u32) -> u64 {
-    (value | msr(first)) & msr(first + 1)
+fn fixed(value: u64, required: MsrRead, allowed: MsrRead) -> u64 {
+    (value | msr(required)) & msr(allowed)
 }
-fn control(cap: u32, want: u32) -> Option<u64> {
+fn control(cap: MsrRead, want: u32) -> Option<u64> {
     let limits = msr(cap);
     let actual = (want | limits as u32) & (limits >> 32) as u32;
     (actual & want == want).then_some(u64::from(actual))
@@ -100,16 +100,19 @@ impl Hardware {
         if core::arch::x86_64::__cpuid(1).ecx & (1 << 5) == 0 {
             return None;
         }
-        let feature = msr(0x3a);
+        let feature = msr(MsrRead::FeatureControl);
         // Respect firmware policy; leave IA32_FEATURE_CONTROL unchanged.
         if feature & 5 != 5 {
             return None;
         }
-        let basic = msr(0x480);
+        let basic = msr(MsrRead::VmxBasic);
         if basic & (1 << 55) == 0 || (basic >> 50) & 15 != 6 || ((basic >> 32) & 0x1fff) > 4096 {
             return None;
         }
-        let ept = msr(0x48c);
+        // Check the allowed-one bits in order before reading optional VMX MSRs.
+        control(MsrRead::TruePrimaryControls, 1 << 31)?;
+        control(MsrRead::SecondaryControls, 1 << 1)?;
+        let ept = msr(MsrRead::EptVpidCap);
         if ept & ((1 << 6) | (1 << 14)) != (1 << 6) | (1 << 14) {
             return None;
         }
@@ -125,7 +128,7 @@ impl Hardware {
             } else {
                 FLUSH_L1D | MD_CLEAR
             };
-        if features & required != required || msr(0x1b) & (1 << 11) == 0 {
+        if features & required != required || msr(MsrRead::ApicBase) & (1 << 11) == 0 {
             return None;
         }
         // All domains use the same restrictive speculation policy. The guests
@@ -136,7 +139,10 @@ impl Hardware {
         unsafe {
             asm!("mov cr8, {}", in(reg) 15u64, options(nostack));
         }
-        let (a, b) = (fixed(cr0(), 0x486), fixed(cr4() | 1 << 13, 0x488));
+        let (a, b) = (
+            fixed(cr0(), MsrRead::Cr0Fixed0, MsrRead::Cr0Fixed1),
+            fixed(cr4() | 1 << 13, MsrRead::Cr4Fixed0, MsrRead::Cr4Fixed1),
+        );
         unsafe {
             asm!("mov cr0, {}","mov cr4, {}",in(reg)a,in(reg)b,options(nostack));
         }
@@ -170,7 +176,7 @@ impl Hardware {
         write_msr(MsrWrite::ClearGs);
         Some(Self {
             revision,
-            efer: msr(0xc0000080),
+            efer: msr(MsrRead::Efer),
             gdt: gdt.as_ptr() as u64,
             idt: idt.base,
             tr,
@@ -248,7 +254,10 @@ mod vmcs {
             write(HOST_RIP, vm_exit as *const () as u64)?;
             // External interrupts, NMIs, preemption timer. All port I/O, MSRs,
             // debug/control-register accesses and exceptions trap to the monitor.
-            write(PIN_CONTROLS, control(0x48d, 1 | 8 | (1 << 6))?)?;
+            write(
+                PIN_CONTROLS,
+                control(MsrRead::TruePinControls, 1 | 8 | (1 << 6))?,
+            )?;
             const HLT: u32 = 1 << 7;
             const RDPMC: u32 = 1 << 11;
             const RDTSC: u32 = 1 << 12;
@@ -261,22 +270,25 @@ mod vmcs {
             write(
                 CPU_CONTROLS,
                 control(
-                    0x48e,
+                    MsrRead::TruePrimaryControls,
                     HLT | RDPMC | RDTSC | CR3 | CR8 | MOV_DR | IO | SECONDARY,
                 )?,
             )?;
-            write(SECONDARY_CONTROLS, control(0x48b, (1 << 1) | (1 << 6))?)?; // EPT and WBINVD exiting
+            write(
+                SECONDARY_CONTROLS,
+                control(MsrRead::SecondaryControls, (1 << 1) | (1 << 6))?,
+            )?; // EPT and WBINVD exiting
             write(
                 EXIT_CONTROLS,
                 control(
-                    0x48f,
+                    MsrRead::TrueExitControls,
                     (1 << 9) | (1 << 12) | (1 << 15) | (1 << 19) | (1 << 20) | (1 << 21),
                 )?,
             )?;
             write(
                 ENTRY_CONTROLS,
                 control(
-                    0x490,
+                    MsrRead::TrueEntryControls,
                     (1 << 2) | (1 << 9) | (1 << 13) | (1 << 14) | (1 << 15),
                 )?,
             )?;
@@ -287,7 +299,7 @@ mod vmcs {
                 (GUEST_DEBUGCTL, 0),
                 (GUEST_PERF_GLOBAL_CTRL, 0),
                 (GUEST_PAT, 0x0007_0406_0007_0406), // architectural reset PAT
-                (HOST_PAT, msr(0x277)),
+                (HOST_PAT, msr(MsrRead::Pat)),
                 (HOST_PERF_GLOBAL_CTRL, 0), // monitor uses no performance counters
                 (GUEST_EFER, hw.efer & !1),
                 (HOST_EFER, hw.efer),
@@ -311,8 +323,12 @@ mod vmcs {
             ] {
                 write(field, val)?;
             }
-            let guest_cr0 = fixed(0x80010033, 0x486);
-            let guest_cr4 = fixed((1 << 5) | (1 << 9) | (1 << 10), 0x488);
+            let guest_cr0 = fixed(0x80010033, MsrRead::Cr0Fixed0, MsrRead::Cr0Fixed1);
+            let guest_cr4 = fixed(
+                (1 << 5) | (1 << 9) | (1 << 10),
+                MsrRead::Cr4Fixed0,
+                MsrRead::Cr4Fixed1,
+            );
             for (f, v) in [
                 (GUEST_CR0, guest_cr0),
                 (GUEST_CR3, 0x1000),

@@ -217,5 +217,7 @@ guest’s four DMA placement attributes live in [dma.rs](guest/dma.rs).
 All volatile register transactions use [Mmio](src/mmio.rs); PCI/ACPI and APIC
 discovery establish the device addresses. Bounds checks cannot authenticate a
 firmware-supplied address or establish that a register value is appropriate.
+Each MMIO handle stays on the core that acquired it. MSR reads accept a
+closed register enum; optional VMX capability reads check hardware support first.
 The application, kernel packet parser and kernel service also forbid unsafe Rust.
 The older single-kernel design remains available at commit `f178b18`.

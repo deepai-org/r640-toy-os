@@ -1,6 +1,10 @@
 // Checked accesses to a device aperture. The scalar types accepted by the
 // public methods fix the transaction width and accept every possible bit pattern.
+use core::marker::PhantomData;
+
 pub(crate) struct Mmio {
+    // Device handles stay on the acquiring core: neither Send nor Sync.
+    core_local: PhantomData<*mut ()>,
     base: usize,
     len: usize,
 }
@@ -13,7 +17,11 @@ impl Mmio {
     pub(crate) unsafe fn new(base: u64, len: usize) -> Option<Self> {
         let base = usize::try_from(base).ok()?;
         base.checked_add(len)?;
-        (base != 0 && len != 0).then_some(Self { base, len })
+        (base != 0 && len != 0).then_some(Self {
+            base,
+            len,
+            core_local: PhantomData,
+        })
     }
 
     fn address<T>(&self, off: usize) -> Option<usize> {
@@ -64,6 +72,7 @@ mod tests {
     #[test]
     fn checks_whole_access_and_absolute_alignment_without_touching_hardware() {
         let window = Mmio {
+            core_local: PhantomData,
             base: 0x1000,
             len: 16,
         };

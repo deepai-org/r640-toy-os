@@ -97,7 +97,37 @@ pub(crate) fn load_gdt(gdt: &[AtomicU64; 5]) {
     }
 }
 
-pub(crate) fn msr(index: u32) -> u64 {
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub(crate) enum MsrRead {
+    ApicBase = 0x1b,
+    FeatureControl = 0x3a,
+    SpecCtrl = 0x48,
+    Pat = 0x277,
+    VmxBasic = 0x480,
+    Cr0Fixed0 = 0x486,
+    Cr0Fixed1 = 0x487,
+    Cr4Fixed0 = 0x488,
+    Cr4Fixed1 = 0x489,
+    SecondaryControls = 0x48b,
+    EptVpidCap = 0x48c,
+    TruePinControls = 0x48d,
+    TruePrimaryControls = 0x48e,
+    TrueExitControls = 0x48f,
+    TrueEntryControls = 0x490,
+    X2SpuriousVector = 0x80f,
+    X2Isr0 = 0x810,
+    X2Isr1,
+    X2Isr2,
+    X2Isr3,
+    X2Isr4,
+    X2Isr5,
+    X2Isr6,
+    X2Isr7,
+    Efer = 0xc0000080,
+}
+pub(crate) fn msr(register: MsrRead) -> u64 {
+    let index = register as u32;
     let (lo, hi): (u32, u32);
     // SAFETY: all callers use documented MSRs after checking the CPU feature.
     unsafe {
@@ -136,7 +166,7 @@ pub(crate) fn write_msr(operation: MsrWrite) {
         ClearFs => (0xc0000100, 0),
         ClearGs => (0xc0000101, 0),
         ClearKernelGs => (0xc0000102, 0),
-        RestrictSpeculation => (0x48, msr(0x48) | 3),
+        RestrictSpeculation => (0x48, msr(MsrRead::SpecCtrl) | 3),
         PredictorBarrier => (0x49, 1),
         FlushL1d => (0x10b, 1),
         Icr(id, signal) => (0x830, u64::from(id) << 32 | u64::from(signal.bits())),
