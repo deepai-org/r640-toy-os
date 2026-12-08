@@ -30,12 +30,19 @@ impl Ept {
             assert_eq!(ram.table_word(0x3000 + slot * 8), directory);
         }
         if role.linux_abi() {
-            // Before the shim runs this page is zero. Once installed, only
-            // slot zero can lead to the current process's guest page tables.
+            // The initial walk precedes shim entry. Later walks verify all
+            // three installed directories and the inherited leaf-table links.
             let root = shim_paging::PROCESS_ROOT;
-            let first = ram.table_word(root);
-            assert!(first == 0 || first == ram.table_word(0x1000));
-            for slot in 1..512 { assert_eq!(ram.table_word(root + slot * 8), 0); }
+            if ram.table_word(root) != 0 {
+                for slot in 0..512 {
+                    for level in 0..2 {
+                        let child = root + (level + 1) * PAGE;
+                        let expected = if slot == 0 { child as u64 | 0x27 } else { 0 };
+                        assert_eq!(ram.table_word(root + level * PAGE + slot * 8), expected);
+                    }
+                    assert_eq!(ram.table_word(root + 2 * PAGE + slot * 8), ram.table_word(0x3000 + slot * 8));
+                }
+            }
         }
         let mut mailbox = [None; STACK_TOP / PAGE];
         for dir in Direction::ALL {
@@ -136,7 +143,7 @@ impl Ept {
                         continue;
                     }
                 }
-                if role.linux_abi() && (gpa == SHIM_STACK_TOP - PAGE || gpa == shim_paging::PROCESS_ROOT) {
+                if role.linux_abi() && (gpa == SHIM_STACK_TOP - PAGE || (shim_paging::PROCESS_ROOT..shim_paging::PROCESS_ROOT + shim_paging::DIRECTORY_PAGES * PAGE).contains(&gpa)) {
                     assert_eq!(ram.table_word(0x6000 + gpa / PAGE * 8), gpa as u64 | 0x63);
                     assert_eq!(leaf, ram.physical(gpa).unwrap() | WB | 3);
                     continue;

@@ -130,16 +130,23 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             u64::from_le_bytes(bytes)
         };
         if role.linux_abi() {
-            let bootstrap = std::array::from_fn(|n| entry(0x1000 + 8 * n));
-            let mut root = [0; 512];
-            memory::shim_paging::initialize(&mut root, &bootstrap);
-            let process_root = memory::shim_paging::PROCESS_ROOT;
-            assert_eq!(ept.permissions(process_root), 3);
-            assert!(!RAM[i].user_range(process_root, PAGE, true));
-            for (n, value) in root.iter().enumerate() {
-                assert!(RAM[i].write(process_root + 8 * n, &value.to_le_bytes()));
+            let bootstrap = std::array::from_fn(|level|
+                std::array::from_fn(|n| entry(0x1000 + PAGE * level + 8 * n)));
+            let mut dirs = [[0; 512]; memory::shim_paging::DIRECTORY_PAGES];
+            memory::shim_paging::initialize(&mut dirs, &bootstrap);
+            let root = memory::shim_paging::PROCESS_ROOT;
+            for (level, dir) in dirs.iter().enumerate() {
+                let addr = root + level * PAGE;
+                assert_eq!(ept.permissions(addr), 3);
+                assert!(!RAM[i].user_range(addr, PAGE, true));
+                for (n, value) in dir.iter().enumerate() {
+                    assert!(RAM[i].write(addr + 8 * n, &value.to_le_bytes()));
+                }
             }
-            assert_eq!(entry(process_root), entry(0x1000));
+            assert_eq!(entry(root) & !4095, (root + PAGE) as u64);
+            assert_eq!(entry(root + PAGE) & !4095, (root + 2 * PAGE) as u64);
+            assert_eq!(dirs[2], bootstrap[2]);
+            ept.check_isolation(&RAM[i], role);
             let boot = std::array::from_fn(|n| entry(memory::SHIM_STACK_TOP - PAGE + 8 * n));
             let mut words = [0; stack::STACK_WORDS];
             let sp = RAM[i].start(role).1 as usize;

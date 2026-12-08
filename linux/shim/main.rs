@@ -6,7 +6,7 @@ mod paging;
 mod stack;
 
 #[no_mangle]
-pub extern "C" fn initial_address_space(root: &mut [u64; 512], bootstrap: &[u64; 512]) {
+pub extern "C" fn initial_address_space(root: &mut paging::Directories, bootstrap: &paging::Directories) {
     paging::initialize(root, bootstrap);
 }
 mod launch;

@@ -669,7 +669,7 @@ impl Ept {
             }
             self.map(ram, SHIM_ENTRY + PAGE, SHIM_STACK_TOP, Perms::Write)?;
             let root = shim_paging::PROCESS_ROOT;
-            self.map(ram, root, root + PAGE, Perms::Write)?;
+            self.map(ram, root, root + shim_paging::DIRECTORY_PAGES * PAGE, Perms::Write)?;
         }
         for (i, desc) in [
             0,
