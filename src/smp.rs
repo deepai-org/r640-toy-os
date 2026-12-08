@@ -43,6 +43,11 @@ struct Stack([AtomicU8; 256 * 1024]);
 static STACKS: [Stack; CORES - 1] =
     [const { Stack([const { AtomicU8::new(0) }; 256 * 1024]) }; CORES - 1];
 
+pub fn current_index() -> Option<usize> {
+    if !enabled() { return Some(0); }
+    let apic = __cpuid_count(0xb, 0).edx;
+    IDS.iter().position(|id| id.load(Relaxed) == apic)
+}
 pub fn choose(madt: &[u8]) -> Option<()> {
     let smt = __cpuid_count(0xb, 0);
     let package = __cpuid_count(0xb, 1);
@@ -89,6 +94,7 @@ pub fn choose(madt: &[u8]) -> Option<()> {
 }
 pub fn reserve(boot: &BootServices) -> Option<()> {
     let mut addr = 0xfffff;
+    // SAFETY: the live boot service receives a writable address and a bounded page count.
     if unsafe {
         (boot.allocate_pages)(
             AllocateType::MAX_ADDRESS,

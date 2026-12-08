@@ -88,12 +88,31 @@ pub(crate) fn load_idt() {
     }
 }
 
-pub(crate) fn cr4() -> u64 {
-    let v;
-    unsafe {
-        asm!("mov {}, cr4",out(reg)v,options(nomem,nostack));
+macro_rules! control_reader {
+    ($name:ident) => {
+        pub(crate) fn $name() -> u64 {
+            let value;
+            // SAFETY: the monitor runs at CPL0 and reads a fixed x86-64 control register.
+            unsafe { asm!(concat!("mov {}, ", stringify!($name)), out(reg) value, options(nomem, nostack)) }
+            value
+        }
     }
-    v
+}
+control_reader!(cr0);
+control_reader!(cr3);
+control_reader!(cr4);
+
+pub(crate) fn fixed(value: u64, required: MsrRead, allowed: MsrRead) -> u64 {
+    (value | msr(required)) & msr(allowed)
+}
+pub(crate) fn prepare_vmx_controls() {
+    let a = fixed(cr0(), MsrRead::Cr0Fixed0, MsrRead::Cr0Fixed1);
+    let b = fixed(cr4() | 1 << 13, MsrRead::Cr4Fixed0, MsrRead::Cr4Fixed1);
+    // SAFETY: VMX capabilities were checked; preserve host paging, satisfy fixed
+    // bits, enable VMXE and mask ordinary APIC vectors before entering VMX.
+    unsafe {
+        asm!("mov cr8, {}", "mov cr0, {}", "mov cr4, {}", in(reg) 15u64, in(reg) a, in(reg) b, options(nostack))
+    }
 }
 
 pub(crate) fn load_gdt(gdt: &'static [AtomicU64; 5]) {
@@ -101,6 +120,7 @@ pub(crate) fn load_gdt(gdt: &'static [AtomicU64; 5]) {
         limit: (size_of_val(gdt) - 1) as u16,
         base: gdt.as_ptr() as u64,
     };
+    // SAFETY: the permanent per-core GDT is initialized and the descriptor spans it exactly.
     unsafe {
         asm!("lgdt [{}]",in(reg)&register, options(readonly,nostack,preserves_flags));
     }
@@ -206,15 +226,25 @@ pub fn random_word() -> Option<u64> {
 
 // MONITOR arms a store-triggered wakeup with interrupts still masked. Rechecking
 // after MONITOR covers a notification between the queue scan and going idle.
-pub fn wait_for_store(signal: &'static AtomicU64, before: u64) -> bool {
-    // SAFETY: caller checked CPUID.MONITOR. The monitored address is permanent
-    // write-back host memory. Zero hints request the lightest idle state.
-    unsafe {
-        asm!("monitor", in("rax") signal.as_ptr(), in("rcx") 0usize, in("rdx") 0usize, options(nostack));
+pub struct MonitorSupported(core::marker::PhantomData<*mut ()>);
+impl MonitorSupported {
+    pub fn detect() -> Option<Self> {
+        (core::arch::x86_64::__cpuid(1).ecx & (1 << 3) != 0)
+            .then_some(Self(core::marker::PhantomData))
+    }
+    pub fn wait_for_store(&self, signal: &'static AtomicU64, before: u64) -> bool {
+        // SAFETY: the scheduler obtained this token on this CPU by checking CPUID.MONITOR. The monitored address is permanent
+        // write-back host memory. Zero hints request the lightest idle state.
+        unsafe {
+            asm!("monitor", in("rax") signal.as_ptr(), in("rcx") 0usize, in("rdx") 0usize, options(nostack));
+        }
         if signal.load(core::sync::atomic::Ordering::Acquire) == before {
-            asm!("mwait", in("rax") 0usize, in("rcx") 0usize, options(nostack));
+            // SAFETY: same CPU and token; MONITOR was armed before the acquire recheck.
+            unsafe {
+                asm!("mwait", in("rax") 0usize, in("rcx") 0usize, options(nostack));
+            }
             return true;
         }
+        false
     }
-    false
 }

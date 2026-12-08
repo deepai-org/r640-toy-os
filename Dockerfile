@@ -1,6 +1,6 @@
 FROM scratch AS linux-payload
 FROM rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS build
-RUN rustup target add x86_64-unknown-uefi x86_64-unknown-none x86_64-unknown-linux-musl
+RUN rustup component add clippy && rustup target add x86_64-unknown-uefi x86_64-unknown-none x86_64-unknown-linux-musl
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
@@ -38,7 +38,8 @@ RUN --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
     for socket_mode in httpd dropbearmulti; do \
         LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="kernel"' --test guest/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
     done && \
-    rustc --edition=2021 --test monitor/check.rs -o /tmp/check && /tmp/check && \
+    rustc --edition=2021 -C opt-level=2 -C debug-assertions=yes -C overflow-checks=yes --test monitor/check.rs -o /tmp/check && /tmp/check && \
+    cargo clippy --locked --release --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks -D clippy::missing_safety_doc -D clippy::multiple_unsafe_ops_per_block && \
     cargo build --locked --release --target x86_64-unknown-uefi && \
     mkdir /tmp/selected-linux && cp "$LINUX_HTTPD" /tmp/selected-linux/
 

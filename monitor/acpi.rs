@@ -70,6 +70,7 @@ impl<'a, F: Fn(u64, usize) -> Option<&'a [u8]>> Root<'a, F> {
             .find(|t| &t[..4] == signature)
     }
 }
+/// # Safety
 /// The map and RSDP must be firmware-supplied. Firmware ACPI memory must
 /// remain identity mapped and immutable throughout the returned root's lifetime.
 pub(super) unsafe fn firmware<'a>(

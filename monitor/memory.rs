@@ -3,6 +3,9 @@
 use super::{channel::Role, jit};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
+mod entry;
+use entry::{AtomicLeaf, EptLeaf, GuestPage, OwnedPage, Perms};
+
 pub mod workload { include!(env!("WORKLOAD_FILES")); }
 pub const PAGE: usize = 4096;
 pub const ENTRY: usize = 0x10_0000;
@@ -38,9 +41,9 @@ const FILE_BANKS: usize = if workload::FILES.is_empty() { 0 } else { LINUX_END /
 const _: () = assert!(!NODE || LINUX_END / STACK_TOP + FILE_BANKS <= jit::BASE / STACK_TOP);
 
 #[repr(C, align(4096))]
-struct LeafTable([AtomicU64; 512]);
+struct LeafTable([AtomicLeaf; 512]);
 impl LeafTable {
-    const fn empty() -> Self { Self([const { AtomicU64::new(0) }; 512]) }
+    const fn empty() -> Self { Self([const { AtomicLeaf::empty() }; 512]) }
 }
 
 // Only the heap banks of an interpreted process use these EPT leaves.
@@ -60,23 +63,26 @@ impl FileViews {
         }
     }
 
-    fn protect(&self, page: usize, physical: u64, execute: bool) {
+    fn protect(&self, page: usize, physical: OwnedPage, execute: bool) {
         let bank = page / STACK_TOP;
         let slot = page % STACK_TOP / PAGE;
         let data = &self.data[bank].0[slot];
         let exec = &self.exec[bank].0[slot];
-        let permissions = if execute { WB | READ | EXEC } else { 0 };
-        let alias = if execute { physical | permissions } else { 0 };
-        if exec.load(Relaxed) == alias { return; }
+
+        let alias = if execute { physical.leaf(Perms::Execute) } else { EptLeaf::EMPTY };
+        if exec.get() == alias { return; }
         if execute {
-            data.store(physical | WB | READ, Relaxed);
-            exec.store(physical | WB | READ | EXEC, Relaxed);
+            data.set(physical.leaf(Perms::Read));
+            exec.set(physical.leaf(Perms::Execute));
         } else {
-            exec.store(0, Relaxed);
-            data.store(physical | WB | READ | WRITE, Relaxed);
+            exec.set(EptLeaf::EMPTY);
+            data.set(physical.leaf(Perms::Write));
         }
         // Mapping writers hold the translation rendezvous. Saturation forces
         // every later entry to invalidate instead of reusing an old generation.
+        self.changed();
+    }
+    fn changed(&self) {
         let generation = self.generation.load(Relaxed);
         self.generation.store(generation.saturating_add(1), core::sync::atomic::Ordering::Release);
     }
@@ -87,6 +93,7 @@ pub struct LinuxPages(
     [AtomicU8; JIT_BYTES],
     AtomicUsize,
     FileViews,
+    [LeafTable; if NODE { 2 } else { 0 }],
 );
 impl LinuxPages {
     pub const fn new() -> Self {
@@ -95,6 +102,7 @@ impl LinuxPages {
             [const { AtomicU8::new(0) }; JIT_BYTES],
             AtomicUsize::new(0),
             FileViews::new(),
+            [const { LeafTable::empty() }; if NODE { 2 } else { 0 }],
         )
     }
 }
@@ -159,7 +167,7 @@ impl Ram {
             return Err(22);
         }
         for i in (offset / PAGE)..(end.min(jit::BACKED) / PAGE) {
-            self.word(JIT_PT + i * 8, 0);
+            self.set_code_pte(i, jit::PageState::Uncommitted);
         }
         high.2.store(offset, Relaxed);
         Ok(())
@@ -188,7 +196,7 @@ impl Ram {
     }
     fn set_code_pte(&self, i: usize, state: jit::PageState) {
         let addr = jit::BASE + i * PAGE;
-        // The only user mapping selects exactly one immutable EPT leaf.
+        // The user mapping and the sole active EPT leaf select the same view.
         // The guest cannot write its own page tables. The VM-wide rendezvous
         // stops its vCPUs; VPID and global PTEs are disabled.
         let pte = match state {
@@ -197,7 +205,20 @@ impl Ram {
             jit::PageState::Staging => addr as u64 | STAGING_PTE,
             jit::PageState::Published => (addr + jit::BACKED) as u64 | USER_PTE,
         };
+        let Some(high) = self.3 else { return };
+        if pte == self.code_pte(i) { return; }
+        let [data, exec] = high.4.as_slice() else { return };
+        let Some(backing) = OwnedPage::jit(high, i) else { return };
+        // All sibling vCPUs are stopped. Revoke both aliases before granting one.
+        data.0[i].set(EptLeaf::EMPTY);
+        exec.0[i].set(EptLeaf::EMPTY);
+        match state {
+            jit::PageState::Uncommitted => (),
+            jit::PageState::Published => exec.0[i].set(backing.leaf(Perms::Execute)),
+            _ => data.0[i].set(backing.leaf(Perms::Write)),
+        }
         self.word(JIT_PT + i * 8, pte);
+        high.3.changed();
     }
     pub fn code_fault(&self, physical: usize, access: u64) -> bool {
         if !NODE || self.3.is_none() {
@@ -281,7 +302,7 @@ impl Ram {
                 for byte in bytes {
                     byte.store(0, Relaxed);
                 }
-                self.word(0x6000 + page / PAGE * 8, page as u64 | 0x67);
+                self.word(0x6000 + page / PAGE * 8, GuestPage::Write.encode(page));
                 self.1[page / PAGE].store((READ | WRITE) as u8, Relaxed);
             } else {
                 self.word(0x6000 + page / PAGE * 8, 0);
@@ -295,26 +316,29 @@ impl Ram {
         self.3.map(|high| &high.3).filter(|v| v.active.load(Relaxed))
     }
 
-    pub fn file_generation(&self) -> Option<u64> {
-        Some(self.file_views()?.generation.load(core::sync::atomic::Ordering::Acquire))
+    pub fn ept_generation(&self) -> Option<u64> {
+        let high = self.3?;
+        if !NODE && !self.has_file_views() { return None; }
+        Some(high.3.generation.load(core::sync::atomic::Ordering::Acquire))
     }
 
     pub fn has_file_views(&self) -> bool { self.file_views().is_some() }
 
     fn revoke_file_exec(&self, page: usize) {
-        if let (Some(views), Some(physical)) = (self.file_views(), self.physical(page)) {
+        if let (Some(views), Some(physical)) = (self.file_views(), OwnedPage::ram(self, page)) {
             views.protect(page, physical, false);
         }
     }
 
     fn anon_protection(&self, page: usize, prot: u8) {
         let pte = match prot {
-            0 => 0,
-            1 => page as u64 | 0x65,
-            5 => (page + LINUX_END) as u64 | 0x65,
-            _ => page as u64 | 0x67,
+            0 => GuestPage::Absent,
+            1 => GuestPage::Read,
+            3 => GuestPage::Write,
+            5 => GuestPage::FileExec,
+            _ => return,
         };
-        self.word(0x6000 + page / PAGE * 8, pte);
+        self.word(0x6000 + page / PAGE * 8, pte.encode(page));
         self.1[page / PAGE].store(ANONYMOUS | prot, Relaxed);
     }
     pub fn allocation_stats(&self) -> [usize; 4] {
@@ -370,7 +394,7 @@ impl Ram {
         self.write(dest, &source[..source.len().min(size)]);
         for page in (dest..dest + size).step_by(PAGE) {
             if prot == 5 {
-                self.file_views().ok_or(22)?.protect(page, self.physical(page).ok_or(12)?, true);
+                self.file_views().ok_or(22)?.protect(page, OwnedPage::ram(self, page).ok_or(12)?, true);
             }
             self.anon_protection(page, prot);
         }
@@ -483,7 +507,7 @@ impl Ram {
             return Err(13);
         }
         for page in pages {
-            self.word(0x6000 + page / PAGE * 8, page as u64 | 0x65);
+            self.word(0x6000 + page / PAGE * 8, GuestPage::Read.encode(page));
             self.1[page / PAGE].fetch_and(!(WRITE as u8), Relaxed);
         }
         Ok(())
@@ -559,10 +583,9 @@ pub struct Ept {
     root: Table,
     pointers: Table,
     low_directory: Table,
-    ram: [Table; LINUX_END / STACK_TOP],
+    ram: [LeafTable; LINUX_END / STACK_TOP],
     #[cfg(test)]
     views: Option<&'static FileViews>,
-    code: [Table; if NODE { 2 } else { 0 }],
 }
 const ANONYMOUS: u8 = 8; // Software ownership bit, never copied into an EPT entry.
 const READ: u64 = 1;
@@ -575,16 +598,15 @@ impl Ept {
             root: Table::empty(),
             pointers: Table::empty(),
             low_directory: Table::empty(),
-            ram: [const { Table::empty() }; LINUX_END / STACK_TOP],
+            ram: [const { LeafTable::empty() }; LINUX_END / STACK_TOP],
             #[cfg(test)]
             views: None,
-            code: [const { Table::empty() }; if NODE { 2 } else { 0 }],
         }
     }
     pub fn pointer(&self) -> u64 {
         self.root.addr() | (3 << 3) | 6
     }
-    fn map(&mut self, ram: &Ram, addr: usize, end: usize, perms: u64) -> Option<()> {
+    fn map(&mut self, ram: &Ram, addr: usize, end: usize, perms: Perms) -> Option<()> {
         if addr % PAGE != 0
             || end > ram.limit()
             || addr >= end
@@ -594,10 +616,10 @@ impl Ept {
         }
         for page in (addr..end).step_by(PAGE) {
             let slot = &mut self.ram[page / STACK_TOP].0[(page % STACK_TOP) / PAGE];
-            if *slot != 0 {
+            if slot.get() != EptLeaf::EMPTY {
                 return None;
             }
-            *slot = ram.physical(page)? | WB | perms;
+            slot.set(OwnedPage::ram(ram, page)?.leaf(perms));
             ram.1[page / PAGE].store(perms as u8, Relaxed);
         }
         Some(())
@@ -606,7 +628,7 @@ impl Ept {
         self.root.0[0] = self.pointers.addr() | 7;
         self.pointers.0[0] = self.low_directory.addr() | 7;
         for n in 0..ram.limit() / STACK_TOP {
-            self.low_directory.0[n] = self.ram[n].addr() | 7;
+            self.low_directory.0[n] = self.ram[n].0.as_ptr() as u64 | 7;
         }
         // Guest CR3, PDPT and PD. Pre-set accessed/dirty bits so the processor
         // need not write the read-only stage-one tables. EPT sets final rights.
@@ -618,22 +640,16 @@ impl Ept {
         // Only payload pages are user-accessible. Paging and descriptor tables
         // remain supervisor-only, including in the kernel and driver guests.
         for addr in (0..ram.limit()).step_by(PAGE) {
-            let access = if addr >= ENTRY { 0x67 } else { 0x63 };
-            ram.word(0x6000 + addr / PAGE * 8, addr as u64 | access);
+            let access = if addr >= ENTRY { GuestPage::Write } else { GuestPage::Supervisor };
+            ram.word(0x6000 + addr / PAGE * 8, access.encode(addr));
         }
-        self.map(ram, 0x1000, 0x6000 + ram.limit() / STACK_TOP * PAGE, READ)?;
+        self.map(ram, 0x1000, 0x6000 + ram.limit() / STACK_TOP * PAGE, Perms::Read)?;
         if NODE && role.linux_abi() {
             let high = ram.3?;
-            self.map(ram, JIT_PT, JIT_PT + PAGE, READ)?;
+            self.map(ram, JIT_PT, JIT_PT + PAGE, Perms::Read)?;
             ram.word(0x3000 + jit::BASE / STACK_TOP * 8, JIT_PT as u64 | 0x27);
-            for (alias, table) in self.code.iter_mut().enumerate() {
-                self.low_directory.0[jit::BASE / STACK_TOP + alias] = table.addr() | 7;
-                for (page, slot) in table.0.iter_mut().enumerate() {
-                    *slot = high.1[page * PAGE..].as_ptr() as u64
-                        | WB
-                        | READ
-                        | if alias == 0 { WRITE } else { EXEC };
-                }
+            for (alias, table) in high.4.iter().enumerate() {
+                self.low_directory.0[jit::BASE / STACK_TOP + alias] = table.0.as_ptr() as u64 | 7;
             }
         }
         for (i, desc) in [
@@ -656,7 +672,7 @@ impl Ept {
             Role::Kernel => 96 * 1024, // network queues and per-thread pending I/O
             _ => 32 * 1024,
         };
-        self.map(ram, STACK_TOP - stack_size, STACK_TOP, READ | WRITE)?;
+        self.map(ram, STACK_TOP - stack_size, STACK_TOP, Perms::Write)?;
         let mut interpreter = None;
         let mut interpreter_base = 0;
         let mut dma_len = 0;
@@ -715,22 +731,22 @@ impl Ept {
                     return None;
                 }
                 let perms = match flags {
-                    4 => READ,
-                    5 => READ | EXEC,
-                    6 => READ | WRITE,
+                    4 => Perms::Read,
+                    5 => Perms::Execute,
+                    6 => Perms::Write,
                     _ => return None,
                 };
-                if addr == DMA && role == Role::Nic && end <= 0x1c0000 && size == 0 && perms == 3 {
+                if addr == DMA && role == Role::Nic && end <= 0x1c0000 && size == 0 && perms as u64 == 3 {
                     dma_len = mem;
                 } else if role == Role::Kernel
                     && addr == 0x20000
                     && end <= ENTRY
-                    && perms == READ
+                    && perms as u64 == READ
                     && size == mem
                 {
                     // Read-only library segment inside the kernel sibling's own low memory.
                     for p in (addr..end).step_by(PAGE) {
-                        ram.word(0x6000 + p / PAGE * 8, p as u64 | 0x65);
+                        ram.word(0x6000 + p / PAGE * 8, GuestPage::Read.encode(p));
                     }
                 } else if addr < ENTRY
                     || (end > super::channel::BASE
@@ -738,7 +754,7 @@ impl Ept {
                 {
                     return None;
                 }
-                executable_entry |= perms & EXEC != 0 && (addr..end).contains(&image_entry);
+                executable_entry |= perms as u64 & EXEC != 0 && (addr..end).contains(&image_entry);
                 image_end = image_end.max(end);
                 let page = addr & !(PAGE - 1);
                 if role.linux_abi() {
@@ -763,14 +779,14 @@ impl Ept {
             if ram.3.is_some() {
                 let heap = image_end.max(HIGH_BASE).next_multiple_of(PAGE);
                 if heap < ram.limit() {
-                    self.map(ram, heap, ram.limit(), READ | WRITE)?;
+                    self.map(ram, heap, ram.limit(), Perms::Write)?;
                     if interpreter.is_some() {
                         let views = &ram.3?.3;
                         for bank in heap / STACK_TOP..ram.limit() / STACK_TOP {
                             let data = views.data.get(bank)?;
                             let exec = views.exec.get(bank)?;
-                            for (leaf, &initial) in data.0.iter().zip(&self.ram[bank].0) {
-                                leaf.store(initial, Relaxed);
+                            for (leaf, initial) in data.0.iter().zip(&self.ram[bank].0) {
+                                leaf.set(initial.get());
                             }
                             self.low_directory.0[bank] = data.0.as_ptr() as u64 | 7;
                             self.low_directory.0[LINUX_END / STACK_TOP + bank] = exec.0.as_ptr() as u64 | 7;
@@ -966,15 +982,15 @@ impl Ept {
                 continue;
             } // The syscall proxy alone accesses its endpoint.
             let perms = if role == direction.owner() {
-                READ | WRITE
+                Perms::Write
             } else if role == direction.reverse().owner() {
-                READ
+                Perms::Read
             } else {
                 continue;
             };
             for slot in 0..direction.pages() {
-                self.ram[0].0[direction.address() / PAGE + slot] =
-                    (&MAILBOXES[direction.index() + slot] as *const Mailbox as u64) | WB | perms;
+                self.ram[0].0[direction.address() / PAGE + slot].set(
+                    OwnedPage::mailbox(&MAILBOXES[direction.index() + slot]).leaf(perms));
             }
         }
         if role == Role::Kernel
@@ -982,8 +998,10 @@ impl Ept {
                 || option_env!("LINUX_DIAGNOSTIC") == Some("1"))
         {
             let address = super::channel::TEST_REPORT;
-            self.map(ram, address, address + PAGE, READ)?;
+            self.map(ram, address, address + PAGE, Perms::Read)?;
         }
+        #[cfg(test)]
+        self.check_isolation(ram, role);
         Some(dma_len)
     }
 }
@@ -1019,7 +1037,7 @@ impl Ept {
         }
         let gpa = (pte as usize) & !(PAGE - 1);
         let index = gpa.checked_sub(jit::BASE)? / STACK_TOP;
-        let leaf = *self.code.get(index)?.0.get(gpa % STACK_TOP / PAGE)?;
+        let leaf = ram.3?.4.get(index)?.0.get(gpa % STACK_TOP / PAGE)?.get().bits();
         Some((leaf & !(PAGE as u64 - 1), leaf & 7))
     }
     pub fn permissions(&self, gpa: usize) -> u64 {
@@ -1029,14 +1047,18 @@ impl Ept {
             let slot = (gpa % LINUX_END) / STACK_TOP;
             if let Some(table) = tables.get(slot) {
                 if self.low_directory.0.get(bank) == Some(&(table.0.as_ptr() as u64 | 7)) {
-                    return table.0[gpa % STACK_TOP / PAGE].load(Relaxed) & 7;
+                    return table.0[gpa % STACK_TOP / PAGE].get().bits() & 7;
                 }
             }
         }
         if gpa < LINUX_END {
-            self.ram[gpa / STACK_TOP].0[gpa % STACK_TOP / PAGE] & 7
+            self.ram[gpa / STACK_TOP].0[gpa % STACK_TOP / PAGE].get().bits() & 7
         } else {
             0
         }
     }
 }
+
+#[cfg(test)]
+#[path = "memory/check.rs"]
+mod invariants;

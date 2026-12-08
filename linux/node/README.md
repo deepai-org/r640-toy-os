@@ -54,7 +54,9 @@ of physical backing. V8's code permission request prepares writable,
 non-executable staging pages there. An instruction-fetch EPT exit invokes
 the monitor's publication operation. The monitor switches the sole guest PTE
 to a read/execute EPT mapping of that page. A later write faults and switches
-the PTE back to writable staging. No guest PTE exposes the other mapping.
+the PTE back to writable staging. Each switch revokes the previous EPT leaf before installing the new grant.
+A released page has neither grant. Each logical processor invalidates its cached
+EPT translations on the next entry after a generation change.
 The monitor obtains exclusive control over the Linux VM’s translations and
 waits for peer vCPUs to exit before switching mappings. VPID is disabled and
 the PTEs are non-global, so re-entry discards stale guest translations. The monitor keeps

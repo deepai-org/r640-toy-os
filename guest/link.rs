@@ -1,5 +1,4 @@
-#[cfg(all(role = "app", app_fault_test))]
-use core::arch::asm;
+
 #[path = "../monitor/channel.rs"]
 #[allow(dead_code)]
 pub(crate) mod channel;
@@ -159,11 +158,7 @@ pub fn confirmed_ept_fault() -> bool {
 }
 #[cfg(all(role = "app", app_fault_test))]
 pub fn exercise_app_fault() -> ! {
-    // Test-only privileged instruction. At CPL3 the monitor intercepts the
-    // resulting fault (or HLT exit), and retires only this guest.
-    unsafe {
-        asm!("hlt", "ud2", options(noreturn, nostack));
-    }
+    crate::die(true)
 }
 
 #[cfg(role = "kernel")]

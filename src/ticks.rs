@@ -1,5 +1,6 @@
 // Only the monitor reads the hardware time-stamp counter.
 pub fn read() -> u64 {
+    // SAFETY: RDTSC is available on the target x86-64 host and runs at CPL0.
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 

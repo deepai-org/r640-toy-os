@@ -1,4 +1,5 @@
 #![no_std]
+#![deny(unsafe_op_in_unsafe_fn)]
 // A Linux program using the socket and I/O functions from static musl libc.
 // This crate has no dependency on the VMM, guest IPC, or toy kernel.
 mod socket;

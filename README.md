@@ -173,6 +173,15 @@ intercepts port I/O, MSRs, exceptions and unrecognized guest calls. An
 unexpected guest exit retires that VM. Retiring the driver also disables PCI
 bus mastering.
 
+The EPT leaf encoder accepts a page from the guest's RAM, JIT backing, or an
+assigned mailbox. Its permission type allows read, read/write, and read/execute.
+Host tests walk the actual EPT hierarchy and guest page tables after each image
+is built and after each generated Linux syscall. They compare each nonempty
+leaf with the expected backing address, check mailbox permissions by role, and
+check file and JIT aliases for simultaneous write and execute grants. These
+checks cover the generated CPU translations. VT-d and VMCS setup have separate
+trust assumptions and tests.
+
 Before enabling NIC DMA, the VMM requires the I350 to be the only device on
 a dedicated secondary bus directly below a PCIe root port. It locates the
 port’s ACS v1 registers through ACPI MCFG, requires source validation,
@@ -340,7 +349,7 @@ in the monitor. The current device assignment is static at boot.
 
 ### Unsafe Rust audit
 
-At this revision the repository has 49 explicit Rust `unsafe` blocks by source
+At this revision the repository has 50 explicit Rust `unsafe` blocks by source
 location. One is exclusive to the privileged-instruction fault diagnostic. Five belong
 to the sample musl executable and are absent when an upstream binary replaces it. There are no mutable statics.
 This inventory excludes assembly files, linker scripts and
@@ -349,12 +358,12 @@ dependencies.
 | Boundary | Blocks | Operations |
 |---|---:|---|
 | Linux executable | 5 | Socket address, accept, borrowed read/write buffers, and owned descriptor close in the musl wrapper |
-| Firmware entry and handoff | 7 | Firmware table and protocol access, boot-service calls, transition to the monitor |
-| Platform discovery and PCI | 9 | Construct ECAM, ACS, BAR and DRHD windows, PCI configuration ports, configuration-table slice, ACPI root acquisition |
+| Firmware entry and handoff | 12 | Firmware table and protocol access, boot-service calls, transition to the monitor |
+| Platform discovery and PCI | 10 | Construct ECAM, ACS, BAR and DRHD windows, PCI configuration ports, configuration-table slice, ACPI root acquisition |
 | Firmware ACPI memory | 1 | Make a byte slice after validating the physical range against a firmware descriptor |
-| Monitor CPU support | 7 | Hardware entropy, Descriptor tables, control register, MSRs, entry and halt |
+| Monitor CPU support | 10 | Hardware entropy, Descriptor tables, control register, MSRs, entry and halt |
 | Secondary CPU startup and APIC | 3 | Allocate and initialize trampoline pages from the linked assembly, construct the local APIC window |
-| VMX | 11 | VMCS, VMX entry/exit, host control registers and descriptor state |
+| VMX | 3 | Checked VMX instruction macro, host task/interrupt descriptors, and register-switch assembly |
 | Scheduler storage lock | 1 | Exclusive access after acquiring the atomic lock. Its separate Send-bound Sync implementation permits cross-core transfer. |
 | Checked MMIO | 2 | Volatile integer read and write after checking the entire access and alignment |
 | Clock and guest instructions | 3 | Monitor timestamp reader, guest panic trap, diagnostic privileged instruction |

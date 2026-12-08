@@ -117,7 +117,7 @@ fn run_core(
 ) -> Option<()> {
     let mut cursor = 0;
     let mut previous = None;
-    let can_sleep = core != 0 && core::arch::x86_64::__cpuid_count(1, 0).ecx & (1 << 3) != 0;
+    let sleeper = (core != 0).then(crate::cpu::MonitorSupported::detect).flatten();
     let mut last_tick = 0;
     loop {
         let before = BELLS.0.load(core::sync::atomic::Ordering::Acquire);
@@ -165,8 +165,8 @@ fn run_core(
                     }
                 }
             }
-        } else if can_sleep {
-            if crate::cpu::wait_for_store(&BELLS.0, before) && DIAGNOSTIC {
+        } else if let Some(sleeper) = &sleeper {
+            if sleeper.wait_for_store(&BELLS.0, before) && DIAGNOSTIC {
                 IDLE_RETURNS.fetch_add(1, Relaxed);
             }
         } else {
@@ -278,7 +278,7 @@ impl Monitor {
         }
         self.domain.install(
             platform::remapping_registers()?,
-            platform::NIC.load(Relaxed) as u16,
+            platform::nic_bdf(),
             &RAM[2],
             dma_size,
         )?;
@@ -371,7 +371,7 @@ fn step(
         })? {
             return Some(());
         }
-        if let Some(current) = ram.file_generation() {
+        if let Some(current) = ram.ept_generation() {
             // INVEPT is local to a logical processor. Pooled vCPUs migrate.
             if current != *ept_seen || current == u64::MAX {
                 vmx::invalidate_current_ept()?;

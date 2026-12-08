@@ -4,8 +4,11 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use uefi_raw::table::system::SystemTable;
 
-pub static NIC: AtomicU64 = AtomicU64::new(0);
-pub static FUNCTIONS: AtomicU32 = AtomicU32::new(0);
+static NIC: AtomicU64 = AtomicU64::new(0);
+static FUNCTIONS: AtomicU32 = AtomicU32::new(0);
+pub fn nic_bdf() -> u16 {
+    NIC.load(Relaxed) as u16
+}
 static DRHD: AtomicU64 = AtomicU64::new(0);
 // Physical address of the ACS capability/control pair on our dedicated port.
 static ACS: AtomicU64 = AtomicU64::new(0);
@@ -84,68 +87,105 @@ const MEMORY_SPACE: u16 = 1 << 1;
 const BUS_MASTER: u16 = 1 << 2;
 const INTX_DISABLE: u16 = 1 << 10;
 
-fn out32(port: u16, value: u32) {
-    unsafe {
-        asm!("out dx,eax",in("dx")port,in("eax")value,options(nostack));
+mod config {
+    use super::*;
+    // CF8 is a shared selector. Hold the lock across each transaction, including
+    // the complete probe and restore while memory decoding is disabled.
+    static PORTS: crate::monitor::lock::Lock<Ports> = crate::monitor::lock::Lock::new(Ports);
+    struct Ports;
+    enum ConfigWrite {
+        ProbeBar0,
+        RestoreBar0(u32),
+        Command(u16),
     }
-}
-fn select(bdf: u16, offset: u8) {
-    let addr = 0x80000000u32 | (u32::from(bdf) << 8) | u32::from(offset);
-    out32(CONFIG_ADDRESS, addr);
-}
-fn pci(bdf: u16, offset: u8) -> u32 {
-    select(bdf, offset);
-    let v: u32;
-    unsafe {
-        asm!("in eax,dx",in("dx")CONFIG_DATA,out("eax")v,options(nostack));
-    }
-    v
-}
-pub fn command(enable: bool) {
-    for function in 0..4 {
-        if FUNCTIONS.load(Relaxed) & (1 << function) == 0 {
-            continue;
+    impl Ports {
+        fn select(&mut self, bdf: u16, offset: u8) {
+            let address = 0x80000000 | (u32::from(bdf) << 8) | u32::from(offset & !3);
+            // SAFETY: CPL0, fixed PCI selector port, aligned configuration dword.
+            unsafe {
+                asm!("out dx,eax", in("dx") CONFIG_ADDRESS, in("eax") address, options(nostack))
+            }
         }
-        let bdf = NIC.load(Relaxed) as u16 + function;
-        let old = pci(bdf, COMMAND) as u16;
-        set_command(
-            bdf,
-            if enable && function == 0 {
-                (old | INTX_DISABLE | MEMORY_SPACE | BUS_MASTER) & !IO_SPACE
-            } else {
-                (old | INTX_DISABLE) & !(IO_SPACE | MEMORY_SPACE | BUS_MASTER)
-            },
-        );
+        fn read(&mut self, bdf: u16, offset: u8) -> u32 {
+            self.select(bdf, offset);
+            let value;
+            // SAFETY: the lock preserves the selected register until this fixed-port read.
+            unsafe { asm!("in eax,dx", in("dx") CONFIG_DATA, out("eax") value, options(nostack)) }
+            value
+        }
+        fn write(&mut self, nic: &NicFunction, operation: ConfigWrite) {
+            match operation {
+                ConfigWrite::Command(bits) => {
+                    self.select(nic.0, COMMAND);
+                    // SAFETY: write only the command halfword, preserving the adjacent PCI status.
+                    unsafe {
+                        asm!("out dx,ax", in("dx") CONFIG_DATA, in("ax") bits, options(nostack))
+                    }
+                }
+                ConfigWrite::ProbeBar0 => self.bar0(nic, u32::MAX),
+                ConfigWrite::RestoreBar0(original) => self.bar0(nic, original),
+            }
+        }
+        fn bar0(&mut self, nic: &NicFunction, value: u32) {
+            self.select(nic.0, 0x10);
+            // SAFETY: the locked probe writes BAR0 only with decoding and DMA disabled.
+            unsafe { asm!("out dx,eax", in("dx") CONFIG_DATA, in("eax") value, options(nostack)) }
+        }
+    }
+    pub(super) fn pci(bdf: u16, offset: u8) -> u32 {
+        PORTS.wait(|ports| ports.read(bdf, offset))
+    }
+    pub(super) struct NicFunction(u16);
+    impl NicFunction {
+        pub(super) fn discovered(index: u16) -> Option<Self> {
+            (index < 4 && FUNCTIONS.load(Relaxed) & (1 << index) != 0)
+                .then(|| Self(NIC.load(Relaxed) as u16 + index))
+        }
+        pub(super) fn command(&self, enable: bool) {
+            PORTS.wait(|ports| {
+                let old = ports.read(self.0, COMMAND) as u16;
+                let bits = if enable && self.0 == NIC.load(Relaxed) as u16 {
+                    (old | INTX_DISABLE | MEMORY_SPACE | BUS_MASTER) & !IO_SPACE
+                } else {
+                    (old | INTX_DISABLE) & !(IO_SPACE | MEMORY_SPACE | BUS_MASTER)
+                };
+                ports.write(self, ConfigWrite::Command(bits));
+            });
+        }
+        pub(super) fn probe_bar0(&self) -> Option<(u32, u32)> {
+            PORTS.wait(|ports| {
+                if ports.read(self.0, COMMAND) as u16 & (IO_SPACE | MEMORY_SPACE | BUS_MASTER) != 0
+                {
+                    return None;
+                }
+                let original = ports.read(self.0, 0x10);
+                if !matches!(original & 7, 0 | 4)
+                    || original & 4 != 0 && ports.read(self.0, 0x14) != 0
+                {
+                    return None;
+                }
+                ports.write(self, ConfigWrite::ProbeBar0);
+                let mask = ports.read(self.0, 0x10) & !15;
+                ports.write(self, ConfigWrite::RestoreBar0(original));
+                Some((original, mask))
+            })
+        }
     }
 }
-fn set_command(bdf: u16, value: u16) {
-    select(bdf, COMMAND);
-    unsafe {
-        asm!("out dx,ax",in("dx")CONFIG_DATA,in("ax")value,options(nostack));
+use config::{pci, NicFunction};
+pub fn command(enable: bool) {
+    for function in (0..4).filter_map(NicFunction::discovered) {
+        function.command(enable);
     }
-}
-fn write_config(bdf: u16, offset: u8, value: u32) {
-    select(bdf, offset);
-    out32(CONFIG_DATA, value);
 }
 // Called after firmware exit with I/O, memory decoding and bus mastering disabled.
 pub fn aperture() -> Option<crate::mmio::Mmio> {
     let mut primary = None;
     for function in 0..4 {
-        if FUNCTIONS.load(Relaxed) & (1 << function) == 0 {
+        let Some(nic) = NicFunction::discovered(function) else {
             continue;
-        }
-        let bdf = NIC.load(Relaxed) as u16 + function as u16;
-        if pci(bdf, COMMAND) as u16 & (IO_SPACE | MEMORY_SPACE | BUS_MASTER) != 0 {
-            return None;
-        }
-        let lo = pci(bdf, 0x10);
-        if !matches!(lo & 7, 0 | 4) || lo & 4 != 0 && pci(bdf, 0x14) != 0 {
-            return None;
-        }
-        write_config(bdf, 0x10, u32::MAX);
-        let mask = pci(bdf, 0x10) & !15;
-        write_config(bdf, 0x10, lo);
+        };
+        let (lo, mask) = nic.probe_bar0()?;
         let size = mask.wrapping_neg() as usize;
         let base = u64::from(lo & !15);
         if size != 1 << 20
@@ -207,6 +247,9 @@ fn scope_matches(mut bytes: &[u8], nic: u16) -> Option<bool> {
     }
     Some(false)
 }
+/// # Safety
+/// The UEFI system table, its configuration entries and the firmware memory map
+/// must remain valid throughout discovery, before ExitBootServices.
 pub unsafe fn discover(system: &SystemTable, map: &[AtomicU32], stride: usize) -> Option<()> {
     let nic = (0..8192)
         .map(|slot| slot << 3)
@@ -221,12 +264,13 @@ pub unsafe fn discover(system: &SystemTable, map: &[AtomicU32], stride: usize) -
     {
         return None;
     }
-    // UEFI owns this configuration-table array until boot services exit.
+    // SAFETY: UEFI owns this configuration-table array until boot services exit.
     let tables = unsafe { core::slice::from_raw_parts(system.configuration_table, count) };
     let rsdp = tables
         .iter()
         .find(|t| t.vendor_guid == uefi_raw::guid!("8868e871-e4f1-11d3-bc22-0080c73c8881"))?
         .vendor_table;
+    // SAFETY: this boot invocation owns the live map and the RSDP came from its system table.
     let root = unsafe { super::acpi::firmware(rsdp as u64, map, stride) }?;
     let dmar = root.table(b"DMAR")?;
     if crate::smp::enabled() {

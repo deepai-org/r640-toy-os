@@ -1,0 +1,168 @@
+// Walk only known table objects. Compare a hardware pointer before following
+// it, so a corrupted pointer produces a test failure without a raw host load.
+use super::*;
+
+impl Ept {
+    pub(crate) fn check_isolation(&self, ram: &Ram, role: Role) {
+        for (table, child) in [
+            (&self.root, &self.pointers),
+            (&self.pointers, &self.low_directory),
+        ] {
+            assert_eq!(table.0[0], child.addr() | 7);
+            assert!(table.0[1..].iter().all(|&entry| entry == 0));
+        }
+        for slot in 0..512 {
+            for (address, child) in [(0x1000, 0x2000), (0x2000, 0x3000)] {
+                assert_eq!(
+                    ram.table_word(address + slot * 8),
+                    if slot == 0 { child | 0x27 } else { 0 }
+                );
+            }
+            let directory = if slot < ram.limit() / STACK_TOP {
+                (0x6000 + slot * PAGE) as u64 | 0x27
+            } else if NODE && role.linux_abi() && slot == jit::BASE / STACK_TOP {
+                JIT_PT as u64 | 0x27
+            } else {
+                0
+            };
+            assert_eq!(ram.table_word(0x3000 + slot * 8), directory);
+        }
+        let mut mailbox = [None; STACK_TOP / PAGE];
+        for dir in Direction::ALL {
+            let perms = if role == dir.owner() {
+                3
+            } else if role == dir.reverse().owner() {
+                1
+            } else {
+                continue;
+            };
+            if role.linux_abi() {
+                continue;
+            }
+            for i in 0..dir.pages() {
+                mailbox[dir.address() / PAGE + i] =
+                    Some(core::ptr::from_ref(&MAILBOXES[dir.index() + i]) as u64 | WB | perms);
+            }
+        }
+        let views = ram.file_views();
+        for (bank, &parent) in self.low_directory.0.iter().enumerate() {
+            let base = bank * STACK_TOP;
+            let mut expected = 0;
+            if base < ram.limit() {
+                expected = self.ram[bank].0.as_ptr() as u64 | 7;
+            }
+            let heap = ram.4.load(Relaxed);
+            let file_bank = views.is_some()
+                && base % LINUX_END >= heap / STACK_TOP * STACK_TOP
+                && base < 2 * LINUX_END;
+            if let Some(v) = views.filter(|_| file_bank) {
+                let table = if base < LINUX_END { &v.data } else { &v.exec };
+                expected = table[base % LINUX_END / STACK_TOP].0.as_ptr() as u64 | 7;
+            }
+            let jit_bank = NODE
+                && role.linux_abi()
+                && (jit::BASE..jit::BASE + 2 * jit::BACKED).contains(&base);
+            if jit_bank {
+                expected = ram.3.unwrap().4[(base - jit::BASE) / STACK_TOP].0.as_ptr() as u64 | 7;
+            }
+            assert_eq!(parent, expected, "EPT directory {bank}");
+            if parent == 0 {
+                continue;
+            }
+            for i in 0..512 {
+                let gpa = base + i * PAGE;
+                if jit_bank {
+                    let high = ram.3.unwrap();
+                    let [data, exec] = high.4.as_slice() else {
+                        panic!("missing JIT tables")
+                    };
+                    let a = data.0[i].get().bits();
+                    let b = exec.0[i].get().bits();
+                    let physical = high.1[i * PAGE..].as_ptr() as u64;
+                    assert!(a == 0 || a == physical | WB | 3);
+                    assert!(b == 0 || b == physical | WB | 5);
+                    let pte = ram.code_pte(i);
+                    let data_gpa = (jit::BASE + i * PAGE) as u64;
+                    match (a != 0, b != 0) {
+                        (false, false) => assert_eq!(pte, 0),
+                        (true, false) => {
+                            assert!(pte == data_gpa | USER_PTE || pte == data_gpa | STAGING_PTE)
+                        }
+                        (false, true) => {
+                            assert_eq!(pte, (data_gpa + jit::BACKED as u64) | USER_PTE)
+                        }
+                        (true, true) => panic!("writable and executable JIT aliases"),
+                    }
+                    continue;
+                }
+                let page = gpa % LINUX_END;
+                if base < ram.limit() {
+                    let pte = ram.table_word(0x6000 + page / PAGE * 8);
+                    if pte != 0 && pte & !4095 != page as u64 {
+                        assert_eq!(pte, (page + LINUX_END) as u64 | 0x65);
+                        assert!(file_bank);
+                        let grant = views.unwrap().exec[bank].0[i].get().bits();
+                        assert_eq!(grant, ram.physical(page).unwrap() | WB | READ | EXEC);
+                    }
+                }
+                let leaf = if let Some(v) = views.filter(|_| file_bank) {
+                    let normal = v.data[page / STACK_TOP].0[i].get().bits();
+                    let exec = v.exec[page / STACK_TOP].0[i].get().bits();
+                    if exec != 0 {
+                        assert_eq!(normal & 7, READ);
+                        assert_eq!(exec, ram.physical(page).unwrap() | WB | READ | EXEC);
+                    }
+                    if base >= LINUX_END {
+                        exec
+                    } else {
+                        normal
+                    }
+                } else {
+                    self.ram[bank].0[i].get().bits()
+                };
+                if base == 0 {
+                    if let Some(expected) = mailbox[i] {
+                        assert_eq!(leaf, expected);
+                        continue;
+                    }
+                }
+                if leaf == 0 {
+                    continue;
+                }
+                assert!(matches!(leaf & 4095, 49 | 51 | 53));
+                assert_eq!(leaf & !4095, ram.physical(page).unwrap());
+                if page < ENTRY && page < 0x6000 + ram.limit() / STACK_TOP * PAGE {
+                    assert_eq!(leaf & 7, READ);
+                }
+            }
+        }
+    }
+}
+impl Ram {
+    fn table_word(&self, address: usize) -> u64 {
+        let mut value = [0; 8];
+        assert!(self.read(address, &mut value));
+        u64::from_le_bytes(value)
+    }
+}
+
+#[test]
+fn walker_rejects_foreign_backing_and_ungranted_executable_view() {
+    static RAM: Ram = Ram::new();
+    static OTHER: Ram = Ram::new();
+    let mut ept = Ept::new();
+    let role = Role::App;
+    ept.init(
+        &RAM,
+        role,
+        include_bytes!(concat!(env!("GUEST_DIR"), "/app.elf")),
+    )
+    .unwrap();
+    let leaf = &ept.ram[0].0[ENTRY / PAGE];
+    let original = leaf.get();
+    leaf.set(OwnedPage::ram(&OTHER, ENTRY).unwrap().leaf(Perms::Execute));
+    assert!(std::panic::catch_unwind(|| ept.check_isolation(&RAM, role)).is_err());
+    leaf.set(original);
+    RAM.word(0x6000 + ENTRY / PAGE * 8, GuestPage::FileExec.encode(ENTRY));
+    assert!(std::panic::catch_unwind(|| ept.check_isolation(&RAM, role)).is_err());
+}

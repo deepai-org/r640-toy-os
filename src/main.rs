@@ -1,5 +1,10 @@
 #![no_std]
 #![no_main]
+#![deny(
+    clippy::undocumented_unsafe_blocks,
+    clippy::missing_safety_doc,
+    clippy::multiple_unsafe_ops_per_block
+)]
 #![deny(unsafe_op_in_unsafe_fn, static_mut_refs)]
 
 mod cpu;
@@ -57,6 +62,8 @@ static MAP: MemoryMap = MemoryMap {
     words: [const { AtomicU32::new(0) }; MAP_WORDS],
 };
 
+/// # Safety
+/// Firmware must supply the current image handle and live UEFI system and service tables.
 #[no_mangle]
 pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable) -> Status {
     // SAFETY: UEFI supplies a live, aligned system table and boot services
@@ -64,20 +71,26 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
     if !system.is_aligned() {
         return Status::INVALID_PARAMETER;
     }
-    let mut boot = unsafe {
-        let Some(system) = system.as_ref() else {
-            return Status::INVALID_PARAMETER;
-        };
-        if !system.boot_services.is_aligned() || !system.runtime_services.is_aligned() {
-            return Status::INVALID_PARAMETER;
-        }
-        let Some(services) = system.boot_services.as_ref() else {
-            return Status::INVALID_PARAMETER;
-        };
-        let Some(runtime) = system.runtime_services.as_ref() else {
-            return Status::INVALID_PARAMETER;
-        };
-        Boot { handle, system, services, runtime }
+    // SAFETY: the caller supplies the live system table; null is rejected.
+    let Some(system) = (unsafe { system.as_ref() }) else {
+        return Status::INVALID_PARAMETER;
+    };
+    if !system.boot_services.is_aligned() || !system.runtime_services.is_aligned() {
+        return Status::INVALID_PARAMETER;
+    }
+    // SAFETY: the system table identifies boot services valid until successful exit.
+    let Some(services) = (unsafe { system.boot_services.as_ref() }) else {
+        return Status::INVALID_PARAMETER;
+    };
+    // SAFETY: the firmware runtime-services table remains live throughout boot.
+    let Some(runtime) = (unsafe { system.runtime_services.as_ref() }) else {
+        return Status::INVALID_PARAMETER;
+    };
+    let mut boot = Boot {
+        handle,
+        system,
+        services,
+        runtime,
     };
     let (start, size) = match boot.image() {
         Ok(bounds) => bounds,
@@ -109,7 +122,7 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
         };
         match boot.exit(key) {
             Ok(()) => {
-                // Firmware has released the map and discovery has finished reading it.
+                // SAFETY: the initialized host tables cover the image; firmware has released the map and discovery has finished reading it.
                 unsafe { cpu::enter() }
             }
             Err((still_live, Status::INVALID_PARAMETER)) => boot = still_live,
@@ -130,18 +143,16 @@ impl Boot<'_> {
         let mut ptr = null_mut();
         // SAFETY: use the current image handle and the matching protocol GUID.
         // Success gives a live interface; copy the bounds before leaving boot services.
-        unsafe {
-            let status =
-                (self.services.handle_protocol)(self.handle, &LoadedImageProtocol::GUID, &mut ptr);
-            if status != Status::SUCCESS {
-                return Err(status);
-            }
-            let image = ptr
-                .cast::<LoadedImageProtocol>()
-                .as_ref()
-                .ok_or(Status::UNSUPPORTED)?;
-            Ok((image.image_base as u64, image.image_size))
+        let status = unsafe {
+            (self.services.handle_protocol)(self.handle, &LoadedImageProtocol::GUID, &mut ptr)
+        };
+        if status != Status::SUCCESS {
+            return Err(status);
         }
+        // SAFETY: firmware returned the interface for this exact protocol GUID.
+        let image =
+            unsafe { ptr.cast::<LoadedImageProtocol>().as_ref() }.ok_or(Status::UNSUPPORTED)?;
+        Ok((image.image_base as u64, image.image_size))
     }
     fn prepare(&mut self) -> Result<(), Status> {
         // SAFETY: disabling the live boot watchdog requires no data buffer.
@@ -151,12 +162,11 @@ impl Boot<'_> {
         }
         let mut time = uefi_raw::time::Time::default();
         // SAFETY: these services and the initialized output are live before ExitBootServices.
-        let (time_status, start, delay_status, end) = unsafe {
-            let time_status = (self.runtime.get_time)(&mut time, null_mut());
-            let start = ticks::read();
-            let status = (self.services.stall)(20_000);
-            (time_status, start, status, ticks::read())
-        };
+        let time_status = unsafe { (self.runtime.get_time)(&mut time, null_mut()) };
+        let start = ticks::read();
+        // SAFETY: boot services are live; Stall takes only a delay in microseconds.
+        let delay_status = unsafe { (self.services.stall)(20_000) };
+        let end = ticks::read();
         if delay_status == Status::SUCCESS {
             let epoch = (time_status == Status::SUCCESS)
                 .then(|| ticks::epoch(&time))
@@ -172,24 +182,25 @@ impl Boot<'_> {
         let (mut size, mut key, mut stride, mut version) = (size_of::<MemoryMap>(), 0, 0, 0);
         // SAFETY: this unique boot invocation owns MAP. The firmware call
         // finishes before the validated descriptors are read for discovery.
-        unsafe {
-            let status = (self.services.get_memory_map)(
+        let status = unsafe {
+            (self.services.get_memory_map)(
                 &mut size,
                 MAP.words.as_ptr().cast_mut().cast(),
                 &mut key,
                 &mut stride,
                 &mut version,
-            );
-            if status != Status::SUCCESS {
-                return Err(status);
-            }
-            if stride < 40 || stride % 4 != 0 || size % stride != 0 {
-                return Err(Status::UNSUPPORTED);
-            }
-            let words = MAP.words.get(..size / 4).ok_or(Status::UNSUPPORTED)?;
-            monitor::platform::discover(self.system, words, stride / 4)
-                .ok_or(Status::UNSUPPORTED)?;
+            )
+        };
+        if status != Status::SUCCESS {
+            return Err(status);
         }
+        if stride < 40 || stride % 4 != 0 || size % stride != 0 {
+            return Err(Status::UNSUPPORTED);
+        }
+        let words = MAP.words.get(..size / 4).ok_or(Status::UNSUPPORTED)?;
+        // SAFETY: the validated live firmware map and system table belong to this boot token.
+        unsafe { monitor::platform::discover(self.system, words, stride / 4) }
+            .ok_or(Status::UNSUPPORTED)?;
         Ok(key)
     }
     fn exit(self, key: usize) -> Result<(), (Self, Status)> {

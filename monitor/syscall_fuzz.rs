@@ -34,8 +34,8 @@ impl Generator {
 fn generated_linux_syscalls_preserve_private_memory_and_bound_ipc() {
     static HIGH: memory::LinuxPages = memory::LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
-    Ept::new()
-        .init(&RAM, Role::Linux, include_bytes!(env!("LINUX_HTTPD")))
+    let mut ept = Ept::new();
+    ept.init(&RAM, Role::Linux, include_bytes!(env!("LINUX_HTTPD")))
         .unwrap();
     let mut protected = [0; 32];
     assert!(RAM.read(memory::GDT, &mut protected));
@@ -133,6 +133,7 @@ fn generated_linux_syscalls_preserve_private_memory_and_bound_ipc() {
                 }
                 Received::Invalid => panic!("invalid outgoing IPC: {context:?}"),
             }
+            ept.check_isolation(&RAM, Role::Linux);
             let mut after = [0; 32];
             assert!(RAM.read(memory::GDT, &mut after));
             assert_eq!(after, protected, "{context:?}");

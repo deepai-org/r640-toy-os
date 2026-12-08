@@ -1,5 +1,5 @@
 use super::fields::*;
-use crate::cpu::{cr4, msr, write_msr, MsrRead, MsrWrite};
+use crate::cpu::{cr0, cr3, cr4, fixed, msr, write_msr, MsrRead, MsrWrite};
 // Intel SDM vol. 3, VMCS field encodings and VM-entry checks. Single physical CPU.
 use super::memory::{Table, GDT, TSS};
 use core::arch::{asm, global_asm};
@@ -39,52 +39,35 @@ impl Registers {
     }
 }
 
+// VMX reports VMfailInvalid/Valid in CF/ZF. Keep the status capture adjacent
+// to each instruction; INVEPT takes a 128-bit descriptor, unlike VMXON.
+macro_rules! checked_vmx {
+    ($instruction:literal, $($operands:tt)*) => {{
+        let failed: u8;
+        // SAFETY: private call sites below establish the instruction-specific
+        // VMX mode, operand lifetime, ownership, and descriptor width.
+        unsafe { asm!($instruction, "setna {bad}", $($operands)* bad = lateout(reg_byte) failed, options(nostack)) }
+        (failed == 0).then_some(())
+    }};
+}
 pub fn read(field: u64) -> Option<u64> {
     let val: u64;
-    let bad: u8;
-    unsafe {
-        asm!("vmread {v}, {f}","setna {b}",v=out(reg)val,f=in(reg)field,b=lateout(reg_byte)bad,options(nostack));
-    }
-    (bad == 0).then_some(val)
+    // Current VMCS belongs to this core. VMfail discards the output.
+    checked_vmx!("vmread {v}, {f}", v = out(reg) val, f = in(reg) field,)?;
+    Some(val)
 }
 // Called on the entering logical CPU with the translation rendezvous held.
 // A core returning after a permission change may still cache the old leaves.
 pub fn invalidate_current_ept() -> Option<()> {
     let descriptor = [read(EPT_POINTER)?, 0u64];
-    let failed: u8;
-    // SAFETY: VMX root mode, checked single-context support, and a readable
-    // 128-bit descriptor containing the selected VMCS's validated EPTP.
-    unsafe {
-        asm!("invept {kind}, [{desc}]", "setna {bad}",
-             kind = in(reg) 1usize, desc = in(reg) descriptor.as_ptr(),
-             bad = lateout(reg_byte) failed, options(nostack));
-    }
-    (failed == 0).then_some(())
-}
-
-fn fixed(value: u64, required: MsrRead, allowed: MsrRead) -> u64 {
-    (value | msr(required)) & msr(allowed)
+    // Checked single-context support, current EPTP and a live 128-bit descriptor.
+    checked_vmx!("invept {kind}, [{desc}]", kind = in(reg) 1usize, desc = in(reg) descriptor.as_ptr(),)
 }
 fn control(cap: MsrRead, want: u32) -> Option<u64> {
     let limits = msr(cap);
     let actual = (want | limits as u32) & (limits >> 32) as u32;
     (actual & want == want).then_some(u64::from(actual))
 }
-fn cr0() -> u64 {
-    let v;
-    unsafe {
-        asm!("mov {}, cr0",out(reg)v,options(nomem,nostack));
-    }
-    v
-}
-fn cr3() -> u64 {
-    let v;
-    unsafe {
-        asm!("mov {}, cr3",out(reg)v,options(nomem,nostack));
-    }
-    v
-}
-
 #[repr(C, packed)]
 #[derive(Default)]
 struct DescriptorReg {
@@ -133,7 +116,7 @@ impl Hardware {
             return None;
         }
         const SINGLE_CONTEXT_INVEPT: u64 = (1 << 20) | (1 << 25);
-        if !super::memory::workload::FILES.is_empty() && ept & SINGLE_CONTEXT_INVEPT != SINGLE_CONTEXT_INVEPT {
+        if (super::memory::NODE || !super::memory::workload::FILES.is_empty()) && ept & SINGLE_CONTEXT_INVEPT != SINGLE_CONTEXT_INVEPT {
             return None;
         }
         let features = core::arch::x86_64::__cpuid_count(7, 0).edx;
@@ -153,32 +136,22 @@ impl Hardware {
         }
         // All domains use the same restrictive speculation policy. The guests
         // cannot write MSRs. Preserve additional restrictions set by firmware.
+        static ENABLED: [core::sync::atomic::AtomicBool; super::CORES] =
+            [const { core::sync::atomic::AtomicBool::new(false) }; super::CORES];
+        // Claim before the first hardware mutation. A partial setup cannot be retried.
+        if ENABLED[crate::smp::current_index()?].swap(true, Relaxed) { return None; }
         write_msr(MsrWrite::RestrictSpeculation);
         // This polling monitor has no maskable interrupt consumers. CR8 masks
         // ordinary local-APIC fixed vectors before they can cause VM exits.
-        unsafe {
-            asm!("mov cr8, {}", in(reg) 15u64, options(nostack));
-        }
-        let (a, b) = (
-            fixed(cr0(), MsrRead::Cr0Fixed0, MsrRead::Cr0Fixed1),
-            fixed(cr4() | 1 << 13, MsrRead::Cr4Fixed0, MsrRead::Cr4Fixed1),
-        );
-        unsafe {
-            asm!("mov cr0, {}","mov cr4, {}",in(reg)a,in(reg)b,options(nostack));
-        }
+        crate::cpu::prepare_vmx_controls();
         let revision = basic as u32 & 0x7fffffff;
         region.0[0] = revision.into();
         let addr = region.addr();
         if basic & (1 << 48) != 0 && addr >> 32 != 0 {
             return None;
         }
-        let fail: u8;
-        unsafe {
-            asm!("vmxon [{p}]","setna {b}",p=in(reg)&addr,b=out(reg_byte)fail,options(nostack));
-        }
-        if fail != 0 {
-            return None;
-        }
+        // Fresh, private aligned VMXON region initialized with this CPU's revision.
+        checked_vmx!("vmxon [{p}]", p = in(reg) &addr,)?;
         let tr = tss.0.as_ptr() as u64;
         tss.0[102] = 104;
         gdt[3].store(
@@ -187,6 +160,7 @@ impl Hardware {
         );
         gdt[4].store(tr >> 32, Relaxed);
         let mut idt = DescriptorReg::default();
+        // SAFETY: GDT slot 3 describes this core’s live TSS; SIDT writes the packed 10-byte operand.
         unsafe {
             asm!("ltr ax","sidt [{p}]",p=in(reg)&mut idt,in("ax")24u16,options(nostack));
         }
@@ -228,23 +202,16 @@ impl Cpu {
     // The current owner must complete this operation before another loads it.
     pub fn detach(&mut self) -> Option<()> {
         let addr = self.vmcs.addr();
-        let b: u8;
-        unsafe {
-            asm!("vmclear [{p}]","setna {b}",p=in(reg)&addr,b=out(reg_byte)b,options(nostack));
-        }
-        if b != 0 {
-            return None;
-        }
+        // Exclusive vCPU ownership pins its VMCS until VMCLEAR completes.
+        checked_vmx!("vmclear [{p}]", p = in(reg) &addr,)?;
         self.launched = false;
         Some(())
     }
     pub fn select(&self) -> Option<()> {
         let addr = self.vmcs.addr();
-        let b: u8;
-        unsafe {
-            asm!("vmptrld [{p}]","setna {b}",p=in(reg)&addr,b=out(reg_byte)b,options(nostack));
-        }
-        (b == 0).then_some(())
+        // The queue claim excludes another CPU loading this VMCS.
+        checked_vmx!("vmptrld [{p}]", p = in(reg) &addr,)
+
     }
     pub fn run(&mut self, changed_vm: bool) -> Option<(u64, bool)> {
         self.select()?;
@@ -256,6 +223,8 @@ impl Cpu {
             write_msr(MsrWrite::PredictorBarrier); // IA32_PRED_CMD.IBPB
             write_msr(MsrWrite::FlushL1d); // IA32_FLUSH_CMD.L1D_FLUSH also clears MDS buffers
         }
+        // SAFETY: select installed this exclusively held VMCS, attach wrote its host
+        // state on this CPU, and switch.S uses the offsets of this aligned Registers.
         if unsafe { run_vcpu(&mut self.regs, u32::from(self.launched)) } != 0 {
             return None;
         }
@@ -270,11 +239,9 @@ pub use vmcs::{advance, linux_fs, resume_syscall, user_state, UserState};
 mod vmcs {
     use super::*;
     fn write(field: u64, val: u64) -> Option<()> {
-        let bad: u8;
-        unsafe {
-            asm!("vmwrite {f}, {v}","setna {b}",f=in(reg)field,v=in(reg)val,b=lateout(reg_byte)bad,options(nostack));
-        }
-        (bad == 0).then_some(())
+        // Field and value come from the private VMCS setup or typed runtime updates.
+        checked_vmx!("vmwrite {f}, {v}", f = in(reg) field, v = in(reg) val,)
+
     }
     impl Cpu {
         pub fn attach(&mut self, hw: &Hardware) -> Option<()> {

@@ -150,16 +150,20 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert!(ram.prepare_code(addr, PAGE, 7).is_ok());
                 let (backing, perms) = ept.jit_translation(ram, addr).unwrap();
                 assert_eq!(perms, 3);
+                ept.check_isolation(ram, role);
                 assert_eq!(ept.jit_translation(ram, addr + jit::BACKED), None);
                 assert!(ram.code_fault(addr + jit::BACKED, 2)); // stale write exit
                 assert!(ram.code_fault(addr, 4));
                 assert!(ram.code_fault(addr, 4)); // stale fetch exit
                 assert_eq!(ept.jit_translation(ram, addr), Some((backing, 5)));
+                ept.check_isolation(ram, role);
                 assert_eq!(ram.discard(addr, PAGE), Err(13));
                 assert!(ram.code_fault(addr + jit::BACKED, 2));
                 assert_eq!(ept.jit_translation(ram, addr), Some((backing, 3)));
+                ept.check_isolation(ram, role);
                 assert!(ram.release_code_range(addr, size).is_ok());
                 assert_eq!(ept.jit_translation(ram, addr), None);
+                ept.check_isolation(ram, role);
                 assert!(!ram.code_fault(addr, 4));
             }
             let base = if RAM[i].start(role).0 >= 4 << 20 {
@@ -212,9 +216,10 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert_ne!(rip, values[9]);
                 assert_eq!(ept.permissions(values[9] as usize), 5);
                 assert_eq!(values[4], 56);
-                let initial = ram.file_generation().unwrap();
+                let initial = ram.ept_generation().unwrap();
                 let addr = ram.map_file(loader, PAGE, 0, PAGE, 5, false).unwrap();
-                assert_eq!(ram.file_generation(), Some(initial + 1));
+                assert_eq!(ram.ept_generation(), Some(initial + 1));
+                ept.check_isolation(ram, role);
                 let mut first = [0; 8];
                 assert!(ram.read(addr, &mut first));
                 assert_eq!(first, loader[PAGE..PAGE + 8]);
@@ -230,9 +235,10 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 ram.change_anonymous(addr, PAGE, Some(3)).unwrap();
                 assert_eq!((ept.permissions(addr), ept.permissions(alias)), (3, 0));
                 assert!(ram.user_range(addr, 1, true) && ram.write(addr, &[0x42]));
-                assert_eq!(ram.file_generation(), Some(initial + 2));
+                assert_eq!(ram.ept_generation(), Some(initial + 2));
+                ept.check_isolation(ram, role);
                 ram.change_anonymous(addr, PAGE, Some(1)).unwrap();
-                assert_eq!(ram.file_generation(), Some(initial + 2));
+                assert_eq!(ram.ept_generation(), Some(initial + 2));
                 assert_eq!(entry(0x6000 + addr / PAGE * 8) & !4095, addr as u64);
                 assert_eq!(ept.permissions(alias), 0);
                 assert!(!ram.user_range(addr, 1, true));
@@ -240,6 +246,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert!(ram.read(addr, &mut first));
                 assert_eq!(first, loader[PAGE..PAGE + 8]);
                 ram.change_anonymous(addr, PAGE, None).unwrap();
+                ept.check_isolation(ram, role);
                 assert_eq!(ept.permissions(alias), 0);
             }
             let floor = RAM[i].program_break(0);
