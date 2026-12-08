@@ -172,6 +172,9 @@ fn socket_packets_and_ethernet_frames() {
         abi::CONNECT,
         abi::SELECT,
         abi::POLL,
+        abi::EPOLL_CREATE1,
+        abi::EVENTFD2,
+        abi::PIPE2,
         abi::EPOLL_CTL,
         abi::EPOLL_PWAIT,
         abi::READ,
@@ -187,6 +190,23 @@ fn socket_packets_and_ethernet_frames() {
     ];
     let mut replies = 0;
     for round in 0..rounds {
+        // All four callers may legitimately block indefinitely. Start a fresh
+        // stateful trace periodically so the rest of the corpus still executes.
+        if round != 0 && round % 1024 == 0 {
+            for slot in 0..THREAD_SLOTS {
+                let kernel = link::Link::socket_endpoint(slot);
+                let client = Endpoint {
+                    outbound: Direction::SocketCall,
+                    own: kernel.peer,
+                    peer: kernel.own,
+                };
+                kernel.receive(&mut packet);
+                client.receive(&mut reply);
+                client.own.monotonic_ms.store(0, Relaxed);
+            }
+            service = sockets::Sockets::new();
+            seed_stream(&mut service, &mac);
+        }
         let slot = round % THREAD_SLOTS;
         let endpoint = Endpoint {
             outbound: Direction::SocketCall,
@@ -198,8 +218,19 @@ fn socket_packets_and_ethernet_frames() {
             assert!((8..=reply.len()).contains(&n));
             replies += 1;
         }
-        let nr = calls[random.next() as usize % calls.len()];
-        let mut args = [nr, random.next() % 10, random.field(), random.field()];
+        let nr = if round % 19 == 0 {
+            random.next()
+        } else {
+            calls[random.next() as usize % calls.len()]
+        };
+        // Keep real stream handles common, alongside event descriptors,
+        // arbitrary select bitsets and out-of-range descriptor numbers.
+        let fd = if round % 3 == 0 {
+            random.field()
+        } else {
+            random.next() % 10
+        };
+        let mut args = [nr, fd, random.field(), random.field()];
         let mut n = random.next() as usize % (abi::LIMIT + 1);
         for byte in &mut packet[abi::HEADER..abi::HEADER + n] {
             *byte = random.next() as u8;
