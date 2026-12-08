@@ -13,20 +13,14 @@ struct Page([AtomicU8; 4096]);
 static TRANSFER: Page = Page([const { AtomicU8::new(0) }; 4096]);
 
 fn request(operation: u32, endpoint: u32, length: usize) -> usize {
-    let result: u32;
-    // CPUID is available at CPL3 and always exits in VMX non-root mode.
-    // RBX is callee-preserved under the guest ABI; preserve it explicitly.
-    unsafe {
-        asm!("push rbx", "cpuid", "pop rbx", inout("eax") LEAF => result,
-        inout("ecx") operation => _, inout("edx") endpoint => _,
-        in("esi") length as u32);
-    }
-    result as usize
+    let argument = ((length as u32) << 1) | endpoint;
+    core::arch::x86_64::__cpuid_count(operation, argument).eax as usize
 }
 
 pub fn stop() -> ! {
-    loop {
-        request(STOP, 0, 0);
+    // An intercepted invalid opcode retires just the calling VM.
+    unsafe {
+        asm!("ud2", options(noreturn, nostack));
     }
 }
 

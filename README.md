@@ -14,8 +14,8 @@ and the VMX preemption timer.
 | NIC driver | Reset and poll the I350, manage DMA descriptors and packet buffers | Access to four register pages in the assigned NIC's BAR and one kernel endpoint. |
 
 The monitor owns PCI configuration, VMCS state, EPT, VT-d, scheduling and
-four single-message mailboxes. Guest code uses an intercepted CPUID leaf to
-send, receive, or stop. The monitor derives the caller from the active vCPU,
+four single-message mailboxes. Guest code uses intercepted CPUID leaves to
+send or receive. The monitor derives the caller from the active vCPU,
 looks up its local endpoint, validates the message size, and copies through a
 fixed page private to that guest. There is no shared guest RAM or app-to-driver
 endpoint. Full mailboxes drop new messages. The kernel retains one UDP reply
@@ -27,7 +27,7 @@ Each guest has its own EPT root. Code pages are read/execute, mutable pages
 are read/write, and all other guest addresses are unmapped. The monitor
 intercepts port I/O, MSRs, exceptions and unrecognized guest calls. An
 unexpected guest exit retires that VM. Retiring the driver also disables PCI
-bus mastering. The boot framebuffer reports the stopped role and exit reason.
+bus mastering.
 
 The monitor locates the I350's DMA remapping hardware through ACPI DMAR.
 It installs one requester context and an empty interrupt-remapping table before
@@ -95,7 +95,7 @@ explicit buffer permissions. Keep PCI configuration and the remapping tables
 in the monitor. The current device assignment is static at boot.
 
 Unsafe Rust is concentrated in firmware handoff, descriptor tables, privileged
-instructions, ACPI reads, framebuffer and device register access, and the
+instructions, ACPI reads, device register access, and the
 guest-call boundary. The application, kernel packet parser and kernel service
 forbid unsafe Rust. The older single-kernel design remains available at
 commit `f178b18`.

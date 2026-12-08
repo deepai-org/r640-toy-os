@@ -19,10 +19,6 @@ run_vcpu:
     mov $0x6c14, %eax       // HOST_RSP
     vmwrite %rsp, %rax
     jbe enter_failed
-    lea vm_exit(%rip), %r8
-    mov $0x6c16, %eax       // HOST_RIP
-    vmwrite %r8, %rax
-    jbe enter_failed
     fxrstor64 128(%rcx)
     mov 120(%rcx), %rax
     mov %rax, %cr2
@@ -50,6 +46,7 @@ resume:
 enter_failed:
     mov $1, %eax
     jmp restore_host
+.globl vm_exit
 vm_exit:
     push %r15
     push %r14

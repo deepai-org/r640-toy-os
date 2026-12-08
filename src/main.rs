@@ -3,7 +3,6 @@
 #![deny(unsafe_op_in_unsafe_fn, static_mut_refs)]
 
 mod cpu;
-mod display;
 #[path = "../monitor/mod.rs"]
 mod monitor;
 use core::mem::size_of;
@@ -58,12 +57,7 @@ static mut MAP: MemoryMap = MemoryMap {
 pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable) -> Status {
     // SAFETY: UEFI supplies a live system and boot-services table to this entry point.
     let boot = unsafe { &*(*system).boot_services };
-    unsafe {
-        display::capture(boot);
-    }
-    display::report(0x00000001);
     if unsafe { monitor::platform::discover(&*system) }.is_none() {
-        display::report(0xdead0001);
         return Status::UNSUPPORTED;
     }
     let mut image = null_mut();

@@ -4,7 +4,12 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 global_asm!(include_str!("../entry.S"), options(att_syntax));
 extern "win64" {
-    fn enter_kernel(root: *const u64, stack_top: *mut u8, gdtr: *const TableRegister) -> !;
+    fn enter_kernel(
+        root: *const u64,
+        stack_top: *mut u8,
+        gdtr: *const TableRegister,
+        new_cr4: u64,
+    ) -> !;
     fn fault_halt() -> !;
     fn ignore_nmi();
 }
@@ -47,7 +52,7 @@ pub unsafe fn enter(root: *const u64) -> ! {
         .cast::<u8>()
         .wrapping_add(size_of::<Stack>());
     // SAFETY: top is one past the aligned static stack, and entry.S uses the Win64 ABI.
-    unsafe { enter_kernel(root, top, &gdtr) }
+    unsafe { enter_kernel(root, top, &gdtr, cr4() & !(1 << 7)) }
 }
 
 // A long-mode interrupt gate is two 64-bit words. The CPU only reads them
@@ -78,4 +83,12 @@ extern "win64" fn kernel() -> ! {
         asm!("lidt [{}]", in(reg) &register, options(readonly,nostack,preserves_flags));
     }
     crate::monitor::run()
+}
+
+pub(crate) fn cr4() -> u64 {
+    let v;
+    unsafe {
+        asm!("mov {}, cr4",out(reg)v,options(nomem,nostack));
+    }
+    v
 }

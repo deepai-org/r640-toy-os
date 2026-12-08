@@ -1,4 +1,4 @@
-// Microsoft x64 ABI: RCX = physical PML4, RDX = aligned stack top, R8 = GDTR operand.
+// Microsoft x64 ABI: RCX = physical PML4, RDX = aligned stack top, R8 = GDTR operand, R9 = CR4 with PGE cleared.
 .text
 .globl enter_kernel
 enter_kernel:
@@ -21,9 +21,7 @@ segments_ready:
     mov %ax, %gs
     // Clear global-page enable to flush old global translations; CR3 then
     // selects the kernel identity map. RIP and RSP keep their addresses.
-    mov %cr4, %rax
-    btr $7, %rax
-    mov %rax, %cr4
+    mov %r9, %cr4
     mov %rcx, %cr3
     // Reserve the caller-provided shadow space required by the x64 C ABI.
     sub $32, %rsp

@@ -50,6 +50,4 @@ pub const GUEST_ES_ACCESS: u64 = 0x4814;
 pub const GUEST_ES_BASE: u64 = 0x6806;
 pub const EXIT_REASON: u64 = 0x4402;
 pub const EXIT_INSTRUCTION_LENGTH: u64 = 0x440c;
-pub const INSTRUCTION_ERROR: u64 = 0x4400;
-pub const EXIT_INTERRUPT_INFO: u64 = 0x4404;
-pub const GUEST_PHYSICAL_ADDRESS: u64 = 0x2400;
+pub const HOST_RIP: u64 = 0x6c16;

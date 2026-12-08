@@ -1,7 +1,6 @@
 mod abi;
 mod channel;
 mod fields;
-use fields::*;
 mod memory;
 pub mod platform;
 mod vmx;
@@ -39,92 +38,65 @@ pub fn run() -> ! {
     // Single boot CPU, one entry after ExitBootServices. Static backing storage
     // stays pinned for as long as VMX and DMA translation use its addresses.
     let monitor = unsafe { &mut *(&raw mut MONITOR) };
-    if let Err(code) = monitor.start() {
-        crate::display::report(code);
-    }
+    monitor.start();
     platform::command(false);
     crate::cpu::halt()
 }
 impl Monitor {
-    fn start(&mut self) -> Result<(), u32> {
+    fn start(&mut self) -> Option<()> {
         platform::command(false);
-        let hw = vmx::Hardware::enable(&mut self.vmxon, &mut self.tss, &crate::cpu::GDT)
-            .ok_or(0x100u32)?;
+        let hw = vmx::Hardware::enable(&mut self.vmxon, &mut self.tss, &crate::cpu::GDT)?;
         let mut dma_size = 0;
         for (i, role) in ROLES.into_iter().enumerate() {
             let bar = (role == Role::Nic).then(|| platform::BAR.load(Relaxed));
-            let size = self.epts[i]
-                .init(&RAM[i], role, IMAGES[i], bar)
-                .ok_or(0x200 + i as u32)?;
+            let size = self.epts[i].init(&RAM[i], role, IMAGES[i], bar)?;
             if role == Role::Nic {
                 dma_size = size;
             }
-            self.cpus[i]
-                .init(&hw, self.epts[i].pointer(), role)
-                .ok_or(0x300 + i as u32)?;
+            self.cpus[i].init(&hw, self.epts[i].pointer(), role)?;
         }
-        self.domain
-            .install(
-                platform::DRHD.load(Relaxed),
-                platform::NIC.load(Relaxed) as u16,
-                &RAM[2],
-                dma_size,
-            )
-            .ok_or(0x400u32)?;
+        self.domain.install(
+            platform::DRHD.load(Relaxed),
+            platform::NIC.load(Relaxed) as u16,
+            &RAM[2],
+            dma_size,
+        )?;
         platform::command(true);
-        crate::display::report(0x600d0000);
         loop {
             for (i, role) in ROLES.into_iter().enumerate() {
                 let cpu = &mut self.cpus[i];
                 if !cpu.alive {
                     continue;
                 }
-                let reason = cpu.run().ok_or_else(|| {
-                    0x50000000
-                        | (i as u32) << 16
-                        | vmx::read(INSTRUCTION_ERROR).unwrap_or(0xffff) as u32
-                })?;
+                let reason = cpu.run()?;
                 if reason == 52 {
                     continue;
                 } // VMX preemption timer
-                if reason != 10 || cpu.regs.gpr[0] as u32 != abi::LEAF {
+                let operation = cpu.regs.gpr[0] as u32;
+                if reason != 10 || !matches!(operation, abi::SEND | abi::RECEIVE) {
                     cpu.alive = false;
-                    crate::display::report(0xe0000000 | ((i as u32) << 20) | reason as u32);
-                    crate::display::report(vmx::read(GUEST_RIP).unwrap_or(0) as u32);
-                    crate::display::report(vmx::read(EXIT_INTERRUPT_INFO).unwrap_or(0) as u32);
-                    crate::display::report(vmx::read(GUEST_PHYSICAL_ADDRESS).unwrap_or(0) as u32);
                     if role == Role::Nic {
                         platform::command(false);
                     }
                     continue;
                 }
-                let endpoint = cpu.regs.gpr[3] as u32;
-                let result = match cpu.regs.gpr[2] as u32 {
-                    abi::SEND => {
-                        let size = cpu.regs.gpr[4] as usize;
-                        if let Some(out) = self.scratch.get_mut(..size) {
-                            RAM[i].read(TRANSFER, out);
-                            u64::from(self.channels.send(role, endpoint, out))
-                        } else {
-                            0
-                        }
-                    }
-                    abi::RECEIVE => {
-                        let size = self.channels.receive(role, endpoint, &mut self.scratch);
-                        RAM[i].write(TRANSFER, &self.scratch[..size]);
-                        size as u64
-                    }
-                    abi::STOP => {
-                        cpu.alive = false;
-                        if role == Role::Nic {
-                            platform::command(false);
-                        }
+                let argument = cpu.regs.gpr[2] as u32;
+                let endpoint = argument & 1;
+                let result = if operation == abi::SEND {
+                    let size = (argument >> 1) as usize;
+                    if let Some(out) = self.scratch.get_mut(..size) {
+                        RAM[i].read(TRANSFER, out);
+                        u64::from(self.channels.send(role, endpoint, out))
+                    } else {
                         0
                     }
-                    _ => 0,
+                } else {
+                    let size = self.channels.receive(role, endpoint, &mut self.scratch);
+                    RAM[i].write(TRANSFER, &self.scratch[..size]);
+                    size as u64
                 };
                 cpu.regs.gpr[0] = result;
-                cpu.advance().ok_or(0x510u32)?;
+                cpu.advance()?;
             }
         }
     }

@@ -1,4 +1,5 @@
 use super::fields::*;
+use crate::cpu::cr4;
 // Intel SDM vol. 3, VMCS field encodings and VM-entry checks. Single physical CPU.
 use super::{
     channel::Role,
@@ -7,6 +8,7 @@ use super::{
 use core::arch::{asm, global_asm};
 global_asm!(include_str!("switch.S"), options(att_syntax));
 extern "win64" {
+    fn vm_exit();
     fn run_vcpu(context: *mut Registers, launched: u32) -> u32;
 }
 
@@ -73,13 +75,6 @@ fn cr3() -> u64 {
     let v;
     unsafe {
         asm!("mov {}, cr3",out(reg)v,options(nomem,nostack));
-    }
-    v
-}
-fn cr4() -> u64 {
-    let v;
-    unsafe {
-        asm!("mov {}, cr4",out(reg)v,options(nomem,nostack));
     }
     v
 }
@@ -206,6 +201,7 @@ impl Cpu {
             return None;
         }
         self.select()?;
+        write(HOST_RIP, vm_exit as *const () as u64)?;
         // External interrupts, NMIs, preemption timer. All port I/O, MSRs,
         // debug/control-register accesses and exceptions trap to the monitor.
         write(PIN_CONTROLS, control(0x48d, 1 | 8 | (1 << 6))?)?;

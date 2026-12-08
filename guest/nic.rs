@@ -94,7 +94,7 @@ impl Port {
             spin_loop();
         }
     }
-    fn open() -> Option<(Self, [u8; 6])> {
+    fn open() -> (Self, [u8; 6]) {
         // The monitor translates only this I350 register aperture through EPT.
         let port = Self(0x8000_0000usize as *mut u32);
         const CTRL: usize = 0;
@@ -128,14 +128,12 @@ impl Port {
             (high >> 8) as u8,
         ];
         port.write(RAH, high | (1 << 31));
-        Some((port, mac))
+        (port, mac)
     }
 }
 
 pub(super) fn run() -> ! {
-    let Some((port, mac)) = Port::open() else {
-        crate::link::stop()
-    };
+    let (port, mac) = Port::open();
     // DMA storage contains only atomic integers. Never lend device-owned memory
     // to the packet parser. Stage each completed frame in ordinary CPU-owned RAM.
     let mut link = crate::link::Link::first();
