@@ -60,6 +60,7 @@ pub struct Server {
     used: usize,
     unacked: [u8; WEB_LIMIT],
     in_flight: usize,
+    peer_window: usize,
     retry_at: u64,
 }
 impl Server {
@@ -80,6 +81,7 @@ impl Server {
             used: 0,
             unacked: [0; WEB_LIMIT],
             in_flight: 0,
+            peer_window: 0,
             retry_at: 0,
         }
     }
@@ -192,6 +194,7 @@ impl Server {
                 return None;
             }
             self.rx = sequence.wrapping_add(1);
+            self.peer_window = word(t, 14) as usize;
             self.phase = Phase::Reading;
             return self.emit(out, self.tx, ACK, &[]);
         }
@@ -262,6 +265,7 @@ impl Server {
         if sequence != self.rx {
             return self.emit(out, self.tx, ACK, &[]);
         }
+        self.peer_window = word(t, 14) as usize;
         if self.phase == Phase::Handshake {
             self.phase = Phase::Reading;
         }
@@ -347,8 +351,12 @@ impl Server {
     pub fn window_update(&self, out: &mut [u8]) -> Option<usize> {
         self.emit(out, self.tx.wrapping_add(self.in_flight as u32), ACK, &[])
     }
+    pub fn connecting(&self) -> bool {
+        matches!(self.phase, Phase::Resolving | Phase::Connecting)
+    }
     pub fn writable(&self) -> usize {
-        WEB_LIMIT - self.in_flight
+        if self.phase != Phase::Reading { return 0; }
+        WEB_LIMIT.min(self.peer_window).saturating_sub(self.in_flight)
     }
     pub fn stream_write(&mut self, body: &[u8], now: u64, out: &mut [u8]) -> Option<usize> {
         let end = self.in_flight.checked_add(body.len())?;

@@ -1,23 +1,23 @@
 #![forbid(unsafe_code)]
 use super::{channel, fields, interrupt, memory, nic, nic_abi, platform, vmx, vtd};
-use channel::Role;
+use channel::{Role, SQL_RECOVERY_TEST};
 use core::sync::atomic::Ordering::Relaxed;
 use memory::{Ept, Ram, Table};
 const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti");
 const ROLES: [Role; 5] = [
-    Role::App,
+    if SQL_RECOVERY_TEST { Role::SqlRecovery } else { Role::App },
     Role::Kernel,
     Role::Nic,
-    if SSH { Role::Shell } else { Role::Web },
+    if SSH { Role::Shell } else if SQL_RECOVERY_TEST { Role::SqlWriter } else { Role::Web },
     Role::Linux,
 ];
 const IMAGES: [&[u8]; 5] = [
-    include_bytes!(concat!(env!("GUEST_DIR"), "/app.elf")),
+    if SQL_RECOVERY_TEST { include_bytes!(env!("LINUX_HTTPD")) } else { include_bytes!(concat!(env!("GUEST_DIR"), "/app.elf")) },
     include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")),
     include_bytes!(concat!(env!("GUEST_DIR"), "/driver.elf")),
     if SSH {
         include_bytes!(env!("SHELL_ELF"))
-    } else {
+    } else if SQL_RECOVERY_TEST { include_bytes!(env!("LINUX_HTTPD")) } else {
         include_bytes!(concat!(env!("GUEST_DIR"), "/web.elf"))
     },
     include_bytes!(env!("LINUX_HTTPD")),
@@ -26,20 +26,27 @@ const LINUX_ID: usize = 4;
 const VCPUS: usize = LINUX_ID + channel::THREAD_SLOTS;
 static LIVE_THREADS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
 static THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
-    super::threads::Threads::with_endpoint(0, channel::THREAD_SLOTS - SSH as usize),
+    super::threads::Threads::with_endpoint(0, if SQL_RECOVERY_TEST { 1 } else { channel::THREAD_SLOTS - SSH as usize }),
 );
 static SHELL_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
     super::threads::Threads::with_endpoint(channel::THREAD_SLOTS - 1, 1),
 );
+static RECOVERY_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
+    super::threads::Threads::with_endpoint(2, 1),
+);
+// The initializer, interrupted writer and recovery reader each own a new
+// process image. Only the kernel guest and its RAM filesystem survive.
+static SQL_STAGE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 static LINUX_TRANSLATIONS: super::rendezvous::Rendezvous = super::rendezvous::Rendezvous::new();
 static LINUX_PAGES: super::memory::LinuxPages = super::memory::LinuxPages::new();
-static SHELL_PAGES: [super::memory::LinuxPages; SSH as usize] =
-    [const { super::memory::LinuxPages::new() }; SSH as usize];
+static SHELL_PAGES: [super::memory::LinuxPages; (SSH || SQL_RECOVERY_TEST) as usize] =
+    [const { super::memory::LinuxPages::new() }; (SSH || SQL_RECOVERY_TEST) as usize];
+static RECOVERY_PAGES: [super::memory::LinuxPages; SQL_RECOVERY_TEST as usize] = [const { super::memory::LinuxPages::new() }; SQL_RECOVERY_TEST as usize];
 static RAM: [Ram; 5] = [
+    if SQL_RECOVERY_TEST { Ram::with_linux_pages(&RECOVERY_PAGES[0]) } else { Ram::new() },
     Ram::new(),
     Ram::new(),
-    Ram::new(),
-    if SSH {
+    if SSH || SQL_RECOVERY_TEST {
         Ram::with_linux_pages(&SHELL_PAGES[0])
     } else {
         Ram::new()
@@ -68,7 +75,14 @@ fn run_core(
         let live = ((1 << LINUX_ID) - 1)
             | (LIVE_THREADS.load(core::sync::atomic::Ordering::Acquire) << LINUX_ID);
         let sleeping = usize::from(APP_BELL.parked()) | (usize::from(WEB_BELL.parked()) << 3);
-        if let Some(turn) = RUN_QUEUE.claim(eligible & live & !sleeping, cursor) {
+        let staged = if SQL_RECOVERY_TEST {
+            match SQL_STAGE.load(core::sync::atomic::Ordering::Acquire) {
+                0 => !(1 | 1 << 3),
+                1 => !1,
+                _ => usize::MAX,
+            }
+        } else { usize::MAX };
+        if let Some(turn) = RUN_QUEUE.claim(eligible & live & staged & !sleeping, cursor) {
             let id = turn.id();
             cursor = id + 1;
             match run(id, &mut previous) {
@@ -182,7 +196,7 @@ impl Monitor {
                         RAM[i].start(role),
                         super::policy::QUANTA[i],
                     )?;
-                    cpu.generation = if id == LINUX_ID || role == Role::Shell {
+                    cpu.generation = if id == LINUX_ID || role.linux_abi() && id < LINUX_ID {
                         1
                     } else {
                         0
@@ -220,8 +234,14 @@ fn step(
 ) -> Option<()> {
     let role = ROLES[id.min(LINUX_ID)];
     let ram = &RAM[id.min(LINUX_ID)];
-    let shell = role == Role::Shell;
-    let threads = if shell { &SHELL_THREADS } else { &THREADS };
+    let shell = role.linux_abi() && id < LINUX_ID;
+    if SQL_RECOVERY_TEST && role == Role::SqlWriter &&
+        memory::socket_endpoint(3)?.peer.injected_crash.load(core::sync::atomic::Ordering::Acquire) != 0 {
+        cpu.alive = false;
+        SQL_STAGE.store(2, core::sync::atomic::Ordering::Release);
+        return Some(());
+    }
+    let threads = if role == Role::SqlRecovery { &RECOVERY_THREADS } else if shell { &SHELL_THREADS } else { &THREADS };
     let slot = id.saturating_sub(LINUX_ID);
     let shares_core = !crate::smp::enabled() || option_env!("SMP") == Some("pool");
     let changed_vm = shares_core && *previous != Some(role);
@@ -313,6 +333,9 @@ fn step(
                 }
                 Some(alive)
             })?;
+            if SQL_RECOVERY_TEST && role == Role::Linux && !alive && arg == 0 {
+                SQL_STAGE.store(1, core::sync::atomic::Ordering::Release);
+            }
             if !alive && shell {
                 cpu.alive = false;
             }

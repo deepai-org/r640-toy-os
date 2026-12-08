@@ -79,3 +79,19 @@ The allocator reserves private anonymous pages and commits portions with
 MAP_FIXED. The monitor accepts replacements only inside an existing private
 anonymous mapping, checks the entire range before changing it, and zeros
 the replacement pages. A range containing an unmapped page returns ENOMEM.
+
+### HAProxy transfer fixture
+
+The pinned HAProxy 3.3.6 ELF has no interpreter or shared-library dependency.
+The test configuration listens on port 8080 and uses the nginx upstream at
+192.168.1.9:8080. Build the upstream with `LINUX_EXECUTABLE=nginx` and its
+own `TOY_IPV4`. Build the proxy with `LINUX_EXECUTABLE=haproxy` and its
+own address. Both machines must be able to reach each other over IPv4.
+
+    python3 linux/cloud/check-transfer.py 192.168.1.9
+    python3 linux/cloud/check-transfer.py 192.168.1.253
+
+The client sets a small receive window before connecting, reads 65,536 bytes,
+pauses for two seconds and verifies the entire 131,072-byte file against an
+independently generated SHA-256. The direct nginx test passed on DV758M2
+with digest `24d98187632642b864816e74af2a632fd3280189b235c3575927c8a32795fc43`.

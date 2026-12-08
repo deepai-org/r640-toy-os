@@ -34,10 +34,15 @@ pub enum Role {
     Web,
     Linux,
     Shell,
+    SqlWriter,
+    SqlRecovery,
 }
+pub const SQL_RECOVERY_TEST: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"sqlite-file"))
+    && matches!(option_env!("LINUX_EXECUTABLE"), Some(name) if matches!(name.as_bytes(), b"sqlite3"))
+    && matches!(option_env!("LINUX_DIAGNOSTIC"), Some(v) if matches!(v.as_bytes(), b"1"));
 impl Role {
     pub fn linux_abi(self) -> bool {
-        matches!(self, Self::Linux | Self::Shell)
+        matches!(self, Self::Linux | Self::Shell | Self::SqlWriter | Self::SqlRecovery)
     }
 }
 #[derive(Clone, Copy)]
@@ -120,6 +125,7 @@ pub struct Page {
     length: AtomicU32,
     payload: [AtomicU8; MAX_FRAME],
     pub canary: AtomicU8,
+    pub injected_crash: AtomicU8,
     pub writer_closed: AtomicU8,
     pub monotonic_ms: AtomicU64, // Monitor-written on Linux poll requests only.
 }
@@ -132,6 +138,7 @@ impl Page {
             length: AtomicU32::new(0),
             payload: [const { AtomicU8::new(0) }; MAX_FRAME],
             canary: AtomicU8::new(0),
+            injected_crash: AtomicU8::new(0),
             writer_closed: AtomicU8::new(0),
             monotonic_ms: AtomicU64::new(0),
         }

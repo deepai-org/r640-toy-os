@@ -1,6 +1,27 @@
 #![forbid(unsafe_code)]
 // Immutable filesystem. Each open descriptor has an independent cursor.
+#[path = "ram_file.rs"]
+mod ram_file;
+const SQLITE_FILES: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"sqlite3");
+const RAM_FILE_CAPACITY: usize = if SQLITE_FILES { 64 * 1024 } else { 0 };
+static DB_FILES: [ram_file::Storage<RAM_FILE_CAPACITY>; 2] = [const { ram_file::Storage::new() }; 2];
 const HELLO: &[u8] = include_bytes!("../linux/python/www/hello.txt");
+// Independent 4-byte words make skipped, reordered or duplicated chunks detectable.
+const TRANSFER: &[u8] = &{
+    const SIZE: usize = if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"nginx") { 128 * 1024 } else { 0 };
+    let mut bytes = [0; SIZE];
+    let mut i = 0;
+    while i < bytes.len() {
+        let word = ((i / 4) as u32).wrapping_mul(0x9e3779b1).to_le_bytes();
+        let mut j = 0;
+        while j < 4 {
+            bytes[i+j] = word[j];
+            j += 1;
+        }
+        i += 4;
+    }
+    bytes
+};
 #[cfg(not(test))]
 use crate::link::LIBRARY;
 #[cfg(test)]
@@ -12,9 +33,13 @@ const AT_EMPTY_PATH: u64 = 0x1000;
 #[derive(Clone, Copy, PartialEq)]
 enum Node {
     Root,
+    Database,
+    Journal,
     Null,
     Www,
     Hello,
+    Transfer,
+    ProxyConfig,
     Library,
     Executable,
     NginxConfig,
@@ -45,6 +70,10 @@ impl Node {
             }
         }
         match path {
+            b"/www/transfer.bin" if option_env!("LINUX_EXECUTABLE") == Some("nginx") => Some(Self::Transfer),
+            b"/haproxy.cfg" if option_env!("LINUX_EXECUTABLE") == Some("haproxy") => Some(Self::ProxyConfig),
+            b"/db" if SQLITE_FILES => Some(Self::Database),
+            b"/db-journal" if SQLITE_FILES => Some(Self::Journal),
             b"/dev/null" => Some(Self::Null),
             b"/" => Some(Self::Root),
             b"/www" | b"/www/" => Some(Self::Www),
@@ -59,8 +88,13 @@ impl Node {
             _ => None,
         }
     }
+    fn db_index(self) -> Option<usize> {
+        match self { Self::Database => Some(0), Self::Journal => Some(1), _ => None }
+    }
     fn inode(self) -> u64 {
         match self {
+            Self::Database => 22,
+            Self::Journal => 23,
             Self::Executable => 10,
             Self::NginxConfig => 11,
             Self::Pid => 12,
@@ -74,6 +108,8 @@ impl Node {
             Self::Null => 19,
             Self::Www => 2,
             Self::Hello => 3,
+            Self::Transfer => 20,
+            Self::ProxyConfig => 21,
             Self::Library => 8,
             Self::Lib => 9,
         }
@@ -85,6 +121,8 @@ impl Node {
             Self::Passwd => Some(b"toy:x:65534:65534:Toy user:/auth:/bin/bash\n"),
             Self::Null => Some(b""),
             Self::Hello => Some(HELLO),
+            Self::ProxyConfig => Some(include_bytes!("../linux/cloud/haproxy.cfg")),
+            Self::Transfer => Some(TRANSFER),
             Self::NginxConfig => Some(include_bytes!("../linux/cloud/nginx.conf")),
             Self::Library => Some(&LIBRARY),
             _ => None,
@@ -93,7 +131,7 @@ impl Node {
     fn mode(self) -> u32 {
         if self == Self::Null {
             0o20666
-        } else if matches!(self, Self::Pid | Self::Host | Self::TempHost) {
+        } else if self.db_index().is_some() || matches!(self, Self::Pid | Self::Host | Self::TempHost) {
             0o100600
         } else if self == Self::Executable {
             0o100555
@@ -115,6 +153,9 @@ pub struct Files {
     handles: [Option<Open>; 4],
     pid: [u8; 32],
     pid_len: usize,
+    db_lengths: [Option<usize>; 2],
+    db_readers: [u8; 512],
+    db_writers: [u8; 512],
     keys: [[u8; 256]; 2],
     key_lengths: [Option<usize>; 2],
 }
@@ -124,6 +165,9 @@ impl Files {
             handles: [None; 4],
             pid: [0; 32],
             pid_len: 0,
+            db_lengths: [None; 2],
+            db_readers: [0; 512],
+            db_writers: [0; 512],
             keys: [[0; 256]; 2],
             key_lengths: [None; 2],
         }
@@ -151,7 +195,14 @@ impl Files {
                 _ => (),
             }
         }
-        let writable = if node == Node::Null {
+        let writable = if let Some(k) = node.db_index() {
+            match (self.db_lengths[k], flags & 0xc0) {
+                (None, 0) => return -2,
+                (Some(_), 0xc0) => return -17,
+                _ => (),
+            }
+            3 | 0xc0 | 0x200 | 0x20000
+        } else if node == Node::Null {
             3 | 0x40 | 0x200
         } else if key.is_some() {
             2 | 0xc0
@@ -176,6 +227,10 @@ impl Files {
         if let Some(k) = key {
             self.key_lengths[k].get_or_insert(0);
         }
+        if let Some(k) = node.db_index() {
+            let len = self.db_lengths[k].get_or_insert(0);
+            if flags & 0x200 != 0 { *len = 0; }
+        }
         self.handles[i] = Some(Open {
             node,
             writable: matches!(flags & 3, 1 | 2),
@@ -184,17 +239,20 @@ impl Files {
         });
         (FILE_FD + i as u64) as i64
     }
-    pub fn close(&mut self, fd: u64) -> i64 {
-        if self
-            .handles
-            .get_mut(Self::index(fd))
-            .and_then(Option::take)
-            .is_some()
-        {
-            0
-        } else {
-            -9
+    pub fn close(&mut self, fd: u64, owner: usize) -> i64 {
+        let Some(handle) = self.handles.get_mut(Self::index(fd)).and_then(Option::take) else {
+            return -9;
+        };
+        if handle.node == Node::Database {
+            // POSIX record locks are released when this process closes any
+            // descriptor referring to the inode.
+            let mask = !(1u8 << owner);
+            for (readers, writers) in self.db_readers.iter_mut().zip(&mut self.db_writers) {
+                *readers &= mask;
+                *writers &= mask;
+            }
         }
+        0
     }
     fn handle(&mut self, fd: u64) -> Result<&mut Open, i64> {
         self.handles
@@ -241,6 +299,9 @@ impl Files {
         if offset > i64::MAX as u64 {
             return Err(-22);
         }
+        if let Some(k) = node.db_index() {
+            return Ok(DB_FILES[k].read(self.db_lengths[k].ok_or(-2)?, offset as usize, out));
+        }
         let bytes = if matches!(node, Node::Host | Node::TempHost) {
             let k = usize::from(node == Node::TempHost);
             &self.keys[k][..self.key_lengths[k].ok_or(-2)?]
@@ -258,6 +319,10 @@ impl Files {
     }
     pub fn pwrite(&mut self, fd: u64, offset: u64, data: &[u8]) -> Result<usize, i64> {
         let h = self.handle(fd)?;
+        if let Some(k) = h.node.db_index() {
+            if !h.writable { return Err(-9); }
+            return DB_FILES[k].write(self.db_lengths[k].as_mut().ok_or(-2)?, offset as usize, data);
+        }
         if h.node != Node::Pid || !h.writable {
             return Err(-9);
         }
@@ -284,6 +349,77 @@ impl Files {
         } else {
             -2
         }
+    }
+    // SQLite's Unix VFS uses a pending byte, a reserved byte and 510 shared
+    // lock bytes. Validate the complete requested interval before modifying it.
+    pub fn record_lock(&mut self, fd: u64, owner: usize, query: bool, lock: &mut [u8; 32]) -> i64 {
+        let Ok(h) = self.handle(fd) else { return -9 };
+        if h.node != Node::Database { return -22; }
+        let kind = i16::from_ne_bytes([lock[0],lock[1]]);
+        let start = i64::from_ne_bytes(lock[8..16].try_into().unwrap());
+        let len = i64::from_ne_bytes(lock[16..24].try_into().unwrap());
+        let Some(start) = start.checked_sub(0x40000000).and_then(|s| usize::try_from(s).ok()) else { return -22 };
+        let Some(end) = usize::try_from(len).ok().and_then(|n| start.checked_add(n)) else { return -22 };
+        if start >= end || end > 512 || lock[2..4] != [0,0] || !(0..=2).contains(&kind) { return -22; }
+        let Some(bit) = 1u8.checked_shl(owner as u32) else { return -22 };
+        for i in start..end {
+            let writers = self.db_writers[i] & !bit;
+            let readers = self.db_readers[i] & !bit;
+            if kind < 2 && (writers != 0 || kind == 1 && readers != 0) {
+                if !query { return -11; }
+                lock[..2].copy_from_slice(&i16::from(writers != 0).to_ne_bytes());
+                lock[8..16].copy_from_slice(&(0x40000000i64 + i as i64).to_ne_bytes());
+                lock[16..24].copy_from_slice(&1i64.to_ne_bytes());
+                lock[24..28].copy_from_slice(&((writers | readers).trailing_zeros()+1).to_ne_bytes());
+                return 0;
+            }
+        }
+        if query { lock[..2].copy_from_slice(&2i16.to_ne_bytes()); return 0; }
+        for i in start..end {
+            self.db_readers[i] &= !bit;
+            self.db_writers[i] &= !bit;
+            if kind == 0 { self.db_readers[i] |= bit; }
+            if kind == 1 { self.db_writers[i] |= bit; }
+        }
+        0
+    }
+    pub fn sync(&mut self, fd: u64) -> i64 {
+        match self.handle(fd) {
+            Ok(h) if h.node == Node::Root || h.node.db_index().is_some() => 0,
+            Ok(_) => -22,
+            Err(e) => e,
+        }
+    }
+    #[cfg(linux_diagnostic)]
+    pub fn journaled_overwrite(&mut self, fd: u64, offset: u64, data: &[u8]) -> bool {
+        if !self.handle(fd).is_ok_and(|h| h.node == Node::Database) { return false; }
+        let Some(len) = self.db_lengths[0] else { return false };
+        let Some(journal) = self.db_lengths[1] else { return false };
+        let mut magic = [0; 8];
+        DB_FILES[1].read(journal, 0, &mut magic);
+        if magic != [0xd9,0xd5,0x05,0xf9,0x20,0xa1,0x63,0xd7] { return false; }
+        let mut old = [0u8; 1024];
+        let n = DB_FILES[0].read(len, offset as usize, &mut old[..data.len()]);
+        n == data.len() && old[..n] != *data
+    }
+    #[cfg(linux_diagnostic)]
+    pub fn drop_process_files(&mut self) {
+        self.handles.fill(None);
+        self.db_readers.fill(0);
+        self.db_writers.fill(0);
+    }
+    pub fn truncate(&mut self, fd: u64, len: u64) -> i64 {
+        let h = match self.handle(fd) { Ok(h) => h, Err(e) => return e };
+        let Some(k) = h.node.db_index() else { return -22 };
+        if !h.writable { return -9; }
+        let Some(length) = self.db_lengths[k].as_mut() else { return -2 };
+        DB_FILES[k].resize(length, len as usize).err().unwrap_or(0)
+    }
+    pub fn unlink(&mut self, path: &[u8]) -> i64 {
+        let Some(node) = Node::lookup(path) else { return -2 };
+        let Some(k) = node.db_index() else { return -30 };
+        if self.handles.iter().flatten().any(|h| h.node == node) { return -16; }
+        if self.db_lengths[k].take().is_some() { 0 } else { -2 }
     }
     pub fn seek(&mut self, fd: u64, offset: i64, whence: u64) -> i64 {
         let h = match self.handle(fd) {
@@ -340,6 +476,10 @@ impl Files {
             | Node::TempHost
             | Node::NginxConfig
             | Node::Pid
+            | Node::Database
+            | Node::Journal
+            | Node::Transfer
+            | Node::ProxyConfig
             | Node::Hello
             | Node::Library
             | Node::Executable => return Err(-20),
@@ -390,7 +530,10 @@ impl Files {
             (
                 node.inode(),
                 node.mode(),
-                if node == Node::Executable {
+                if let Some(k) = node.db_index() {
+                    let Some(len) = self.db_lengths[k] else { return -2; };
+                    len as u64
+                } else if node == Node::Executable {
                     option_env!("NODE_FILE_SIZE")
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(0)

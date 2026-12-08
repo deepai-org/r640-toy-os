@@ -52,6 +52,7 @@ pub fn cpuid(leaf: u32) -> [u32; 4] {
 
 #[derive(Clone, Copy)]
 enum Reply {
+    StreamMessage { header: usize, dst: usize, capacity: usize },
     Scalar,
     Select {
         ptr: [usize; 3],
@@ -142,6 +143,17 @@ impl Process {
             ret >= -4095 && data.is_empty()
         } else {
             match expected {
+                Reply::StreamMessage { header, dst, capacity } => {
+                    if data.len() != ret as usize || data.len() > capacity
+                        || !ram.user_range(header, 56, true) || !ram.user_range(dst, data.len(), true) {
+                        return true;
+                    }
+                    ram.write(dst, data);
+                    ram.write(header + 8, &0u32.to_ne_bytes()); // msg_namelen
+                    ram.write(header + 40, &0u64.to_ne_bytes()); // msg_controllen
+                    ram.write(header + 48, &0u32.to_ne_bytes()); // msg_flags
+                    true
+                }
                 Reply::Read { dst, capacity } => {
                     if data.len() != ret as usize
                         || data.len() > capacity
@@ -254,8 +266,8 @@ impl Process {
         let (nr, a, b, c, stat_flags) = match nr {
             22 => (PIPE2, a, 0, 0, 0),
             2 => (OPENAT, -100i64 as u64, a, b, 0),
-            READLINK | MKDIR => (nr, 0, a, 0, 0),
-            4 => (NEWFSTATAT, -100i64 as u64, a, b, 0),
+            READLINK | MKDIR | UNLINK | CHDIR => (nr, 0, a, 0, 0),
+            4 | 6 => (NEWFSTATAT, -100i64 as u64, a, b, 0),
             _ => (nr, a, b, c, gpr[9]),
         };
         let mut args = [nr, a, b, c];
@@ -382,6 +394,18 @@ impl Process {
                 None
             }
             16 => Some(25),
+            FCNTL if matches!(b, 5 | 6) => {
+                let query = b == 5;
+                if !ram.user_range(c as usize, FLOCK_BYTES, query) {
+                    Some(14)
+                } else {
+                    size += FLOCK_BYTES;
+                    ram.read(c as usize, &mut packet[HEADER..size]);
+                    args[3] = 0;
+                    if query { expected = Reply::Fixed { dst: c as usize, len: FLOCK_BYTES }; }
+                    None
+                }
+            }
             FCNTL => {
                 // Getter and unsupported commands have no argument buffer.
                 args[3] = if matches!(b, 2 | 4) {
@@ -459,8 +483,8 @@ impl Process {
                 };
                 None
             }
-            LSEEK => None,
-            OPENAT | NEWFSTATAT | READLINK | MKDIR => {
+            FSYNC | FDATASYNC | FTRUNCATE | LSEEK => None,
+            OPENAT | NEWFSTATAT | READLINK | MKDIR | UNLINK | CHDIR => {
                 if nr == NEWFSTATAT && !ram.user_range(c as usize, STAT_BYTES, true) {
                     Some(14)
                 } else {
@@ -593,6 +617,45 @@ impl Process {
                 }
             }
             SETSOCKOPT => Some(92),
+            SENDMSG | RECVMSG => {
+                let receive = nr == RECVMSG;
+                let allowed = if receive { MSG_DONTWAIT } else { MSG_DONTWAIT | 0x4000 | 0x8000 };
+                if c & !allowed != 0 { Some(95) }
+                else if !ram.user_range(b as usize, 56, receive) { Some(14) }
+                else {
+                    let mut header = [0; 56];
+                    ram.read(b as usize, &mut header);
+                    let vectors = word(&header, 2)? as usize;
+                    let count = word(&header, 3)? as usize;
+                    if !receive && (word(&header, 1)? as u32 != 0 || word(&header, 5)? != 0) { Some(95) }
+                    else if count > 16 || !ram.user_range(vectors, count * 16, false) { Some(14) }
+                    else {
+                        let mut dst = 0;
+                        let mut capacity = 0;
+                        let mut error = None;
+                        // Stream operations may complete partially. Use the first
+                        // nonempty iovec, bounded by the kernel mailbox size.
+                        for i in 0..count {
+                            let mut vector = [0; 16];
+                            ram.read(vectors + 16*i, &mut vector);
+                            let take = (word(&vector, 1)? as usize).min(LIMIT);
+                            if take == 0 { continue; }
+                            dst = word(&vector, 0)? as usize;
+                            if !ram.user_range(dst, take, receive) { error = Some(14); break; }
+                            capacity = take;
+                            if !receive {
+                                size += take;
+                                ram.read(dst, &mut packet[HEADER..size]);
+                            }
+                            break;
+                        }
+                        args = [if receive { READ } else { WRITE }, a, c & MSG_DONTWAIT, capacity as u64];
+                        expected = if receive { Reply::StreamMessage { header: b as usize, dst, capacity } }
+                            else { Reply::Write { capacity } };
+                        error
+                    }
+                }
+            }
             WRITEV => {
                 if c > 16 || !ram.user_range(b as usize, (c as usize) * 16, false) {
                     Some(14)
@@ -866,7 +929,7 @@ mod tests {
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
                 0 | 1 | 3 | 8 | 17 | 18 | 20 | 23 | 270 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 72
-                | 79 | 217 | 288 | 290 | 291 => {
+                | 74 | 75 | 77 | 79 | 217 | 288 | 290 | 291 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
                         received,
@@ -899,7 +962,7 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 22 | 51 | 52 | 63 | 83 | 89 | 228 | 257 | 262 | 293 => {
+                        2 | 4 | 5 | 6 | 22 | 46 | 47 | 51 | 52 | 63 | 80 | 83 | 87 | 89 | 228 | 257 | 262 | 293 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
                         16 => assert!(alive && regs[0] as i64 == -25),

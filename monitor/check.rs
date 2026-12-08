@@ -401,7 +401,7 @@ fn immutable_file_checks_access_mode_offset_eof_and_missing_paths() {
     assert_eq!(u64::from_le_bytes(st[48..56].try_into().unwrap()), n as u64);
     assert_eq!(&bytes[..n], include_bytes!("../linux/python/www/hello.txt"));
     assert_eq!(files.read(files::FILE_FD, &mut bytes), Ok(0));
-    assert_eq!(files.close(files::FILE_FD), 0);
+    assert_eq!(files.close(files::FILE_FD, 0), 0);
     assert_eq!(files.read(files::FILE_FD, &mut bytes), Err(-9));
 }
 
@@ -580,3 +580,19 @@ fn edge_triggered_socket_is_rearmed_after_drain() {
 mod jit;
 #[path = "syscall_fuzz.rs"]
 mod syscall_fuzz;
+
+#[test]
+fn sqlite_file_locks_conflict_and_close_releases_the_owner() {
+    if env!("LINUX_EXECUTABLE") != "sqlite3" { return; }
+    let mut files = files::Files::new();
+    let fd = files.open((-100i64) as u64, b"/db", 0x42) as u64;
+    let mut lock = [0; 32];
+    lock[..2].copy_from_slice(&1i16.to_ne_bytes());
+    lock[8..16].copy_from_slice(&0x40000001i64.to_ne_bytes());
+    lock[16..24].copy_from_slice(&1i64.to_ne_bytes());
+    assert_eq!(files.record_lock(fd, 0, false, &mut lock), 0);
+    let second = files.open((-100i64) as u64, b"/db", 2) as u64;
+    assert_eq!(files.record_lock(second, 1, false, &mut lock), -11);
+    assert_eq!(files.close(fd, 0), 0);
+    assert_eq!(files.record_lock(second, 1, false, &mut lock), 0);
+}

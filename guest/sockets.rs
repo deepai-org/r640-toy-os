@@ -25,7 +25,7 @@ pub struct Sockets {
     listener: Listener,
     listener_cloexec: bool,
     listener_nonblocking: bool,
-    streams: [Stream; 2],
+    streams: [Stream; 3],
     slot: usize,
     waiting: [Option<[u8; HEADER]>; THREAD_SLOTS],
     notified: [bool; THREAD_SLOTS],
@@ -52,6 +52,8 @@ enum Listener {
 const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti");
 const LISTENER: u64 = 3;
 const CLIENT: u64 = 4;
+const DIAL_SLOT: usize = 2; // The first two slots accept inbound connections.
+const DIAL_FD: u64 = CLIENT + DIAL_SLOT as u64;
 const SHELL_FD: u64 = 7;
 impl Sockets {
     pub fn new() -> Self {
@@ -111,22 +113,20 @@ impl Sockets {
     }
     pub fn receive(&mut self, frame: &[u8], mac: &[u8; 6], out: &mut [u8]) -> Option<usize> {
         self.local_mac = Some(*mac);
-        if self.listener == Listener::Dialing {
-            let result = self.streams[0].tcp.receive(frame, mac, out);
-            if result.is_some() {
+        if self.streams[DIAL_SLOT].client.is_some() {
+            if let Some(n) = self.streams[DIAL_SLOT].tcp.receive(frame, mac, out) {
                 self.notified.fill(true);
+                return Some(n);
             }
-            return result;
         }
         if self.listener != Listener::Listening {
             return None;
         }
-        let i = self
-            .streams
+        let i = self.streams[..DIAL_SLOT]
             .iter()
             .position(|s| s.tcp.matches_peer(frame))
             .or_else(|| {
-                self.streams
+                self.streams[..DIAL_SLOT]
                     .iter()
                     .position(|s| s.client.is_none() && s.tcp.reusable())
             })?;
@@ -165,10 +165,10 @@ impl Sockets {
             .map(|i| Link::socket_endpoint(i).peer.monotonic_ms.load(Relaxed))
             .max()
             .unwrap_or(0);
-        if self.listener == Listener::Dialing {
+        if self.streams[DIAL_SLOT].client.is_some() {
             if let Some(n) = self
                 .local_mac
-                .and_then(|mac| self.streams[0].tcp.dial_packet(mac, now, out))
+                .and_then(|mac| self.streams[DIAL_SLOT].tcp.dial_packet(mac, now, out))
             {
                 return Some(n);
             }
@@ -213,11 +213,10 @@ impl Sockets {
         let body = &p[HEADER..];
         let mut frame = None;
         let mut copied = 0;
-        let available = self
-            .streams
+        let available = self.streams[..DIAL_SLOT]
             .iter()
             .position(|s| s.client.is_none() && s.tcp.stream_id().is_some());
-        let outbound = self.listener == Listener::Dialing && fd == LISTENER;
+        let outbound = (self.listener == Listener::Dialing && fd == LISTENER) || (fd == DIAL_FD && self.streams[DIAL_SLOT].client.is_some());
         let shell = SSH && self.slot == THREAD_SLOTS - 1;
         let inetd_fd = SSH && !shell && matches!(fd, 0 | 1);
         // fd 0 is the bidirectional connected socket in inetd mode.
@@ -227,7 +226,7 @@ impl Sockets {
             fd
         };
         let index = if outbound {
-            0
+            DIAL_SLOT
         } else {
             fd.wrapping_sub(CLIENT) as usize
         };
@@ -351,7 +350,7 @@ impl Sockets {
                     } else if target as u64 == LISTENER && self.listener == Listener::Listening {
                         u32::from(available.is_some())
                     } else if target as u64 == LISTENER && self.listener == Listener::Dialing {
-                        let tcp = &self.streams[0].tcp;
+                        let tcp = &self.streams[DIAL_SLOT].tcp;
                         if tcp.stream_id().is_some() {
                             u32::from(tcp.readable()) | (u32::from(tcp.writable() != 0) * 4)
                         } else if tcp.reusable() {
@@ -373,23 +372,24 @@ impl Sockets {
                 hits
             }
             CONNECT
-                if fd == LISTENER
-                    && self.listener == Listener::Created
+                if ((fd == LISTENER && self.listener == Listener::Created) || (fd == DIAL_FD && self.streams[DIAL_SLOT].client == Some(0)))
                     && body.len() == 16
                     && body[..2] == [2, 0] =>
             {
                 let ip = body[4..8].try_into().ok()?;
-                self.streams[0]
+                self.streams[DIAL_SLOT]
                     .tcp
                     .dial(ip, u16::from_be_bytes([body[2], body[3]]), b);
-                self.streams[0].client = Some(1);
-                self.streams[0].nonblocking = self.listener_nonblocking;
-                self.listener = Listener::Dialing;
+                self.streams[DIAL_SLOT].client = Some(1);
+                if fd == LISTENER {
+                    self.streams[DIAL_SLOT].nonblocking = self.listener_nonblocking;
+                    self.listener = Listener::Dialing;
+                }
                 -115
             }
             CONNECT => -22,
             GETSOCKOPT if outbound => {
-                let error: i32 = if self.streams[0].tcp.reusable() {
+                let error: i32 = if self.streams[DIAL_SLOT].tcp.reusable() {
                     111
                 } else {
                     0
@@ -485,6 +485,15 @@ impl Sockets {
                 }
                 n
             }
+            FCNTL if matches!(b,5|6) && body.len() == FLOCK_BYTES => {
+                let mut lock = <[u8; FLOCK_BYTES]>::try_from(body).ok()?;
+                let ret = self.files.record_lock(fd, if crate::link::channel::SQL_RECOVERY_TEST { self.slot } else { 0 }, b == 5, &mut lock);
+                if ret == 0 && b == 5 {
+                    self.reply[8..8+FLOCK_BYTES].copy_from_slice(&lock);
+                    copied = FLOCK_BYTES;
+                }
+                ret
+            }
             FCNTL if fd >= crate::events::BASE => self.events.fcntl(fd, b, c),
             CLOSE if fd >= crate::events::BASE => self.events.close(fd),
             READ if fd >= crate::events::BASE => {
@@ -576,6 +585,11 @@ impl Sockets {
                 copied = UTS_BYTES;
                 0
             }
+            FSYNC | FDATASYNC => self.files.sync(fd),
+            FTRUNCATE => self.files.truncate(fd, b),
+            UNLINK => self.files.unlink(body),
+            CHDIR if matches!(body, b"/" | b".") => 0,
+            CHDIR => -2,
             MKDIR => crate::files::Files::mkdir(body),
             PREAD => match self
                 .files
@@ -587,10 +601,23 @@ impl Sockets {
                 }
                 Err(e) => e,
             },
-            PWRITE if c == body.len() as u64 => self
-                .files
-                .pwrite(fd, b, body)
-                .map_or_else(|e| e, |n| n as i64),
+            PWRITE if c == body.len() as u64 => {
+                #[cfg(linux_diagnostic)]
+                let interrupt = crate::link::channel::SQL_RECOVERY_TEST && self.slot == 3
+                    && self.files.journaled_overwrite(fd, b, body);
+                let result = self.files.pwrite(fd, b, body);
+                #[cfg(linux_diagnostic)]
+                if interrupt && result == Ok(body.len()) {
+                    // The first changed existing database page reached RAM with
+                    // a hot journal. Model process death before returning to SQLite.
+                    self.files.drop_process_files();
+                    self.call_len = 0;
+                    Link::socket_endpoint(self.slot).own.injected_crash
+                        .store(1, core::sync::atomic::Ordering::Release);
+                    return None;
+                }
+                result.map_or_else(|e| e, |n| n as i64)
+            }
             WRITE if fd >= crate::files::FILE_FD && c == body.len() as u64 => {
                 self.files.write(fd, body).map_or_else(|e| e, |n| n as i64)
             }
@@ -606,7 +633,7 @@ impl Sockets {
                 }
                 ret
             }
-            CLOSE if fd >= crate::files::FILE_FD => self.files.close(fd),
+            CLOSE if fd >= crate::files::FILE_FD => self.files.close(fd, if crate::link::channel::SQL_RECOVERY_TEST { self.slot } else { 0 }),
             READ if fd >= crate::files::FILE_FD => {
                 match self
                     .files
@@ -638,6 +665,14 @@ impl Sockets {
                 if fd != 2 || b & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 1 || !matches!(c, 0 | 6) =>
             {
                 -97
+            }
+            SOCKET if self.listener == Listener::Listening && self.streams[DIAL_SLOT].client.is_none() => {
+                let stream = &mut self.streams[DIAL_SLOT];
+                stream.tcp = Server::new(0);
+                stream.client = Some(0);
+                stream.nonblocking = b & SOCK_NONBLOCK != 0;
+                stream.cloexec = b & SOCK_CLOEXEC != 0;
+                DIAL_FD as i64
             }
             SOCKET if self.listener != Listener::Closed => -24,
             SOCKET => {
@@ -691,12 +726,12 @@ impl Sockets {
                 0
             }
             CLOSE if outbound => {
-                let s = &mut self.streams[0];
+                let s = &mut self.streams[DIAL_SLOT];
                 if s.tcp.stream_id().is_some() {
                     frame = s.tcp.stream_close(out);
                 }
                 s.client = None;
-                self.listener = Listener::Closed;
+                if fd == LISTENER { self.listener = Listener::Closed; }
                 0
             }
             CLOSE if fd == LISTENER && self.listener != Listener::Closed => {
@@ -742,6 +777,7 @@ impl Sockets {
                 s.client = None;
                 0
             }
+            READ | WRITE if outbound && self.streams[index].tcp.connecting() => -11,
             READ | WRITE if self.streams[index].client != self.streams[index].tcp.stream_id() => {
                 -104
             }
@@ -769,7 +805,7 @@ impl Sockets {
                 let s = &mut self.streams[index];
                 let n = body.len().min(s.tcp.writable());
                 if n == 0 && !body.is_empty() {
-                    let nonblocking = s.nonblocking;
+                    let nonblocking = s.nonblocking || b == MSG_DONTWAIT;
                     if !nonblocking {
                         self.blocked_writes[self.slot][..body.len()].copy_from_slice(body);
                     }

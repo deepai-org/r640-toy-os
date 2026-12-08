@@ -19,7 +19,7 @@ const LIBRARY_BYTES: usize = include_bytes!(env!("PYTHON_ZIP")).len();
 pub const NODE: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node");
 pub const LINUX_END: usize = if NODE {
     128 << 20
-} else if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server") {
+} else if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server" | b"haproxy") {
     64 << 20
 } else if LIBRARY_BYTES == 0 {
     32 << 20
@@ -562,7 +562,7 @@ impl Ept {
         }
         ram.write(TSS + 102, &104u16.to_le_bytes());
         let stack_size = match role {
-            Role::Linux | Role::Shell => 128 * 1024,
+            role if role.linux_abi() => 128 * 1024,
             Role::Kernel => 96 * 1024, // network queues and per-thread pending I/O
             _ => 32 * 1024,
         };
@@ -667,6 +667,7 @@ impl Ept {
                 Some("curl") => &[b"/curl", b"-q", b"-4", b"--noproxy", b"*", b"--max-time", b"15",
                     b"--http1.0", b"--fail-early", b"-sSI", b"-w", b"%{remote_ip} %{http_code}\n",
                     b"-o", b"/dev/null", b"http://1.1.1.1/", b"-o", b"/dev/null", b"http://1.0.0.1/"],
+                Some("haproxy") => &[b"/haproxy", b"-db", b"-f", b"/haproxy.cfg"],
                 Some("nginx") => &[b"/nginx", b"-p", b"/", b"-e", b"stderr", b"-c", b"/nginx.conf"],
                 Some("redis-server") => &[
                     b"/redis-server", b"--port", b"8080", b"--bind", env!("LINUX_BIND").as_bytes(),
@@ -675,6 +676,18 @@ impl Ept {
                 ],
                 Some("bash") => &[b"/bin/bash", b"--noprofile", b"--norc", b"-c",
                     br#"for n in 6 7; do ((sum+=n)); done; printf 'bash %s sum=%d\n' "$BASH_VERSION" "$sum""#],
+                Some("sqlite3") if role == Role::SqlWriter => &[
+                    b"/sqlite3", b"-batch", b"/db",
+                    b"SELECT 'fresh='||v FROM t WHERE k=1; PRAGMA cache_size=2; BEGIN IMMEDIATE; UPDATE t SET v=99 WHERE k=1; INSERT INTO t SELECT k+100,zeroblob(700) FROM t; COMMIT;",
+                ],
+                Some("sqlite3") if role == Role::SqlRecovery => &[
+                    b"/sqlite3", b"-batch", b"/db",
+                    b"SELECT 'recovered='||v||' count='||(SELECT count(*) FROM t) FROM t WHERE k=1; PRAGMA integrity_check;",
+                ],
+                Some("sqlite3") if option_env!("LINUX_MODE") == Some("sqlite-file") => &[
+                    b"/sqlite3", b"-batch", b"/db",
+                    b"PRAGMA page_size=1024; CREATE TABLE t(k INTEGER PRIMARY KEY,v); INSERT INTO t VALUES(1,17); WITH RECURSIVE n(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM n WHERE x<12) INSERT INTO t SELECT x,zeroblob(700) FROM n; SELECT 'committed='||v FROM t WHERE k=1;",
+                ],
                 Some("sqlite3") => &[
                     b"/sqlite3", b"-batch", b":memory:",
                     b"CREATE TABLE t(x); INSERT INTO t VALUES(6),(7); BEGIN; INSERT INTO t VALUES(100); ROLLBACK; SELECT min(x)*max(x) FROM t;",
