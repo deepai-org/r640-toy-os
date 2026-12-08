@@ -34,3 +34,9 @@ and its startup path. General Node packages, asynchronous signal delivery,
 native addons and the optimizing JIT require separate compatibility work.
 
 The file server exposes the executable name and size for the runtime’s self-open during bootstrap. Reading the ELF through that descriptor returns EOPNOTSUPP.
+
+For a quick payload test on the arm64 development VM, run
+`sudo linux/node/check-qemu.sh /tmp/r640-node/node`. It starts QEMU user
+mode as UID 65534 in a temporary filesystem and a private loopback network,
+checks the file, 404, runtime version and overlapping clients, then exits.
+This path uses the host Linux syscall implementation.
