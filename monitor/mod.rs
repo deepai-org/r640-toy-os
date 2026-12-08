@@ -73,13 +73,20 @@ fn run_core(
             cursor = id + 1;
             match run(id, &mut previous) {
                 Some(true) => turn.yield_now(),
-                Some(false) => (),
-                None => {
-                    // Keep failed VMCS storage permanently pinned and retire
-                    // only this claim. Re-establish a clean domain on next entry.
-                    previous = None;
-                    if ROLES[id.min(LINUX_ID)] == Role::Nic {
-                        platform::command(false);
+                retired => {
+                    let role = ROLES[id.min(LINUX_ID)];
+                    if role == Role::Shell {
+                        // The single shell vCPU owns the stream writer. Dropping
+                        // its final queue claim must publish EOF on every path.
+                        memory::socket_endpoint(channel::THREAD_SLOTS - 1)?
+                            .own.writer_closed.store(1, core::sync::atomic::Ordering::Release);
+                    }
+                    if retired.is_none() {
+                        // Keep failed VMCS storage pinned and re-establish the domain.
+                        previous = None;
+                        if role == Role::Nic {
+                            platform::command(false);
+                        }
                     }
                 }
             }
@@ -307,7 +314,6 @@ fn step(
                 Some(alive)
             })?;
             if !alive && shell {
-                memory::socket_endpoint(channel::THREAD_SLOTS - 1)?.own.writer_closed.store(1, core::sync::atomic::Ordering::Release);
                 cpu.alive = false;
             }
             if option_env!("LINUX_DIAGNOSTIC") == Some("1") {

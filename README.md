@@ -115,7 +115,16 @@ The [kernel sibling](guest/sockets.rs) owns descriptors, TCP state, blocking soc
 | Linux thread group | `clone(56)` for the pthread flag combination, `futex(202)` wait/wake and bitset variants, `gettid(186)`, `rt_sigprocmask(14)`, `prlimit64(302)` for the stack limit |
 | Guest retirement | `exit(60)`, `exit_group(231)` |
 
-Other syscall numbers return `-ENOSYS`. The proxy checks buffer permissions
+The proxy also implements bounded positioned file I/O with `pread64(17)` and
+`pwrite64(18)`, `mkdir(83)`, and `uname(63)` with a 390-byte output buffer.
+The socket service supports `connect(42)`, `getpeername(52)`,
+`getsockopt(55)` for SO_ERROR, and `select(23)` with up to 64 descriptors.
+For select, each supplied fd set must fit in eight writable guest bytes.
+The monitor checks that the kernel returns only requested read and write bits
+and that their count agrees with the return value. These calls use the default
+peer stop in a multi-vCPU Linux VM.
+
+Other syscall numbers outside the implemented ABI return `-ENOSYS`. The proxy checks buffer permissions
 on every private page before copying. A blocked accept or read yields the Linux
 thread. The kernel sibling retains a bounded request and rechecks it on network
 activity or close. Listener poll also observes a millisecond deadline on its

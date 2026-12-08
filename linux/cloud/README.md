@@ -53,6 +53,14 @@ a private EPT and syscall mailbox. This interface supports shell scripts
 and line-oriented commands. PTY allocation and SSH exec channels are
 currently unsupported.
 
+Both VMs trust the same kernel guest for syscall handling and stream routing.
+An authenticated SSH session can send commands directly to Bash by design.
+Separate EPTs protect private memory, while the shared kernel remains part of
+both trust domains. Only the main Linux VM participates in its translation
+rendezvous. The shell has one vCPU. Diagnostic images expose Linux syscall
+arguments and memory statistics to the kernel guest. Use the production
+Docker target for tenant images; it requires diagnostics to be disabled.
+
 ### Redis
 
 Build with `LINUX_EXECUTABLE=redis-server` and set `LINUX_BIND` to the
@@ -70,4 +78,4 @@ not resolve pthread_create with RTLD_NEXT. The Redis workers ran independently.
 The allocator reserves private anonymous pages and commits portions with
 MAP_FIXED. The monitor accepts replacements only inside an existing private
 anonymous mapping, checks the entire range before changing it, and zeros
-the replacement pages.
+the replacement pages. A range containing an unmapped page returns ENOMEM.
