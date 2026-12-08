@@ -34,6 +34,18 @@ pub fn run() -> ! {
                 if let Some(n) = crate::net::reply(&mut frame[..data.len()], mac, &mut udp) {
                     if udp && n >= UDP_DATA + PREFIX_BYTES {
                         #[cfg(linux_diagnostic)]
+                        if n == UDP_DATA + 64 && frame[UDP_DATA..n].starts_with(b"linux-fault-v01")
+                        {
+                            for (dst, byte) in frame[UDP_DATA..n]
+                                .iter_mut()
+                                .zip(&crate::link::LINUX_REPORT[32..])
+                            {
+                                *dst = byte.load(core::sync::atomic::Ordering::Relaxed);
+                            }
+                            driver.send(&frame[..n]);
+                            continue;
+                        }
+                        #[cfg(linux_diagnostic)]
                         if sockets.console(&mut frame[UDP_DATA..n]) {
                             driver.send(&frame[..n]);
                             continue;

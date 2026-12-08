@@ -170,6 +170,25 @@ fn step(cpu: &mut vmx::Cpu, role: Role, device: Option<&mut nic::Device>) -> Opt
     }
     if reason != 52 || !ring3 {
         if option_env!("LINUX_DIAGNOSTIC") == Some("1") && role == Role::Linux {
+            let rsp = vmx::read(fields::GUEST_RSP)?;
+            for (i, value) in [
+                vmx::read(fields::EXIT_QUALIFICATION)?,
+                rsp,
+                cpu.regs.gpr[5],
+                cpu.regs.gpr[4],
+                cpu.regs.gpr[3],
+                cpu.regs.gpr[2],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                RAM[1].write(channel::TEST_REPORT + 32 + 8 * i, &value.to_le_bytes());
+            }
+            if ram.user_range(rsp as usize, 16, false) {
+                let mut stack = [0; 16];
+                ram.read(rsp as usize, &mut stack);
+                RAM[1].write(channel::TEST_REPORT + 80, &stack);
+            }
             RAM[1].write(channel::TEST_REPORT + 14, &(reason as u16).to_le_bytes());
             RAM[1].write(
                 channel::TEST_REPORT + 16,

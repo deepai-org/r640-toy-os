@@ -57,3 +57,10 @@ For the toy OS, select `LINUX_MODE=arithmetic`, `socket`, `file`, or
 `threaded`. For file and threaded modes, set `LINUX_BIND` to the dotted
 decimal equivalent of `TOY_IPV4`. Run `check-files.py SERVER_IP` for the
 single-threaded stage, adding `--overlap` for the stock CLI.
+
+On the first reporting CPython boot the R640 recorded Linux syscall 273
+(set_robust_list) returning -38 (ENOSYS). That is the first unsupported call
+observed, not necessarily the cause of termination. After adding the static
+glibc RELRO transition, a subsequent boot reached its SSE memory copy routine.
+QEMU user mode also faulted running the arithmetic ELF with an unrecognized
+CPU vendor and successfully printed 42 with its Intel vendor model.

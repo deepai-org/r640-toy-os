@@ -10,17 +10,19 @@ use super::{
 pub fn cpuid(leaf: u32) -> [u32; 4] {
     match leaf {
         0 => [
-            1,
-            u32::from_le_bytes(*b"Toy "),
-            u32::from_le_bytes(*b" CPU"),
-            u32::from_le_bytes(*b"VM  "),
+            2,
+            u32::from_le_bytes(*b"Genu"),
+            u32::from_le_bytes(*b"ntel"),
+            u32::from_le_bytes(*b"ineI"),
         ],
         1 => [
-            0,
+            6 << 8,
             0,
             0,
             (1 << 0) | (1 << 8) | (1 << 15) | (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26),
         ],
+        // Legacy Intel descriptors for 32 KiB L1d, 32 KiB L1i and 256 KiB L2.
+        2 => [u32::from_le_bytes([1, 0x2c, 0x30, 0x21]), 0, 0, 0],
         0x8000_0000 => [0x8000_0001, 0, 0, 0],
         0x8000_0001 => [0, 0, 0, 1 << 29],
         _ => [0; 4],
