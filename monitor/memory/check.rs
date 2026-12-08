@@ -29,6 +29,14 @@ impl Ept {
             };
             assert_eq!(ram.table_word(0x3000 + slot * 8), directory);
         }
+        if role.linux_abi() {
+            // Before the shim runs this page is zero. Once installed, only
+            // slot zero can lead to the current process's guest page tables.
+            let root = shim_paging::PROCESS_ROOT;
+            let first = ram.table_word(root);
+            assert!(first == 0 || first == ram.table_word(0x1000));
+            for slot in 1..512 { assert_eq!(ram.table_word(root + slot * 8), 0); }
+        }
         let mut mailbox = [None; STACK_TOP / PAGE];
         for dir in Direction::ALL {
             let perms = if role == dir.owner() {
@@ -128,7 +136,7 @@ impl Ept {
                         continue;
                     }
                 }
-                if role.linux_abi() && gpa == SHIM_STACK_TOP - PAGE {
+                if role.linux_abi() && (gpa == SHIM_STACK_TOP - PAGE || gpa == shim_paging::PROCESS_ROOT) {
                     assert_eq!(ram.table_word(0x6000 + gpa / PAGE * 8), gpa as u64 | 0x63);
                     assert_eq!(leaf, ram.physical(gpa).unwrap() | WB | 3);
                     continue;

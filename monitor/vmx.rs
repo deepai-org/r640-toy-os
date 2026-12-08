@@ -270,6 +270,7 @@ mod vmcs {
             &mut self,
             hw: &Hardware,
             ept: u64,
+            initial_cr3: u64,
             entry: Entry,
             quantum: u32,
         ) -> Option<()> {
@@ -291,7 +292,7 @@ mod vmcs {
             self.select()?;
             write(HOST_RIP, vm_exit as *const () as u64)?;
             // External interrupts, NMIs, preemption timer. All port I/O, MSRs,
-            // debug/control-register accesses and exceptions trap to the monitor.
+            // debug-register accesses and exceptions trap to the monitor.
             write(
                 PIN_CONTROLS,
                 control(MsrRead::TruePinControls, 1 | 8 | (1 << 6))?,
@@ -299,7 +300,7 @@ mod vmcs {
             const HLT: u32 = 1 << 7;
             const RDPMC: u32 = 1 << 11;
             const RDTSC: u32 = 1 << 12;
-            const CR3: u32 = (1 << 15) | (1 << 16);
+            const CR3_EXITS: u64 = (1 << 15) | (1 << 16);
             const CR8: u32 = (1 << 19) | (1 << 20);
             const MOV_DR: u32 = 1 << 23;
             const IO: u32 = 1 << 24;
@@ -308,13 +309,13 @@ mod vmcs {
             const PAUSE_EXITING: u32 = 1 << 30;
             const SECONDARY: u32 = 1 << 31;
 
-            write(
-                CPU_CONTROLS,
-                control(
-                    MsrRead::TruePrimaryControls,
-                    HLT | RDPMC | RDTSC | CR3 | CR8 | MOV_DR | IO | PAUSE_EXITING | SECONDARY,
-                )?,
+            let primary = control(
+                MsrRead::TruePrimaryControls,
+                HLT | RDPMC | RDTSC | CR8 | MOV_DR | IO | PAUSE_EXITING | SECONDARY,
             )?;
+            // Guest CR3 contains guest physical addresses translated through EPT.
+            if primary & CR3_EXITS != 0 { return None; }
+            write(CPU_CONTROLS, primary)?;
             let secondary = control(MsrRead::SecondaryControls, (1 << 1) | (1 << 6))?;
             const ENABLE_VPID: u64 = 1 << 5;
             // The Linux VM changes guest PTEs between entries and relies on the
@@ -376,7 +377,7 @@ mod vmcs {
             );
             for (f, v) in [
                 (GUEST_CR0, guest_cr0),
-                (GUEST_CR3, 0x1000),
+                (GUEST_CR3, initial_cr3),
                 (GUEST_CR4, guest_cr4),
                 (CR0_SHADOW, guest_cr0),
                 (CR4_SHADOW, guest_cr4 & !(1 << 13)),

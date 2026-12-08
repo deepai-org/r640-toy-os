@@ -130,6 +130,16 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             u64::from_le_bytes(bytes)
         };
         if role.linux_abi() {
+            let bootstrap = std::array::from_fn(|n| entry(0x1000 + 8 * n));
+            let mut root = [0; 512];
+            memory::shim_paging::initialize(&mut root, &bootstrap);
+            let process_root = memory::shim_paging::PROCESS_ROOT;
+            assert_eq!(ept.permissions(process_root), 3);
+            assert!(!RAM[i].user_range(process_root, PAGE, true));
+            for (n, value) in root.iter().enumerate() {
+                assert!(RAM[i].write(process_root + 8 * n, &value.to_le_bytes()));
+            }
+            assert_eq!(entry(process_root), entry(0x1000));
             let boot = std::array::from_fn(|n| entry(memory::SHIM_STACK_TOP - PAGE + 8 * n));
             let mut words = [0; stack::STACK_WORDS];
             let sp = RAM[i].start(role).1 as usize;

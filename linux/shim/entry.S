@@ -5,9 +5,15 @@
 .section .text.entry,"ax"
 .global shim_start
 shim_start:
-    leaq -4096(%rsp), %rax
     pushq %rsi
     pushq %rdi
+    mov %cr3, %rsi
+    mov ${process_root}, %edi
+    call initial_address_space
+    mov ${process_root}, %eax
+    mov %rax, %cr3
+    movq 8(%rsp), %rsi
+    leaq 16-4096(%rsp), %rax
     leaq 512(%rsi), %rdx
     movq %rsi, %rdi
     movq %rax, %rsi

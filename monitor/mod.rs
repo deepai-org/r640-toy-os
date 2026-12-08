@@ -282,7 +282,7 @@ impl Manager {
         let mut allocation = Allocation::new();
         self.ept.init(&MANAGER_RAM, Role::Manager, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf")))?;
         if CHECK_TABLES { self.ept.check_isolation(&MANAGER_RAM, Role::Manager); }
-        self.cpu.init(hw, self.ept.pointer(), vmx::Entry::User(MANAGER_RAM.start(Role::Manager)), 64000)?;
+        self.cpu.init(hw, self.ept.pointer(), 0x1000, vmx::Entry::User(MANAGER_RAM.start(Role::Manager)), 64000)?;
         loop {
             match self.cpu.run(false)? {
                 (52, true) => continue,
@@ -366,6 +366,7 @@ impl Monitor {
                     cpu.init(
                         &hw,
                         pointer,
+                        if role.linux_abi() && id != i { memory::shim_paging::PROCESS_ROOT as u64 } else { 0x1000 },
                         if role.linux_abi() && id == i {
                             let (rip, rsp) = RAM[i].start(role);
                             vmx::Entry::Supervisor {
@@ -505,6 +506,9 @@ fn step(
     } else {
         cpu.run(changed_vm)?
     };
+    if CHECK_TABLES && ring3 && role.linux_abi() {
+        assert_eq!(vmx::read(fields::GUEST_CR3)?, memory::shim_paging::PROCESS_ROOT as u64);
+    }
     // Host interrupts and preemption may interrupt the initial guest IRET frame.
     let in_shim = !ring3 && role.linux_abi() && {
         let rip = usize::try_from(vmx::read(fields::GUEST_RIP)?).ok()?;

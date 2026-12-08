@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![no_std]
-core::arch::global_asm!(include_str!("entry.S"), options(att_syntax));
+core::arch::global_asm!(include_str!("entry.S"), process_root = const paging::PROCESS_ROOT, options(att_syntax));
 
+mod paging;
 mod stack;
+
+#[no_mangle]
+pub extern "C" fn initial_address_space(root: &mut [u64; 512], bootstrap: &[u64; 512]) {
+    paging::initialize(root, bootstrap);
+}
 mod launch;
 
 #[no_mangle]

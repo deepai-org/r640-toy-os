@@ -14,6 +14,9 @@ use super::channel::{Direction, Page as Mailbox, MAILBOX_COUNT};
 static MAILBOXES: [Mailbox; MAILBOX_COUNT] = [const { Mailbox::empty() }; MAILBOX_COUNT];
 pub const DMA: usize = 0x18_0000;
 pub const STACK_TOP: usize = 0x20_0000;
+#[allow(dead_code)]
+#[path = "../linux/shim/paging.rs"]
+pub mod shim_paging;
 pub const SHIM_ENTRY: usize = 0x80000;
 pub const SHIM_STACK_TOP: usize = SHIM_ENTRY + 2 * PAGE;
 #[repr(C, align(4096))]
@@ -665,6 +668,8 @@ impl Ept {
                 self.ram[0].0[SHIM_ENTRY / PAGE + index].set(OwnedPage::shim_data(index)?);
             }
             self.map(ram, SHIM_ENTRY + PAGE, SHIM_STACK_TOP, Perms::Write)?;
+            let root = shim_paging::PROCESS_ROOT;
+            self.map(ram, root, root + PAGE, Perms::Write)?;
         }
         for (i, desc) in [
             0,
