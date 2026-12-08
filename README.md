@@ -284,19 +284,19 @@ in the monitor. The current device assignment is static at boot.
 
 ### Unsafe Rust audit
 
-At this revision the repository has 50 explicit Rust `unsafe` blocks by source
-location. Of these, 49 are used by the production configuration and one only
-by the privileged-instruction fault diagnostic. There are no mutable statics.
+At this revision the repository has 48 explicit Rust `unsafe` blocks by source
+location. One is exclusive to the privileged-instruction fault diagnostic. Five belong
+to the sample musl executable and are absent when an upstream binary replaces it. There are no mutable statics.
 This inventory excludes assembly files, linker scripts and
 dependencies.
 
 | Boundary | Blocks | Operations |
 |---|---:|---|
 | Linux executable | 5 | Socket address, accept, borrowed read/write buffers, and owned descriptor close in the musl wrapper |
-| Firmware entry and handoff | 8 | Firmware table and protocol access, boot-service calls, transition to the monitor |
+| Firmware entry and handoff | 7 | Firmware table and protocol access, boot-service calls, transition to the monitor |
 | Platform discovery and PCI | 9 | Construct ECAM, ACS, BAR and DRHD windows, PCI configuration ports, configuration-table slice, ACPI root acquisition |
 | Firmware ACPI memory | 1 | Make a byte slice after validating the physical range against a firmware descriptor |
-| Monitor CPU support | 8 | Hardware entropy, Descriptor tables, control register, MSRs, entry and halt |
+| Monitor CPU support | 7 | Hardware entropy, Descriptor tables, control register, MSRs, entry and halt |
 | Secondary CPU startup and APIC | 3 | Allocate and initialize trampoline pages from the linked assembly, construct the local APIC window |
 | VMX | 11 | VMCS, VMX entry/exit, host control registers and descriptor state |
 | Checked MMIO | 2 | Volatile integer read and write after checking the entire access and alignment |

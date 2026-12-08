@@ -58,8 +58,26 @@ static MAP: MemoryMap = MemoryMap {
 
 #[no_mangle]
 pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable) -> Status {
-    // SAFETY: UEFI supplies a live system table and image handle on the BSP.
-    let mut boot = unsafe { Boot::from_entry(handle, system) };
+    // SAFETY: UEFI supplies a live, aligned system table and boot services
+    // for this invocation. The boot token is consumed at ExitBootServices.
+    if !system.is_aligned() {
+        return Status::INVALID_PARAMETER;
+    }
+    let mut boot = unsafe {
+        let Some(system) = system.as_ref() else {
+            return Status::INVALID_PARAMETER;
+        };
+        if !system.boot_services.is_aligned() || !system.runtime_services.is_aligned() {
+            return Status::INVALID_PARAMETER;
+        }
+        let Some(services) = system.boot_services.as_ref() else {
+            return Status::INVALID_PARAMETER;
+        };
+        let Some(runtime) = system.runtime_services.as_ref() else {
+            return Status::INVALID_PARAMETER;
+        };
+        Boot { handle, system, services, runtime }
+    };
     let (start, size) = match boot.image() {
         Ok(bounds) => bounds,
         Err(status) => return status,
@@ -91,13 +109,7 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
         match boot.exit(key) {
             Ok(()) => {
                 // Firmware has released the map and discovery has finished reading it.
-                let top = MAP
-                    .words
-                    .as_ptr()
-                    .wrapping_add(MAP.words.len())
-                    .cast_mut()
-                    .cast();
-                unsafe { cpu::enter(tables.root.as_ptr().cast(), top) }
+                unsafe { cpu::enter() }
             }
             Err((still_live, Status::INVALID_PARAMETER)) => boot = still_live,
             Err((_, status)) => return status,
@@ -111,17 +123,8 @@ struct Boot<'a> {
     system: &'a SystemTable,
     services: &'a uefi_raw::table::boot::BootServices,
 }
-impl<'a> Boot<'a> {
-    unsafe fn from_entry(handle: Handle, table: *mut SystemTable) -> Self {
-        // SAFETY: the caller supplies UEFI's live tables for this boot invocation.
-        unsafe {
-            Self {
-                handle,
-                system: &*table,
-                services: &*(*table).boot_services,
-            }
-        }
-    }
+    runtime: &'a uefi_raw::table::runtime::RuntimeServices,
+impl Boot<'_> {
     fn image(&self) -> Result<(u64, u64), Status> {
         let mut ptr = null_mut();
         // SAFETY: use the current image handle and the matching protocol GUID.
@@ -148,7 +151,7 @@ impl<'a> Boot<'a> {
         let mut time = uefi_raw::time::Time::default();
         // SAFETY: these services and the initialized output are live before ExitBootServices.
         let (time_status, start, delay_status, end) = unsafe {
-            let time_status = ((*self.system.runtime_services).get_time)(&mut time, null_mut());
+            let time_status = (self.runtime.get_time)(&mut time, null_mut());
             let start = ticks::read();
             let status = (self.services.stall)(20_000);
             (time_status, start, status, ticks::read())

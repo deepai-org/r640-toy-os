@@ -39,8 +39,12 @@ const fn initial_gdt() -> [AtomicU64; 5] {
 pub(crate) static GDT: [AtomicU64; 5] = initial_gdt();
 // GDTR retains a pointer after LGDT returns. Each AP owns a permanent table.
 pub(crate) static AP_GDTS: [[AtomicU64; 5]; 4] = [const { initial_gdt() }; 4];
-// SAFETY: caller must have exited boot services with a valid identity-mapped root and an exclusive, aligned stack.
-pub unsafe fn enter(root: *const u64, top: *mut u8) -> ! {
+/// # Safety
+/// Boot services must have exited, TABLES must be initialized, and the
+/// firmware memory map must be retired so the BSP can reuse it as its stack.
+pub(super) unsafe fn enter() -> ! {
+    let root = crate::TABLES.root.as_ptr().cast();
+    let top = crate::MAP.words.as_ptr_range().end.cast_mut().cast();
     // LGDT copies this operand before changing CR3; only GDT itself must persist.
     let gdtr = TableRegister {
         limit: (size_of_val(&GDT) - 1) as u16,
