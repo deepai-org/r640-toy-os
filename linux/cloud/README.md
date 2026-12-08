@@ -96,6 +96,10 @@ pauses for two seconds and verifies the entire 131,072-byte file against an
 independently generated SHA-256. The direct nginx test passed on DV758M2
 with digest `24d98187632642b864816e74af2a632fd3280189b235c3575927c8a32795fc43`.
 
+On December 8, 2026, the same client fetched the file through HAProxy on
+DV768M2 (192.168.1.253), with nginx on DV758M2 (192.168.1.9) as its upstream.
+The transfer resumed after the halfway pause and matched the direct nginx digest.
+
 ### File-backed SQLite recovery
 
 Build the test image with `LINUX_EXECUTABLE=sqlite3`, `LINUX_MODE=sqlite-file`
