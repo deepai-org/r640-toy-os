@@ -366,6 +366,19 @@ impl Process {
                     None
                 }
             }
+            PRLIMIT64 if a == 0 && b == 7 && c != 0 && gpr[9] == 0 => {
+                if !ram.user_range(c as usize, 16, false) {
+                    Some(14)
+                } else {
+                    let mut limits = [0; 16];
+                    ram.read(c as usize, &mut limits);
+                    // The descriptor table has a fixed ceiling. Accept reasserting it.
+                    gpr[0] = if word(&limits, 0) == Some(48) && word(&limits, 1) == Some(48) {
+                        0
+                    } else { (-1i64) as u64 };
+                    return Some(true);
+                }
+            }
             PRLIMIT64 if a == 0 && matches!(b, 3 | 7) && c == 0 => {
                 let dst = gpr[9] as usize;
                 if !ram.user_range(dst, 16, true) {

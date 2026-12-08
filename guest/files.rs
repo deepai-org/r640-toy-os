@@ -8,7 +8,7 @@ static DB_FILES: [ram_file::Storage<RAM_FILE_CAPACITY>; 2] = [const { ram_file::
 const HELLO: &[u8] = include_bytes!("../linux/python/www/hello.txt");
 // Independent 4-byte words make skipped, reordered or duplicated chunks detectable.
 const TRANSFER: &[u8] = &{
-    const SIZE: usize = if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"nginx") { 128 * 1024 } else { 0 };
+    const SIZE: usize = if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"nginx") || matches!(env!("LINUX_MODE").as_bytes(), b"tls-server") { 128 * 1024 } else { 0 };
     let mut bytes = [0; SIZE];
     let mut i = 0;
     while i < bytes.len() {
@@ -35,6 +35,9 @@ enum Node {
     Root,
     Database,
     Journal,
+    ContentionScript,
+    TlsIdentity,
+    TlsCa,
     Null,
     Www,
     Hello,
@@ -72,6 +75,10 @@ impl Node {
         match path {
             b"/www/transfer.bin" if option_env!("LINUX_EXECUTABLE") == Some("nginx") => Some(Self::Transfer),
             b"/haproxy.cfg" if option_env!("LINUX_EXECUTABLE") == Some("haproxy") => Some(Self::ProxyConfig),
+            b"/identity.pem" if option_env!("LINUX_MODE") == Some("tls-server") => Some(Self::TlsIdentity),
+            b"/ca.pem" if option_env!("LINUX_EXECUTABLE") == Some("openssl") => Some(Self::TlsCa),
+            b"transfer.bin" | b"/transfer.bin" if option_env!("LINUX_MODE") == Some("tls-server") => Some(Self::Transfer),
+            b"/contend.sql" if option_env!("LINUX_MODE") == Some("sqlite-contention") => Some(Self::ContentionScript),
             b"/db" if SQLITE_FILES => Some(Self::Database),
             b"/db-journal" if SQLITE_FILES => Some(Self::Journal),
             b"/dev/null" => Some(Self::Null),
@@ -93,6 +100,9 @@ impl Node {
     }
     fn inode(self) -> u64 {
         match self {
+            Self::ContentionScript => 24,
+            Self::TlsIdentity => 25,
+            Self::TlsCa => 26,
             Self::Database => 22,
             Self::Journal => 23,
             Self::Executable => 10,
@@ -116,6 +126,9 @@ impl Node {
     }
     fn contents(self) -> Option<&'static [u8]> {
         match self {
+            Self::TlsIdentity => Some(include_bytes!(env!("TLS_IDENTITY"))),
+            Self::TlsCa => Some(include_bytes!(env!("TLS_CA"))),
+            Self::ContentionScript => Some(include_bytes!("../linux/cloud/contend.sql")),
             Self::Authorized => Some(include_bytes!(env!("AUTHORIZED_KEYS"))),
             Self::Shells => Some(b"/bin/bash\n"),
             Self::Passwd => Some(b"toy:x:65534:65534:Toy user:/auth:/bin/bash\n"),
@@ -150,7 +163,8 @@ struct Open {
     writable: bool,
 }
 pub struct Files {
-    handles: [Option<Open>; 4],
+    handles: [[Option<Open>; 4]; 4],
+    process: usize,
     pid: [u8; 32],
     pid_len: usize,
     db_lengths: [Option<usize>; 2],
@@ -162,7 +176,8 @@ pub struct Files {
 impl Files {
     pub fn new() -> Self {
         Self {
-            handles: [None; 4],
+            handles: [[None; 4]; 4],
+            process: 0,
             pid: [0; 32],
             pid_len: 0,
             db_lengths: [None; 2],
@@ -171,6 +186,11 @@ impl Files {
             keys: [[0; 256]; 2],
             key_lengths: [None; 2],
         }
+    }
+    pub fn select_process(&mut self, process: usize) -> Option<()> {
+        self.handles.get(process)?;
+        self.process = process;
+        Some(())
     }
     fn index(fd: u64) -> usize {
         fd.wrapping_sub(FILE_FD) as usize
@@ -217,7 +237,7 @@ impl Files {
         if flags & 0x10000 != 0 && node.mode() & 0o170000 != 0o040000 {
             return -20;
         }
-        let Some(i) = self.handles.iter().position(Option::is_none) else {
+        let Some(i) = self.handles[self.process].iter().position(Option::is_none) else {
             return -24;
         };
         if node == Node::Pid && flags & 0x200 != 0 {
@@ -231,7 +251,7 @@ impl Files {
             let len = self.db_lengths[k].get_or_insert(0);
             if flags & 0x200 != 0 { *len = 0; }
         }
-        self.handles[i] = Some(Open {
+        self.handles[self.process][i] = Some(Open {
             node,
             writable: matches!(flags & 3, 1 | 2),
             pos: 0,
@@ -239,14 +259,14 @@ impl Files {
         });
         (FILE_FD + i as u64) as i64
     }
-    pub fn close(&mut self, fd: u64, owner: usize) -> i64 {
-        let Some(handle) = self.handles.get_mut(Self::index(fd)).and_then(Option::take) else {
+    pub fn close(&mut self, fd: u64) -> i64 {
+        let Some(handle) = self.handles[self.process].get_mut(Self::index(fd)).and_then(Option::take) else {
             return -9;
         };
         if handle.node == Node::Database {
             // POSIX record locks are released when this process closes any
             // descriptor referring to the inode.
-            let mask = !(1u8 << owner);
+            let mask = !(1u8 << self.process);
             for (readers, writers) in self.db_readers.iter_mut().zip(&mut self.db_writers) {
                 *readers &= mask;
                 *writers &= mask;
@@ -255,7 +275,7 @@ impl Files {
         0
     }
     fn handle(&mut self, fd: u64) -> Result<&mut Open, i64> {
-        self.handles
+        self.handles[self.process]
             .get_mut(Self::index(fd))
             .and_then(Option::as_mut)
             .ok_or(-9)
@@ -352,7 +372,7 @@ impl Files {
     }
     // SQLite's Unix VFS uses a pending byte, a reserved byte and 510 shared
     // lock bytes. Validate the complete requested interval before modifying it.
-    pub fn record_lock(&mut self, fd: u64, owner: usize, query: bool, lock: &mut [u8; 32]) -> i64 {
+    pub fn record_lock(&mut self, fd: u64, query: bool, lock: &mut [u8; 32]) -> i64 {
         let Ok(h) = self.handle(fd) else { return -9 };
         if h.node != Node::Database { return -22; }
         let kind = i16::from_ne_bytes([lock[0],lock[1]]);
@@ -371,7 +391,7 @@ impl Files {
         if kind != 2 && (start < LOCK_BASE || end > LOCK_END) { return -22; }
         let start = (start.clamp(LOCK_BASE, LOCK_END) - LOCK_BASE) as usize;
         let end = (end.clamp(LOCK_BASE, LOCK_END) - LOCK_BASE) as usize;
-        let Some(bit) = 1u8.checked_shl(owner as u32) else { return -22 };
+        let Some(bit) = 1u8.checked_shl(self.process as u32) else { return -22 };
         for i in start..end {
             let writers = self.db_writers[i] & !bit;
             let readers = self.db_readers[i] & !bit;
@@ -414,9 +434,12 @@ impl Files {
     }
     #[cfg(linux_diagnostic)]
     pub fn drop_process_files(&mut self) {
-        self.handles.fill(None);
-        self.db_readers.fill(0);
-        self.db_writers.fill(0);
+        self.handles[self.process].fill(None);
+        let keep = !(1u8 << self.process);
+        for (reader, writer) in self.db_readers.iter_mut().zip(&mut self.db_writers) {
+            *reader &= keep;
+            *writer &= keep;
+        }
     }
     pub fn truncate(&mut self, fd: u64, len: u64) -> i64 {
         let h = match self.handle(fd) { Ok(h) => h, Err(e) => return e };
@@ -428,7 +451,7 @@ impl Files {
     pub fn unlink(&mut self, path: &[u8]) -> i64 {
         let Some(node) = Node::lookup(path) else { return -2 };
         let Some(k) = node.db_index() else { return -30 };
-        if self.handles.iter().flatten().any(|h| h.node == node) { return -16; }
+        if self.handles.iter().flatten().flatten().any(|h| h.node == node) { return -16; }
         if self.db_lengths[k].take().is_some() { 0 } else { -2 }
     }
     pub fn seek(&mut self, fd: u64, offset: i64, whence: u64) -> i64 {
@@ -478,6 +501,7 @@ impl Files {
                 (Node::Hello, b"hello.txt"),
             ],
             Node::Null
+            | Node::TlsIdentity | Node::TlsCa | Node::ContentionScript
             | Node::AuthDir
             | Node::Authorized
             | Node::Passwd
@@ -525,7 +549,7 @@ impl Files {
             (4 + dir, 0o10600, 0)
         } else {
             let node = if path.is_empty() && flags == AT_EMPTY_PATH {
-                let Some(Some(h)) = self.handles.get(Self::index(dir)) else {
+                let Some(Some(h)) = self.handles[self.process].get(Self::index(dir)) else {
                     return -9;
                 };
                 h.node

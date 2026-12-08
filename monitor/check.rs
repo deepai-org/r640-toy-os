@@ -401,7 +401,7 @@ fn immutable_file_checks_access_mode_offset_eof_and_missing_paths() {
     assert_eq!(u64::from_le_bytes(st[48..56].try_into().unwrap()), n as u64);
     assert_eq!(&bytes[..n], include_bytes!("../linux/python/www/hello.txt"));
     assert_eq!(files.read(files::FILE_FD, &mut bytes), Ok(0));
-    assert_eq!(files.close(files::FILE_FD, 0), 0);
+    assert_eq!(files.close(files::FILE_FD), 0);
     assert_eq!(files.read(files::FILE_FD, &mut bytes), Err(-9));
 }
 
@@ -590,15 +590,20 @@ fn sqlite_file_locks_conflict_and_close_releases_the_owner() {
     lock[..2].copy_from_slice(&1i16.to_ne_bytes());
     lock[8..16].copy_from_slice(&0x40000001i64.to_ne_bytes());
     lock[16..24].copy_from_slice(&1i64.to_ne_bytes());
-    assert_eq!(files.record_lock(fd, 0, false, &mut lock), 0);
+    assert_eq!(files.record_lock(fd, false, &mut lock), 0);
+    files.select_process(1).unwrap();
     let second = files.open((-100i64) as u64, b"/db", 2) as u64;
-    assert_eq!(files.record_lock(second, 1, false, &mut lock), -11);
+    assert_eq!(files.record_lock(second, false, &mut lock), -11);
     let mut unlock = [0; 32];
     unlock[..2].copy_from_slice(&2i16.to_ne_bytes());
-    assert_eq!(files.record_lock(fd, 0, false, &mut unlock), 0);
-    assert_eq!(files.record_lock(second, 1, false, &mut lock), 0);
-    assert_eq!(files.record_lock(second, 1, false, &mut unlock), 0);
-    assert_eq!(files.record_lock(fd, 0, false, &mut lock), 0);
-    assert_eq!(files.close(fd, 0), 0);
-    assert_eq!(files.record_lock(second, 1, false, &mut lock), 0);
+    files.select_process(0).unwrap();
+    assert_eq!(files.record_lock(fd, false, &mut unlock), 0);
+    files.select_process(1).unwrap();
+    assert_eq!(files.record_lock(second, false, &mut lock), 0);
+    assert_eq!(files.record_lock(second, false, &mut unlock), 0);
+    files.select_process(0).unwrap();
+    assert_eq!(files.record_lock(fd, false, &mut lock), 0);
+    assert_eq!(files.close(fd), 0);
+    files.select_process(1).unwrap();
+    assert_eq!(files.record_lock(second, false, &mut lock), 0);
 }

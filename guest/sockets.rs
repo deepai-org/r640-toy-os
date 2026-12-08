@@ -8,7 +8,12 @@ use core::sync::atomic::Ordering::Relaxed;
 
 // One listener and a bounded set of independent accepted streams. Descriptors and the bind policy
 // belong to the kernel VM; the Linux binary receives only syscall results.
+const TLS_CLIENT: bool = matches!(env!("LINUX_MODE").as_bytes(), b"tls-client" | b"tls-client-wrong");
+const TLS_REQUEST: &[u8] = b"GET /transfer.bin HTTP/1.0\r\n\r\n";
 pub struct Sockets {
+    stdin_position: usize,
+    #[cfg(linux_diagnostic)]
+    tls_output: (usize, bool),
     #[cfg(linux_diagnostic)]
     trace: [(u32, u32, i64); 12],
     #[cfg(linux_diagnostic)]
@@ -62,6 +67,9 @@ impl Sockets {
         Self {
             #[cfg(linux_diagnostic)]
             console: [[0; 256]; 2],
+            stdin_position: 0,
+            #[cfg(linux_diagnostic)]
+            tls_output: (0, true),
             #[cfg(linux_diagnostic)]
             trace: [(0, 0, 0); 12],
             #[cfg(linux_diagnostic)]
@@ -100,6 +108,11 @@ impl Sockets {
     }
     #[cfg(linux_diagnostic)]
     pub fn console(&self, request: &mut [u8]) -> bool {
+        if TLS_CLIENT && request.len() == 16 && request.starts_with(b"tls-result") {
+            request[..8].copy_from_slice(&(self.tls_output.0 as u64).to_le_bytes());
+            request[8..].copy_from_slice(&u64::from(self.tls_output.1).to_le_bytes());
+            return true;
+        }
         if request.len() == 192 && request.starts_with(b"socket-counts") {
             for (record, &(calls, fd, result)) in request.chunks_exact_mut(16).zip(&self.trace) {
                 record[..4].copy_from_slice(&calls.to_ne_bytes());
@@ -220,6 +233,7 @@ impl Sockets {
             };
             self.call_len = n;
         }
+        self.files.select_process(if crate::link::channel::SQL_RECOVERY_TEST { self.slot } else { 0 })?;
         let p = &self.call[..self.call_len];
         let (nr, fd, b, c) = (word(p, 0)?, word(p, 1)?, word(p, 2)?, word(p, 3)?);
         let body = &p[HEADER..];
@@ -248,6 +262,13 @@ impl Sockets {
         let result: i64 = match nr {
             GETPEERNAME | GETSOCKNAME if inetd_fd && self.streams[0].client.is_none() => {
                 return self.wait_or_again(false)
+            }
+            READ if TLS_CLIENT && fd == 0 => {
+                let remaining = &TLS_REQUEST[self.stdin_position..];
+                copied = remaining.len().min(c as usize);
+                self.reply[8..8 + copied].copy_from_slice(&remaining[..copied]);
+                self.stdin_position += copied;
+                copied as i64
             }
             READ if (shell && fd == 0) || (!shell && self.shell_fd && fd == SHELL_FD) => {
                 let n = self
@@ -320,7 +341,16 @@ impl Sockets {
                     let i = watched.trailing_zeros() as u64;
                     let bit = 1u64 << i;
                     watched &= !bit;
-                    let state = if SSH && i <= 1 {
+                    let state = if TLS_CLIENT && i == 0 {
+                        1
+                    } else if i == LISTENER && self.listener == Listener::Listening {
+                        u32::from(available.is_some())
+                    } else if i == LISTENER && self.listener == Listener::Dialing {
+                        let tcp = &self.streams[DIAL_SLOT].tcp;
+                        u32::from(tcp.readable()) | (u32::from(tcp.writable() != 0) * 4)
+                    } else if let Some(stream) = self.streams.get(i.wrapping_sub(CLIENT) as usize).filter(|s| s.client.is_some()) {
+                        u32::from(stream.tcp.readable()) | (u32::from(stream.tcp.writable() != 0) * 4)
+                    } else if SSH && i <= 1 {
                         let tcp = &self.streams[0].tcp;
                         u32::from(tcp.readable()) | (u32::from(tcp.writable() != 0) * 4)
                     } else if self.shell_fd && i == SHELL_FD {
@@ -503,7 +533,15 @@ impl Sockets {
             }
             FCNTL if matches!(b,5|6) && body.len() == FLOCK_BYTES => {
                 let mut lock = <[u8; FLOCK_BYTES]>::try_from(body).ok()?;
-                let ret = self.files.record_lock(fd, if crate::link::channel::SQL_RECOVERY_TEST { self.slot } else { 0 }, b == 5, &mut lock);
+                let ret = self.files.record_lock(fd, b == 5, &mut lock);
+                #[cfg(linux_diagnostic)]
+                if crate::link::channel::SQL_CONTENTION && self.slot == 2 && b == 6 && ret == -11 &&
+                    Link::socket_endpoint(3).own.injected_crash.load(core::sync::atomic::Ordering::Acquire) == 2 {
+                    self.files.select_process(3)?;
+                    self.files.drop_process_files();
+                    self.files.select_process(self.slot)?;
+                    Link::socket_endpoint(3).own.injected_crash.store(1, core::sync::atomic::Ordering::Release);
+                }
                 if ret == 0 && b == 5 {
                     self.reply[8..8+FLOCK_BYTES].copy_from_slice(&lock);
                     copied = FLOCK_BYTES;
@@ -639,6 +677,13 @@ impl Sockets {
             }
             READLINK => crate::files::Files::readlink(body),
             LSEEK => self.files.seek(fd, b as i64, c),
+            #[cfg(linux_diagnostic)]
+            OPENAT | NEWFSTATAT if crate::link::channel::SQL_CONTENTION && self.slot == 3 && body == b"/hold" => {
+                // Withhold this reply so the writer stays alive holding its transaction.
+                Link::socket_endpoint(3).own.injected_crash.store(2, core::sync::atomic::Ordering::Release);
+                self.call_len = 0;
+                return None;
+            }
             OPENAT => self.files.open(fd, body, c),
             NEWFSTATAT => {
                 let ret = self
@@ -649,7 +694,7 @@ impl Sockets {
                 }
                 ret
             }
-            CLOSE if fd >= crate::files::FILE_FD => self.files.close(fd, if crate::link::channel::SQL_RECOVERY_TEST { self.slot } else { 0 }),
+            CLOSE if fd >= crate::files::FILE_FD => self.files.close(fd),
             READ if fd >= crate::files::FILE_FD => {
                 match self
                     .files
@@ -665,6 +710,19 @@ impl Sockets {
             WRITE if matches!(fd, 1 | 2) && body.len() as u64 == c => {
                 #[cfg(linux_diagnostic)]
                 {
+                    if TLS_CLIENT && fd == 1 {
+                        // Compare the complete s_client stdout, including its HTTP header.
+                        const HEADER: &[u8] = b"HTTP/1.0 200 ok\r\nContent-type: text/plain\r\n\r\n";
+                        for &byte in body {
+                            let offset = self.tls_output.0;
+                            let expected = HEADER.get(offset).copied().or_else(|| {
+                                let i = offset.checked_sub(HEADER.len())?;
+                                (i < 128 * 1024).then(|| ((i / 4) as u32).wrapping_mul(0x9e3779b1).to_le_bytes()[i % 4])
+                            });
+                            self.tls_output.1 &= expected == Some(byte);
+                            self.tls_output.0 = offset.saturating_add(1);
+                        }
+                    }
                     let stream = (fd - 1) as usize;
                     for &byte in body {
                         if self.console_len[stream] == 256 {

@@ -78,6 +78,7 @@ fn run_core(
         let staged = if SQL_RECOVERY_TEST {
             match SQL_STAGE.load(core::sync::atomic::Ordering::Acquire) {
                 0 => !(1 | 1 << 3),
+                1 if channel::SQL_CONTENTION && memory::socket_endpoint(3)?.peer.injected_crash.load(core::sync::atomic::Ordering::Acquire) == 2 => usize::MAX,
                 1 => !1,
                 _ => usize::MAX,
             }
@@ -236,7 +237,7 @@ fn step(
     let ram = &RAM[id.min(LINUX_ID)];
     let shell = role.linux_abi() && id < LINUX_ID;
     if SQL_RECOVERY_TEST && role == Role::SqlWriter &&
-        memory::socket_endpoint(3)?.peer.injected_crash.load(core::sync::atomic::Ordering::Acquire) != 0 {
+        memory::socket_endpoint(3)?.peer.injected_crash.load(core::sync::atomic::Ordering::Acquire) == 1 {
         cpu.alive = false;
         SQL_STAGE.store(2, core::sync::atomic::Ordering::Release);
         return Some(());

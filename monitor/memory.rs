@@ -19,7 +19,7 @@ const LIBRARY_BYTES: usize = include_bytes!(env!("PYTHON_ZIP")).len();
 pub const NODE: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node");
 pub const LINUX_END: usize = if NODE {
     128 << 20
-} else if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server" | b"haproxy") {
+} else if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server" | b"haproxy" | b"memcached") {
     64 << 20
 } else if LIBRARY_BYTES == 0 {
     32 << 20
@@ -667,6 +667,20 @@ impl Ept {
                 Some("curl") => &[b"/curl", b"-q", b"-4", b"--noproxy", b"*", b"--max-time", b"15",
                     b"--http1.0", b"--fail-early", b"-sSI", b"-w", b"%{remote_ip} %{http_code}\n",
                     b"-o", b"/dev/null", b"http://1.1.1.1/", b"-o", b"/dev/null", b"http://1.0.0.1/"],
+                Some("openssl") if option_env!("LINUX_MODE") == Some("tls-server") => &[
+                    b"/openssl", b"s_server", b"-4", b"-accept", b"8080", b"-cert", b"/identity.pem",
+                    b"-key", b"/identity.pem", b"-WWW",
+                ],
+                Some("openssl") => &[
+                    b"/openssl", b"s_client", b"-4", b"-quiet", b"-connect", b"192.168.1.9:8080",
+                    b"-CAfile", b"/ca.pem", b"-verify_return_error", b"-verify_hostname",
+                    if option_env!("LINUX_MODE") == Some("tls-client-wrong") { b"wrong.test" } else { b"r640.test" },
+                ],
+                Some("memcached") => &[
+                    b"/memcached", b"-l", env!("LINUX_BIND").as_bytes(), b"-p", b"8080",
+                    b"-m", b"4", b"-c", b"48", b"-o", b"no_modern,no_hashexpand", b"-t",
+                    if option_env!("LINUX_MODE") == Some("memcached-two") { b"2" } else { b"1" },
+                ],
                 Some("haproxy") => &[b"/haproxy", b"-db", b"-f", b"/haproxy.cfg"],
                 Some("nginx") => &[b"/nginx", b"-p", b"/", b"-e", b"stderr", b"-c", b"/nginx.conf"],
                 Some("redis-server") => &[
@@ -676,6 +690,15 @@ impl Ept {
                 ],
                 Some("bash") => &[b"/bin/bash", b"--noprofile", b"--norc", b"-c",
                     br#"for n in 6 7; do ((sum+=n)); done; printf 'bash %s sum=%d\n' "$BASH_VERSION" "$sum""#],
+                Some("sqlite3") if super::channel::SQL_CONTENTION && role == Role::SqlWriter => &[
+                    b"/sqlite3", b"-batch", b"/db", b"BEGIN IMMEDIATE; UPDATE t SET v=99;", b".read /hold",
+                ],
+                Some("sqlite3") if super::channel::SQL_CONTENTION && role == Role::SqlRecovery => &[
+                    b"/sqlite3", b"-batch", b"/db", b".read /contend.sql",
+                ],
+                Some("sqlite3") if super::channel::SQL_CONTENTION => &[
+                    b"/sqlite3", b"-batch", b"/db", b"CREATE TABLE t(v); INSERT INTO t VALUES(17);",
+                ],
                 Some("sqlite3") if role == Role::SqlWriter => &[
                     b"/sqlite3", b"-batch", b"/db",
                     b"SELECT 'fresh='||v FROM t WHERE k=1; PRAGMA cache_size=2; BEGIN IMMEDIATE; UPDATE t SET v=99 WHERE k=1; INSERT INTO t SELECT k+100,zeroblob(700) FROM t; COMMIT;",
