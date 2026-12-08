@@ -2,7 +2,7 @@
 set -eu
 out=$1
 mkdir -p "$out"
-for role in app kernel driver web; do
+for role in app kernel driver web manager; do
     set --
     if [ "${APP_FAULT_TEST:-0}" = 1 ]; then set -- --cfg app_fault_test; fi
     if [ "${LINUX_DIAGNOSTIC:-0}" = 1 ]; then set -- "$@" --cfg linux_diagnostic; fi

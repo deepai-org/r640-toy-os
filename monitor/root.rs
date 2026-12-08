@@ -1,5 +1,6 @@
 mod acpi;
 mod capability;
+mod manager_abi;
 #[allow(dead_code)] // The monitor uses the page layout; guests use the accessors.
 mod channel;
 mod fields;
@@ -13,8 +14,8 @@ mod package;
 mod nic;
 mod nic_abi;
 mod pcie;
-mod policy;
-pub(crate) use policy::CORES;
+mod topology;
+pub(crate) use topology::CORES;
 pub mod platform;
 mod rendezvous;
 mod runqueue;

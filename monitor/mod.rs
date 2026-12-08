@@ -144,7 +144,7 @@ fn install_boot_caps() -> Option<()> {
         Some(())
     })
 }
-static RUN_QUEUE: super::runqueue::RunQueue = super::runqueue::RunQueue::new((1 << VCPUS) - 1);
+static RUN_QUEUE: super::runqueue::RunQueue<1> = super::runqueue::RunQueue::new([(1 << VCPUS) - 1]);
 
 fn run_core(
     core: usize,
@@ -179,7 +179,7 @@ fn run_core(
                 _ => usize::MAX,
             }
         } else { usize::MAX };
-        if let Some(turn) = RUN_QUEUE.claim(eligible & live & staged & !sleeping, cursor) {
+        if let Some(turn) = RUN_QUEUE.claim([eligible & live & staged & !sleeping], cursor) {
             let id = turn.id();
             cursor = id + 1;
             match run(id, &mut previous) {
@@ -215,14 +215,7 @@ static CPUS: [super::lock::Lock<vmx::Cpu>; VCPUS] =
 // Bit N permits execution on logical monitor core N. The NIC is served
 // by a core-local MMIO handle on the boot core.
 fn affinity(id: usize) -> usize {
-    let id = id.min(LINUX_ID);
-    if !crate::smp::enabled() {
-        return 1;
-    }
-    if option_env!("SMP") == Some("pool") {
-        return super::policy::MASKS[id] as usize;
-    }
-    [1 << 2, 1 << 1, 1, 1 << 3, 1 << 4][id]
+    PLACEMENT[id.min(LINUX_ID)].load(core::sync::atomic::Ordering::Acquire) as usize
 }
 fn serve_core(core: usize, hw: &vmx::Hardware, mut device: Option<&mut nic::Device>) -> Option<()> {
     // One generation per vCPU on this logical processor. The cache stays
@@ -250,6 +243,57 @@ fn serve_core(core: usize, hw: &vmx::Hardware, mut device: Option<&mut nic::Devi
             Some(cpu.alive)
         })?
     })
+}
+static PLACEMENT: [core::sync::atomic::AtomicU32; 5] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 5];
+
+// The first VM owns scheduling authority. All backing remains pinned even
+// when an entry or VMCLEAR fails and the boot processor stops.
+struct Manager { cpu: vmx::Cpu, ept: Ept }
+static MANAGER: super::lock::Lock<Manager> =
+    super::lock::Lock::new(Manager { cpu: vmx::Cpu::new(), ept: Ept::new() });
+static MANAGER_RAM: Ram = Ram::new();
+impl Manager {
+    fn configure(&mut self, hw: &vmx::Hardware) -> Option<[u32; 5]> {
+        use super::manager_abi::*;
+        let mut authority = Space::<5>::new();
+        for target in 0..5 { authority.install(target, Right::Schedule(target))?; }
+        let mut quanta = [0; 5];
+        let mut masks = [0; 5];
+        self.ept.init(&MANAGER_RAM, Role::Manager, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf")))?;
+        if CHECK_TABLES { self.ept.check_isolation(&MANAGER_RAM, Role::Manager); }
+        self.cpu.init(hw, self.ept.pointer(), MANAGER_RAM.start(Role::Manager), 64000)?;
+        loop {
+            match self.cpu.run(false)? {
+                (52, true) => continue,
+                (10, true) => (),
+                _ => return None,
+            }
+            let op = self.cpu.regs.gpr[0] as u32;
+            if op == READY {
+                if masks.contains(&0) || quanta.contains(&0) { return None; }
+                self.cpu.detach()?;
+                for (placement, mask) in PLACEMENT.iter().zip(masks) {
+                    placement.store(mask, core::sync::atomic::Ordering::Release);
+                }
+                return Some(quanta);
+            }
+            let value = self.cpu.regs.gpr[2] as u32;
+            let mut ok = false;
+            if let Some(Right::Schedule(target)) = authority.get(u64::from(op & 255)) {
+                match op & !255 {
+                    SET_QUANTUM if value != 0 => { quanta[target] = value; ok = true; }
+                    SET_AFFINITY if value != 0
+                        && value <= (u32::MAX >> (32 - super::CORES))
+                        && (CAPS[target].wait(|s| s.get(0)) != Some(Right::Device) || value == 1)
+                        => { masks[target] = value; ok = true; }
+                    _ => (),
+                }
+            }
+            self.cpu.regs.gpr[..4].copy_from_slice(&[u64::from(!ok), 0, 0, 0]);
+            vmx::advance()?;
+        }
+    }
 }
 struct Monitor {
     vmxon: Table,
@@ -279,6 +323,7 @@ impl Monitor {
         platform::isolate_port()?;
         let bar = platform::aperture()?;
         let hw = vmx::Hardware::enable(&mut self.vmxon, &mut self.tss, &crate::cpu::GDT)?;
+        let quanta = MANAGER.wait(|manager| manager.configure(&hw))?;
         let mut dma_size = 0;
         for (i, role) in ROLES.into_iter().enumerate() {
             let initialize = |ept: &mut Ept| Some((ept.init(&RAM[i], role, IMAGES[i])?, ept.pointer()));
@@ -305,7 +350,7 @@ impl Monitor {
                         &hw,
                         pointer,
                         RAM[i].start(role),
-                        super::policy::QUANTA[i],
+                        quanta[i],
                     )?;
                     cpu.generation = if id == LINUX_ID || role.linux_abi() && id < LINUX_ID {
                         1
@@ -333,7 +378,7 @@ impl Monitor {
             &access,
         )?;
         if crate::smp::enabled() {
-            for index in 1..super::policy::CORES {
+            for index in 1..super::CORES {
                 crate::smp::launch(index)?;
             }
         }

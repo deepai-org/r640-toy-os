@@ -33,6 +33,7 @@ pub const REQUEST_BYTES: usize = PREFIX_START + PREFIX_BYTES;
 pub const RESPONSE_BYTES: usize = TOKEN_BYTES + PREFIX_BYTES;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
+    Manager,
     App,
     Kernel,
     Nic,

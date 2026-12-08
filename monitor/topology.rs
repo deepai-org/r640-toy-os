@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-// Order matches the five VM image slots. Linux threads inherit one VM policy.
+// Number of logical processors reserved for the monitor.
 pub const CORES: usize = match option_env!("SMP") {
     Some(mode) if matches!(mode.as_bytes(), b"pool") => {
         settings(option_env!("SMP_CORES"), [5])[0] as usize
@@ -8,19 +8,7 @@ pub const CORES: usize = match option_env!("SMP") {
     _ => 5,
 };
 const _: () = assert!(CORES > 0 && CORES <= 32);
-const ALL: u32 = u32::MAX >> (32 - CORES);
-pub const MASKS: [u32; 5] = settings(option_env!("VM_CPU_MASKS"), [ALL, ALL, 1, ALL, ALL]);
-pub const QUANTA: [u32; 5] = settings(option_env!("VM_QUANTA"), [64000; 5]);
-const _: () = {
-    let mut i = 0;
-    while i < 5 {
-        assert!(MASKS[i] > 0 && MASKS[i] <= ALL && QUANTA[i] > 0);
-        i += 1;
-    }
-    assert!(MASKS[2] == 1); // NIC MMIO handle belongs to the boot core.
-};
-
-const fn settings<const N: usize>(text: Option<&str>, default: [u32; N]) -> [u32; N] {
+pub(crate) const fn settings<const N: usize>(text: Option<&str>, default: [u32; N]) -> [u32; N] {
     let Some(text) = text else {
         return default;
     };

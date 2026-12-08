@@ -22,6 +22,8 @@ mod dma;
 #[cfg(role = "kernel")]
 mod kernel;
 mod link;
+#[cfg(role = "manager")]
+mod manager;
 #[cfg(role = "kernel")]
 mod net;
 #[cfg(role = "kernel")]
@@ -32,6 +34,8 @@ mod nic;
 #[link_section = ".entry"]
 #[no_mangle]
 extern "C" fn guest_start() -> ! {
+    #[cfg(role = "manager")]
+    { manager::run() }
     #[cfg(role = "web")]
     {
         web::run()

@@ -1,10 +1,14 @@
 # R640 toy OS
 
 A freestanding Rust hypervisor for a diskless Dell PowerEdge R640. UEFI PXE
-loads one executable containing the monitor and five independently linked
-x86-64 guests. After exiting boot services, the monitor takes control of the
-boot CPU, enters Intel VMX root mode, and starts all five guests in VMX
-non-root mode at CPL3. Only the monitor runs at ring 0. By default one global run queue dispatches vCPUs on five physical cores
+loads one executable containing the monitor, a resource-manager guest, and five
+workload and service images. After exiting boot services, the monitor enters
+Intel VMX root mode on the boot CPU. It starts the manager first in its own
+VMCS and EPT at CPL3. The manager uses scheduling capabilities for the five
+initial VM slots to set each one's affinity and preemption timer. The monitor
+checks each handle, core mask, timer value and device locality before it
+starts the workload and service guests. The manager currently finishes after
+boot configuration. Only the monitor runs at ring 0. By default one global run queue dispatches vCPUs on five physical cores
 (`SMP=pool`). The NIC stays on the core that owns its MMIO handle. The other
 VMs can run on all five cores. Each Linux thread has its own VMCS, registers
 and mailbox and shares its process's EPT. `SMP=1` pins each VM, `SMP=cross`

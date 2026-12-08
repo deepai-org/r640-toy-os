@@ -19,6 +19,19 @@ mod vtd;
 use memory::{Ept, Ram, DMA, ENTRY, PAGE, STACK_TOP};
 
 #[test]
+fn first_guest_has_private_code_stack_and_no_channel_grants() {
+    static RAM: Ram = Ram::new();
+    let mut ept = Ept::new();
+    let role = channel::Role::Manager;
+    assert_eq!(ept.init(&RAM, role, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf"))), Some(0));
+    assert_eq!(ept.permissions(ENTRY), 5);
+    assert_eq!(ept.permissions(STACK_TOP - PAGE), 3);
+    for address in (channel::BASE..=channel::TEST_REPORT).step_by(PAGE) {
+        assert_eq!(ept.permissions(address), 0);
+    }
+}
+
+#[test]
 fn ssh_and_bash_have_private_ept_backing_and_no_raw_ipc_pages() {
     if env!("LINUX_EXECUTABLE") != "dropbearmulti" {
         return;

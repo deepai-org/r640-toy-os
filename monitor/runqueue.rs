@@ -3,36 +3,68 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Ready bits are vCPU identifiers. A successful claim removes one bit until
 /// the owner yields. Dropping a claim retires that vCPU.
-pub struct RunQueue(AtomicUsize);
+pub struct RunQueue<const WORDS: usize>([AtomicUsize; WORDS]);
 
-impl RunQueue {
-    pub const fn new(ready: usize) -> Self {
-        Self(AtomicUsize::new(ready))
+impl<const WORDS: usize> RunQueue<WORDS> {
+    pub const fn new(ready: [usize; WORDS]) -> Self {
+        assert!(WORDS > 0);
+        let mut words = [const { AtomicUsize::new(0) }; WORDS];
+        let mut i = 0;
+        while i < WORDS {
+            words[i] = AtomicUsize::new(ready[i]);
+            i += 1;
+        }
+        Self(words)
     }
 
-    pub fn claim(&self, eligible: usize, cursor: usize) -> Option<Turn<'_>> {
-        let mut seen = self.0.load(Ordering::Relaxed);
-        loop {
-            let choices = (seen & eligible).rotate_right(cursor as u32);
-            if choices == 0 {
-                return None;
+    pub fn claim(&self, eligible: [usize; WORDS], cursor: usize) -> Option<Turn<'_>> {
+        let width = usize::BITS as usize;
+        let first = (cursor / width) % WORDS;
+        let upper = usize::MAX << (cursor % width);
+        // Scan the starting word in two pieces so a frequently yielding low
+        // vCPU cannot starve another bank of vCPUs.
+        for distance in 0..=WORDS {
+            let word = (first + distance) % WORDS;
+            let mask = eligible[word]
+                & if distance == 0 {
+                    upper
+                } else if distance == WORDS {
+                    !upper
+                } else {
+                    usize::MAX
+                };
+            if mask == 0 {
+                continue;
             }
-            let id = cursor.wrapping_add(choices.trailing_zeros() as usize) % usize::BITS as usize;
-            match self.0.compare_exchange_weak(
-                seen,
-                seen & !(1 << id),
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Some(Turn { queue: self, id }),
-                Err(current) => seen = current,
+            let ready = &self.0[word];
+            let mut seen = ready.load(Ordering::Relaxed);
+            while seen & mask != 0 {
+                let slot = (seen & mask).trailing_zeros() as usize;
+                let bit = 1 << slot;
+                match ready.compare_exchange_weak(
+                    seen,
+                    seen & !bit,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        return Some(Turn {
+                            ready,
+                            bit,
+                            id: word * width + slot,
+                        })
+                    }
+                    Err(current) => seen = current,
+                }
             }
         }
+        None
     }
 }
 
 pub struct Turn<'a> {
-    queue: &'a RunQueue,
+    ready: &'a AtomicUsize,
+    bit: usize,
     id: usize,
 }
 impl Turn<'_> {
@@ -40,7 +72,7 @@ impl Turn<'_> {
         self.id
     }
     pub fn yield_now(self) {
-        self.queue.0.fetch_or(1 << self.id, Ordering::Release);
+        self.ready.fetch_or(self.bit, Ordering::Release);
     }
 }
 
@@ -48,22 +80,37 @@ impl Turn<'_> {
 mod tests {
     use super::*;
     #[test]
+    fn round_robin_crosses_word_boundaries_and_wraps() {
+        let queue = RunQueue::new([1, 2, 4]);
+        let width = usize::BITS as usize;
+        for (cursor, expected) in [
+            (1, width + 1),
+            (width + 2, width * 2 + 2),
+            (width * 2 + 3, 0),
+        ] {
+            let turn = queue.claim([usize::MAX; 3], cursor).unwrap();
+            assert_eq!(turn.id(), expected);
+            turn.yield_now();
+        }
+        assert!(queue.claim([0, 1, 1], 0).is_none());
+    }
+    #[test]
     fn an_owned_vcpu_is_unavailable_on_every_other_core() {
-        let queue = RunQueue::new(0b111);
-        let a = queue.claim(0b011, 1).unwrap();
+        let queue = RunQueue::new([0b111]);
+        let a = queue.claim([0b011], 1).unwrap();
         assert_eq!(a.id(), 1);
-        assert!(queue.claim(0b010, 0).is_none());
-        let b = queue.claim(0b110, 1).unwrap();
+        assert!(queue.claim([0b010], 0).is_none());
+        let b = queue.claim([0b110], 1).unwrap();
         assert_eq!(b.id(), 2);
         a.yield_now();
-        assert_eq!(queue.claim(0b110, 1).unwrap().id(), 1);
+        assert_eq!(queue.claim([0b110], 1).unwrap().id(), 1);
         b.yield_now();
-        assert_eq!(queue.claim(0b100, 0).unwrap().id(), 2);
-        assert!(queue.claim(0b110, 0).is_none());
+        assert_eq!(queue.claim([0b100], 0).unwrap().id(), 2);
+        assert!(queue.claim([0b110], 0).is_none());
     }
     #[test]
     fn concurrent_cores_never_claim_the_same_vcpu() {
-        let queue = RunQueue::new(0b111);
+        let queue = RunQueue::new([0b111]);
         let running = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for core in 0..4 {
@@ -73,7 +120,7 @@ mod tests {
                     let mut cursor = core;
                     for _ in 0..2000 {
                         let turn = loop {
-                            if let Some(t) = queue.claim(0b111, cursor) {
+                            if let Some(t) = queue.claim([0b111], cursor) {
                                 break t;
                             }
                             std::thread::yield_now();
@@ -88,7 +135,7 @@ mod tests {
                 });
             }
         });
-        assert_eq!(queue.0.load(Ordering::Relaxed), 0b111);
+        assert_eq!(queue.0[0].load(Ordering::Relaxed), 0b111);
     }
 }
 

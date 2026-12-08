@@ -74,6 +74,7 @@ impl Link {
             scratch: [0; MAX_FRAME],
         }
     }
+    #[cfg(not(role = "manager"))]
     pub fn first() -> Self {
         #[cfg(role = "web")]
         let dir = Direction::WebResponse;
