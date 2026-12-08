@@ -142,3 +142,10 @@ Pass `--secret id=tls_identity,src=NEW_DIRECTORY/identity.pem` to the server
 Docker build and `--secret id=tls_ca,src=NEW_DIRECTORY/ca.pem` to both client
 builds. The server image contains its temporary private key. Keep that image
 local. Generate a new fixture for a later run when the certificate expires.
+
+DV768M2 ran the contention image on December 8, 2026. The same reader CLI
+printed `before=17`, `committed=42` and `ok`. Its stderr reported
+`Runtime error near line 2: database is locked (5)`. SQLite batch mode
+returned status 1 because the first write attempt failed as intended. The
+writer was still holding the transaction when the lock manager rejected that
+attempt. Interrupting it removed only its own file handles and locks.
