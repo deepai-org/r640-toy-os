@@ -358,9 +358,19 @@ impl Files {
         let kind = i16::from_ne_bytes([lock[0],lock[1]]);
         let start = i64::from_ne_bytes(lock[8..16].try_into().unwrap());
         let len = i64::from_ne_bytes(lock[16..24].try_into().unwrap());
-        let Some(start) = start.checked_sub(0x40000000).and_then(|s| usize::try_from(s).ok()) else { return -22 };
-        let Some(end) = usize::try_from(len).ok().and_then(|n| start.checked_add(n)) else { return -22 };
-        if start >= end || end > 512 || lock[2..4] != [0,0] || !(0..=2).contains(&kind) { return -22; }
+        const LOCK_BASE: i64 = 0x40000000;
+        const LOCK_END: i64 = LOCK_BASE + 512;
+        if lock[2..4] != [0, 0] || !(0..=2).contains(&kind) || start < 0 || len < 0 {
+            return -22;
+        }
+        let end = if len == 0 { i64::MAX } else if let Some(end) = start.checked_add(len) {
+            end
+        } else { return -22; };
+        // F_UNLCK with zero length releases all locks from start through EOF.
+        // Intersect it with the only byte range on which this VFS grants locks.
+        if kind != 2 && (start < LOCK_BASE || end > LOCK_END) { return -22; }
+        let start = (start.clamp(LOCK_BASE, LOCK_END) - LOCK_BASE) as usize;
+        let end = (end.clamp(LOCK_BASE, LOCK_END) - LOCK_BASE) as usize;
         let Some(bit) = 1u8.checked_shl(owner as u32) else { return -22 };
         for i in start..end {
             let writers = self.db_writers[i] & !bit;

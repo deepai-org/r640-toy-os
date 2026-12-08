@@ -593,6 +593,12 @@ fn sqlite_file_locks_conflict_and_close_releases_the_owner() {
     assert_eq!(files.record_lock(fd, 0, false, &mut lock), 0);
     let second = files.open((-100i64) as u64, b"/db", 2) as u64;
     assert_eq!(files.record_lock(second, 1, false, &mut lock), -11);
+    let mut unlock = [0; 32];
+    unlock[..2].copy_from_slice(&2i16.to_ne_bytes());
+    assert_eq!(files.record_lock(fd, 0, false, &mut unlock), 0);
+    assert_eq!(files.record_lock(second, 1, false, &mut lock), 0);
+    assert_eq!(files.record_lock(second, 1, false, &mut unlock), 0);
+    assert_eq!(files.record_lock(fd, 0, false, &mut lock), 0);
     assert_eq!(files.close(fd, 0), 0);
     assert_eq!(files.record_lock(second, 1, false, &mut lock), 0);
 }
