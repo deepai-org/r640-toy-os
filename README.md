@@ -11,7 +11,7 @@ and the VMX preemption timer.
 |---|---|---|
 | Application | Decide how to answer UDP port 6400 | Runs at CPL3. Receives an opaque request ID, payload length, and four-byte prefix. Returns the ID and four replacement bytes. |
 | Kernel | Ethernet, ARP, IPv4, ICMP, and UDP | Exchanges Ethernet frames with the driver and application messages with the app. Keeps addresses and the payload suffix private. |
-| NIC driver | Reset and poll the I350, manage DMA descriptors and packet buffers | Access to four register pages in the assigned NIC's BAR and one kernel endpoint. |
+| NIC driver | Reset and poll the I350, manage DMA descriptors and packet buffers | Owns the I350 controller, including shared resets. Has read/write access to each present function’s BAR0 and one kernel endpoint. |
 
 The monitor owns PCI configuration, VMCS state, EPT, VT-d, scheduling and
 four single-message mailboxes. Guest code uses intercepted CPUID leaves to
@@ -30,8 +30,18 @@ unexpected guest exit retires that VM. Retiring the driver also disables PCI
 bus mastering.
 
 The monitor locates the I350's DMA remapping hardware through ACPI DMAR.
-It installs one requester context and an empty interrupt-remapping table before
-enabling bus mastering. DMA reaches one descriptor page, eight receive pages and eight transmit
+It enumerates all functions at the selected PCI device and requires them to be
+I350 functions 0–3 behind the same remapping unit. Each present function gets
+its own requester context pointing to the same driver DMA domain. The monitor
+installs those contexts and an empty interrupt-remapping table before enabling
+bus mastering on the controller. PCI configuration remains monitor-owned.
+
+In the driver VM, function N's BAR0 starts at guest address
+`0x80000000 + N * 0x200000`. The monitor sizes each BAR with decoding
+disabled and maps its implemented pages read/write and non-executable.
+Absent functions and gaps are unmapped. The demo uses function zero for
+traffic. Reserve the whole adapter for this VM because a controller reset can
+affect every port. DMA reaches one descriptor page, eight receive pages and eight transmit
 pages in the driver VM. Transmit buffers are
 read-only to the device. Receive buffers are write-only on units supporting
 zero-length reads on write-only pages. The device has no mapping for guest
@@ -57,7 +67,7 @@ system stays in RAM until reset.
 The current target is Intel x86-64 with firmware-enabled VMX outside SMX,
 EPT, the VMX preemption timer, a supported legacy-mode VT-d unit with
 interrupt remapping, and an I350 copper NIC (8086:1521, PCI segment zero,
-function zero, BAR below 4 GiB). Firmware must hand off the selected unit
+function zero present, each BAR0 below 4 GiB and at most 2 MiB). Firmware must hand off the selected unit
 with its translation engines inactive. The monitor refuses a firmware-reserved
 DMA region on that unit. Use unsigned PXE only where the machine's boot policy
 allows it, or sign the image with a trusted key.

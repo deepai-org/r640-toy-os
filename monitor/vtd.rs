@@ -57,11 +57,16 @@ impl Domain {
             complete: AtomicU32::new(0),
         }
     }
-    fn map_nic(&mut self, bdf: u16, ram: &Ram, size: usize, cap: u64) {
+    fn map_nic(&mut self, bdf: u16, functions: u32, ram: &Ram, size: usize, cap: u64) {
         self.root.0[usize::from(bdf >> 8) * 2] = self.context.addr() | 1;
-        let slot = usize::from(bdf & 255) * 2;
-        self.context.0[slot] = self.l4.addr() | 1;
-        self.context.0[slot + 1] = (1 << 8) | 2; // domain 1, 48-bit AGAW
+        for function in 0..4 {
+            if functions & (1 << function) == 0 {
+                continue;
+            }
+            let slot = usize::from((bdf + function) & 255) * 2;
+            self.context.0[slot] = self.l4.addr() | 1;
+            self.context.0[slot + 1] = (1 << 8) | 2;
+        }
         self.l4.0[0] = self.l3.addr() | 3;
         self.l3.0[0] = self.l2.addr() | 3;
         self.l2.0[0] = self.l1.addr() | 3;
@@ -78,7 +83,14 @@ impl Domain {
             self.l1.0[addr / PAGE] = ram.physical(addr) | permissions;
         }
     }
-    pub fn install(&mut self, unit: u64, bdf: u16, ram: &Ram, size: usize) -> Option<()> {
+    pub fn install(
+        &mut self,
+        unit: u64,
+        bdf: u16,
+        functions: u32,
+        ram: &Ram,
+        size: usize,
+    ) -> Option<()> {
         let r = Registers(unit as usize);
         let cap = r.r64(8);
         let ecap = r.r64(16);
@@ -97,7 +109,7 @@ impl Domain {
         if r.r32(0x1c) & (QI | TE | IR) != 0 {
             return None;
         }
-        self.map_nic(bdf, ram, size, cap);
+        self.map_nic(bdf, functions, ram, size, cap);
         // Global context-cache, IOTLB and interrupt-entry invalidations, followed
         // by a write-completion descriptor. No requester has bus mastering yet.
         self.queue.0[0] = 0x11;
@@ -141,10 +153,16 @@ mod tests {
         static RAM: Ram = Ram::new();
         let mut domain = Domain::new();
         let bdf = 0x1900;
-        domain.map_nic(bdf, &RAM, 17 * PAGE, 1 << 22);
+        domain.map_nic(bdf, 0b1011, &RAM, 17 * PAGE, 1 << 22);
         assert_eq!(domain.root.0.iter().filter(|e| **e != 0).count(), 1);
         assert_eq!(domain.root.0[2 * 0x19], domain.context.addr() | 1);
-        assert!(domain.context.0[2..].iter().all(|e| *e == 0));
+        for (f, entry) in domain.context.0.chunks_exact(2).enumerate() {
+            if matches!(f, 0 | 1 | 3) {
+                assert_eq!(entry, &[domain.l4.addr() | 1, 258]);
+            } else {
+                assert_eq!(entry, &[0, 0]);
+            }
+        }
         for (i, entry) in domain.l1.0.iter().copied().enumerate() {
             let perms = match (i * PAGE).checked_sub(DMA).map(|off| off / PAGE) {
                 Some(0) => 3,

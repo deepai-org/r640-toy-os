@@ -53,7 +53,7 @@ pub struct Ept {
     low_directory: Table,
     ram: Table,
     io_directory: Table,
-    registers: Table,
+    registers: [Table; 4],
 }
 const READ: u64 = 1;
 const WRITE: u64 = 2;
@@ -67,7 +67,7 @@ impl Ept {
             low_directory: Table::empty(),
             ram: Table::empty(),
             io_directory: Table::empty(),
-            registers: Table::empty(),
+            registers: [const { Table::empty() }; 4],
         }
     }
     pub fn pointer(&self) -> u64 {
@@ -86,7 +86,13 @@ impl Ept {
         }
         Some(())
     }
-    pub fn init(&mut self, ram: &Ram, role: Role, elf: &[u8], bar: Option<u64>) -> Option<usize> {
+    pub fn init(
+        &mut self,
+        ram: &Ram,
+        role: Role,
+        elf: &[u8],
+        bars: Option<&[(u64, usize); 4]>,
+    ) -> Option<usize> {
         self.root.0[0] = self.pointers.addr() | 7;
         self.pointers.0[0] = self.low_directory.addr() | 7;
         self.low_directory.0[0] = self.ram.addr() | 7;
@@ -122,20 +128,24 @@ impl Ept {
         }
         ram.write(TSS + 102, &104u16.to_le_bytes());
         if role == Role::Nic {
-            let base = bar?;
-            if base == 0 || base % PAGE as u64 != 0 {
-                return None;
-            }
             ram.word(0x2000 + 2 * 8, 0x7000 | 0x23);
-            ram.word(0x7000, MMIO as u64 | 0xe3);
             self.map(ram, 0x7000, 0x8000, READ)?;
             self.pointers.0[2] = self.io_directory.addr() | 7;
-            self.io_directory.0[0] = self.registers.addr() | 7;
-            // Only BAR pages containing registers used by nic.rs.
-            for index in [0, 2, 3, 5] {
-                self.registers.0[index] = (base + index as u64 * PAGE as u64) | READ | WRITE;
+            for (function, &(base, size)) in bars?.iter().enumerate() {
+                if size == 0 {
+                    continue;
+                }
+                let table = &mut self.registers[function];
+                self.io_directory.0[function] = table.addr() | 7;
+                ram.word(
+                    0x7000 + 8 * function,
+                    (MMIO + function * STACK_TOP) as u64 | 0xe3,
+                );
+                for (i, entry) in table.0.get_mut(..size / PAGE)?.iter_mut().enumerate() {
+                    *entry = (base + (i * PAGE) as u64) | READ | WRITE;
+                }
             }
-        } else if bar.is_some() {
+        } else if bars.is_some() {
             return None;
         }
         self.map(ram, STACK_TOP - 32 * 1024, STACK_TOP, READ | WRITE)?;
@@ -207,8 +217,8 @@ impl Ept {
     pub fn permissions(&self, gpa: usize) -> u64 {
         if gpa < STACK_TOP {
             self.ram.0[gpa / PAGE] & 7
-        } else if (MMIO..MMIO + STACK_TOP).contains(&gpa) {
-            self.registers.0[(gpa - MMIO) / PAGE] & 7
+        } else if (MMIO..MMIO + 4 * STACK_TOP).contains(&gpa) {
+            self.registers[(gpa - MMIO) / STACK_TOP].0[(gpa - MMIO) % STACK_TOP / PAGE] & 7
         } else {
             0
         }

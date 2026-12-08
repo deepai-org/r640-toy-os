@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use uefi_raw::table::system::SystemTable;
 
 pub static NIC: AtomicU64 = AtomicU64::new(0);
-pub static BAR: AtomicU64 = AtomicU64::new(0);
+pub static FUNCTIONS: AtomicU32 = AtomicU32::new(0);
 pub static DRHD: AtomicU64 = AtomicU64::new(0);
 fn select(bdf: u16, offset: u8) {
     let addr = 0x80000000u32 | (u32::from(bdf) << 8) | u32::from(offset);
@@ -22,16 +22,64 @@ fn pci(bdf: u16, offset: u8) -> u32 {
     v
 }
 pub fn command(enable: bool) {
-    let bdf = NIC.load(Relaxed) as u16;
-    let old = pci(bdf, 4) as u16;
-    let new = if enable {
-        (old | 0x406) & !1
-    } else {
-        (old | 0x400) & !4
-    };
-    unsafe {
-        asm!("out dx,ax",in("dx")0xcfcu16,in("ax")new,options(nostack));
+    for function in 0..4 {
+        if FUNCTIONS.load(Relaxed) & (1 << function) == 0 {
+            continue;
+        }
+        let bdf = NIC.load(Relaxed) as u16 + function;
+        let old = pci(bdf, 4) as u16;
+        set_command(
+            bdf,
+            if enable {
+                (old | 0x406) & !1
+            } else {
+                (old | 0x400) & !7
+            },
+        );
     }
+}
+fn set_command(bdf: u16, value: u16) {
+    select(bdf, 4);
+    unsafe {
+        asm!("out dx,ax",in("dx")0xcfcu16,in("ax")value,options(nostack));
+    }
+}
+fn write_config(bdf: u16, offset: u8, value: u32) {
+    select(bdf, offset);
+    unsafe {
+        asm!("out dx,eax",in("dx")0xcfcu16,in("eax")value,options(nostack));
+    }
+}
+// Called after firmware exit with I/O, memory decoding and bus mastering disabled.
+pub fn apertures() -> Option<[(u64, usize); 4]> {
+    let mut bars = [(0, 0); 4];
+    for (function, bar) in bars.iter_mut().enumerate() {
+        if FUNCTIONS.load(Relaxed) & (1 << function) == 0 {
+            continue;
+        }
+        let bdf = NIC.load(Relaxed) as u16 + function as u16;
+        if pci(bdf, 4) & 7 != 0 {
+            return None;
+        }
+        let lo = pci(bdf, 0x10);
+        if !matches!(lo & 7, 0 | 4) || lo & 4 != 0 && pci(bdf, 0x14) != 0 {
+            return None;
+        }
+        write_config(bdf, 0x10, u32::MAX);
+        let mask = pci(bdf, 0x10) & !15;
+        write_config(bdf, 0x10, lo);
+        let size = mask.wrapping_neg() as usize;
+        let base = u64::from(lo & !15);
+        if !size.is_power_of_two()
+            || !(4096..=2 * 1024 * 1024).contains(&size)
+            || base == 0
+            || base % size as u64 != 0
+        {
+            return None;
+        }
+        *bar = (base, size);
+    }
+    Some(bars)
 }
 pub fn word(bytes: &[u8], i: usize) -> Option<u16> {
     Some(u16::from_le_bytes(bytes.get(i..i + 2)?.try_into().ok()?))
@@ -82,14 +130,6 @@ pub unsafe fn discover(system: &SystemTable, map: &[AtomicU32], stride: usize) -
     let nic = (0..8192)
         .map(|slot| slot << 3)
         .find(|bdf| pci(*bdf, 0) == 0x15218086)?;
-    let lo = pci(nic, 0x10);
-    if lo & 1 != 0 || lo & 6 == 4 && pci(nic, 0x14) != 0 {
-        return None;
-    }
-    let bar = u64::from(lo & !15);
-    if bar == 0 || bar % 4096 != 0 {
-        return None;
-    }
     let tables = unsafe {
         core::slice::from_raw_parts(
             system.configuration_table,
@@ -107,7 +147,20 @@ pub unsafe fn discover(system: &SystemTable, map: &[AtomicU32], stride: usize) -
         return None;
     }
     NIC.store(u64::from(nic), Relaxed);
-    BAR.store(bar, Relaxed);
+    let mut functions = 0;
+    for function in 0..8 {
+        match pci(nic + function, 0) {
+            0xffff_ffff => (),
+            0x15218086 if function < 4 && unit_for(dmar, nic + function)? == unit => {
+                functions |= 1 << function
+            }
+            _ => return None,
+        }
+    }
+    if functions & 1 == 0 {
+        return None;
+    }
+    FUNCTIONS.store(functions, Relaxed);
     DRHD.store(unit, Relaxed);
     Some(())
 }

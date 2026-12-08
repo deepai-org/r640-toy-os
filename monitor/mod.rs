@@ -48,10 +48,11 @@ pub fn run() -> ! {
 impl Monitor {
     fn start(&mut self) -> Option<()> {
         platform::command(false);
+        let bars = platform::apertures()?;
         let hw = vmx::Hardware::enable(&mut self.vmxon, &mut self.tss, &crate::cpu::GDT)?;
         let mut dma_size = 0;
         for (i, role) in ROLES.into_iter().enumerate() {
-            let bar = (role == Role::Nic).then(|| platform::BAR.load(Relaxed));
+            let bar = (role == Role::Nic).then_some(&bars);
             let size = self.epts[i].init(&RAM[i], role, IMAGES[i], bar)?;
             if role == Role::Nic {
                 dma_size = size;
@@ -61,6 +62,7 @@ impl Monitor {
         self.domain.install(
             platform::DRHD.load(Relaxed),
             platform::NIC.load(Relaxed) as u16,
+            platform::FUNCTIONS.load(Relaxed),
             &RAM[2],
             dma_size,
         )?;

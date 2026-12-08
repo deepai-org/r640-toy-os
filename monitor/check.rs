@@ -61,7 +61,13 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
     .enumerate()
     {
         let mut ept = Ept::new();
-        let bar = (role == channel::Role::Nic).then_some(0x90000000);
+        let bars = [
+            (0x90000000, 128 * 1024),
+            (0, 0),
+            (0x91000000, 256 * 1024),
+            (0, 0),
+        ];
+        let bar = (role == channel::Role::Nic).then_some(&bars);
         let dma = ept.init(&RAM[i], role, images[i], bar).unwrap();
         assert_eq!(ept.permissions(ENTRY), 5);
         assert_eq!(ept.permissions(TRANSFER), 3);
@@ -71,7 +77,14 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert_ne!(ept.permissions(addr) & 6, 6, "writable executable page");
         }
         assert_eq!(ept.permissions(MMIO), if i == 2 { 3 } else { 0 });
-        assert_eq!(ept.permissions(MMIO + PAGE), 0);
+        for (f, &(_, size)) in bars.iter().enumerate() {
+            for off in (0..STACK_TOP).step_by(PAGE) {
+                assert_eq!(
+                    ept.permissions(MMIO + f * STACK_TOP + off),
+                    if i == 2 && off < size { 3 } else { 0 }
+                );
+            }
+        }
         assert_eq!(ept.permissions(DMA), if i == 2 { 3 } else { 0 });
         assert_eq!(ept.permissions(DMA + dma), 0);
         for j in 0..i {
