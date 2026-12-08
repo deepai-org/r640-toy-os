@@ -58,3 +58,12 @@ same diagnostic timer. All six validated 20,000 input lines, completed 40,000
 kernel read calls (including EOF) and exited zero. These timings isolate the
 generation change. The two final samples show no measurable throughput gain
 on this workload.
+
+With socket doorbells and idle-core MWAIT enabled together, the benchmark
+finished in 8,440 ms with seven INVEPT instructions and 80,006 socket reply
+doorbells. This measures a cost of immediately parking for short file RPCs.
+An experiment delivering RAM-file completions on the kernel's next existing
+VM exit took 11,007 ms and was discarded. The two-worker memcached test also
+passed with parking enabled. A second client completed while the first client
+was stalled, then the first received all 524,288 bytes. The idle diagnostics
+count completed MWAIT instructions. They do not measure wall power.
