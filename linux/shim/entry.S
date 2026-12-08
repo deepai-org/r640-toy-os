@@ -8,9 +8,11 @@ shim_start:
     leaq -4096(%rsp), %rax
     pushq %rsi
     pushq %rdi
-    movq (%rax), %rdi
-    leaq 8(%rax), %rsi
-    call write_auxv
+    movq %rsi, %rdi
+    movq %rax, %rsi
+    call initial_stack
+    test %al, %al
+    jz .Linvalid
     popq %rdi
     popq %rsi
     xor %edx, %edx /* rtld_fini at ELF entry */
@@ -26,3 +28,5 @@ shim_start:
     xor %edi, %edi
     xor %esi, %esi
     iretq
+.Linvalid:
+    ud2

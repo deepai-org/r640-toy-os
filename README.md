@@ -10,7 +10,7 @@ and preemption timer. The monitor
 checks each handle, core mask, timer value and device locality before it
 starts the workload and service guests. The manager currently finishes after
 boot configuration. A Linux workload starts in VMX non-root ring 0 on a private
-stack. Its shim builds the Linux auxiliary vector from the ELF layout, then
+stack. Its shim builds argc, argv, envp and the auxiliary vector on the initial stack, then
 enters the payload at ring 3. Linux workloads share its executable page. The monitor still handles syscall traps. By default the
 scheduler dispatches vCPUs on five physical cores
 (`SMP=pool`). The NIC stays on the core that owns its MMIO handle. The other

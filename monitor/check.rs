@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #[allow(dead_code)] // The host tests supply safe byte slices in place of firmware.
 mod acpi;
+#[path = "../linux/shim/stack.rs"]
+mod shim_stack;
 mod capability;
 mod manager_abi;
 mod allocation;
@@ -125,6 +127,15 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             RAM[i].read(address, &mut bytes);
             u64::from_le_bytes(bytes)
         };
+        if role.linux_abi() {
+            let boot = std::array::from_fn(|n| entry(memory::SHIM_STACK_TOP - PAGE + 8 * n));
+            let mut words = [0; shim_stack::STACK_WORDS];
+            shim_stack::initialize(&mut words, &boot).expect("guest initial stack");
+            let sp = RAM[i].start(role).1 as usize;
+            for (n, value) in words.into_iter().enumerate() {
+                assert!(RAM[i].write(sp + 8 * n, &value.to_le_bytes()));
+            }
+        }
         for pointer in [0x1000, 0x2000, 0x3000] {
             assert_eq!(entry(pointer) & 5, 5);
         }

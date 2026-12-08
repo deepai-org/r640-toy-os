@@ -923,17 +923,17 @@ impl Ept {
                 _ => &[env!("LINUX_EXECUTABLE").as_bytes()],
             }};
             let mut name = LINUX_SP + 512;
-            ram.word(LINUX_SP, args.len() as u64);
+            let handoff = SHIM_STACK_TOP - PAGE;
+            if args.len() > 64 - 7 { return None; }
             for (i, arg) in args.iter().enumerate() {
                 if name.checked_add(arg.len() + 1)? > STACK_TOP {
                     return None;
                 }
-                ram.word(LINUX_SP + (i + 1) * 8, name as u64);
+                ram.word(handoff + (7 + i) * 8, name as u64);
                 ram.write(name, arg);
                 name += arg.len() + 1; // Fresh process RAM is zeroed.
             }
-            let mut tail = LINUX_SP + (args.len() + 1) * 8;
-            if NODE || option_env!("LINUX_MODE") == Some("threaded") {
+            let env_address = if NODE || option_env!("LINUX_MODE") == Some("threaded") {
                 // One malloc arena suffices on this single-vCPU process.
                 let env: &[u8] = if NODE {
                     b"PKG_EXECPATH=PKG_INVOKE_NODEJS\0"
@@ -946,21 +946,10 @@ impl Ept {
                     return None;
                 }
                 ram.write(name, env);
-                ram.word(tail, 0);
-                ram.word(tail + 8, name as u64);
-                tail += 16;
-            } else {
-                ram.word(tail, 0);
-                tail += 8;
-            }
-            // The shim builds the Linux auxiliary vector from these image facts.
-            // Keep the vector below the random seed and the argument strings.
-            const AUX_WORDS: usize = 24;
-            ram.word(tail, 0); // envp terminator
-            let vector = tail.checked_add(8)?;
-            if vector.checked_add(AUX_WORDS * 8)? > LINUX_RANDOM { return None; }
-            for (i, value) in [vector, phdr_address?, usize::from(u16_at(elf, 56)?),
-                interpreter_base, application_entry, LINUX_RANDOM].into_iter().enumerate() {
+                name
+            } else { 0 };
+            for (i, value) in [phdr_address?, usize::from(u16_at(elf, 56)?),
+                interpreter_base, application_entry, LINUX_RANDOM, env_address, args.len()].into_iter().enumerate() {
                 ram.word(SHIM_STACK_TOP - PAGE + i * 8, value as u64);
             }
             ram.2.store(entry, Relaxed);
