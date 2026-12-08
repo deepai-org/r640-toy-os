@@ -64,3 +64,9 @@ observed, not necessarily the cause of termination. After adding the static
 glibc RELRO transition, a subsequent boot reached its SSE memory copy routine.
 QEMU user mode also faulted running the arithmetic ELF with an unrecognized
 CPU vendor and successfully printed 42 with its Intel vendor model.
+
+On the next physical arithmetic boot, the monitor reported stdout `42\n`
+and `exit_group(0)` for the original 6,969,896-byte executable. The two
+missing-prefix warnings on stderr matched the ordinary Linux empty-root run.
+The first ENOSYS was still set_robust_list. The test machine's default PXE
+selection was restored immediately after image transfer.

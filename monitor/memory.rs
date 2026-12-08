@@ -83,6 +83,13 @@ impl Ram {
         }
         let before = old.next_multiple_of(PAGE);
         let after = requested.next_multiple_of(PAGE);
+        if after > before
+            && (before..after)
+                .step_by(PAGE)
+                .any(|p| self.1[p / PAGE].load(Relaxed) & ANONYMOUS != 0)
+        {
+            return old;
+        }
         for page in (before.min(after)..before.max(after)).step_by(PAGE) {
             if after > before {
                 for byte in &self.bytes(page)[..PAGE] {
@@ -98,6 +105,69 @@ impl Ram {
         self.5.store(requested, Relaxed);
         requested
     }
+    fn anon_protection(&self, page: usize, prot: u8) {
+        let pte = match prot {
+            0 => 0,
+            1 => page as u64 | 0x65,
+            _ => page as u64 | 0x67,
+        };
+        self.word(0x6000 + page / PAGE * 8, pte);
+        self.1[page / PAGE].store(ANONYMOUS | prot, Relaxed);
+    }
+    pub fn map_anonymous(&self, len: usize, prot: u8) -> Result<usize, i32> {
+        let floor = self.5.load(Relaxed).next_multiple_of(PAGE);
+        let size = len
+            .checked_next_multiple_of(PAGE)
+            .filter(|&n| n != 0)
+            .ok_or(22)?;
+        if floor == 0 || size > self.limit() - floor {
+            return Err(12);
+        }
+        let mut available = 0;
+        for page in (floor..self.limit()).step_by(PAGE).rev() {
+            if self.1[page / PAGE].load(Relaxed) != 0 {
+                available = 0;
+                continue;
+            }
+            available += PAGE;
+            if available == size {
+                for p in (page..page + size).step_by(PAGE) {
+                    for byte in &self.bytes(p)[..PAGE] {
+                        byte.store(0, Relaxed);
+                    }
+                    self.anon_protection(p, prot);
+                }
+                return Ok(page);
+            }
+        }
+        Err(12)
+    }
+    pub fn change_anonymous(&self, addr: usize, len: usize, prot: Option<u8>) -> Result<(), i32> {
+        if addr % PAGE != 0 || len == 0 {
+            return Err(22);
+        }
+        let end = addr
+            .checked_add(len)
+            .and_then(|n| n.checked_next_multiple_of(PAGE))
+            .ok_or(12)?;
+        if addr < HIGH_BASE || end > self.limit() {
+            return Err(12);
+        }
+        let pages = (addr..end).step_by(PAGE);
+        if !pages
+            .clone()
+            .all(|p| self.1[p / PAGE].load(Relaxed) & ANONYMOUS != 0)
+        {
+            return Err(12);
+        }
+        for page in pages {
+            self.anon_protection(page, prot.unwrap_or(0));
+            if prot.is_none() {
+                self.1[page / PAGE].store(0, Relaxed);
+            }
+        }
+        Ok(())
+    }
     // Only permission removal is supported. Validate every page before
     // changing any PTE. The read-only paging structures are monitor-owned.
     pub fn read_only(&self, addr: usize, len: usize) -> Result<(), i32> {
@@ -108,7 +178,16 @@ impl Ram {
         if !self.user_range(addr, size, false) {
             return Err(12);
         }
-        for page in (addr..addr.checked_add(size).ok_or(12)?).step_by(PAGE) {
+        let pages = (addr..addr.checked_add(size).ok_or(12)?).step_by(PAGE);
+        // Executability is an EPT decision. This path only removes write
+        // permission from non-executable data (glibc RELRO).
+        if pages
+            .clone()
+            .any(|p| self.1[p / PAGE].load(Relaxed) & EXEC as u8 != 0)
+        {
+            return Err(13);
+        }
+        for page in pages {
             self.word(0x6000 + page / PAGE * 8, page as u64 | 0x65);
             self.1[page / PAGE].fetch_and(!(WRITE as u8), Relaxed);
         }
@@ -175,6 +254,7 @@ pub struct Ept {
     low_directory: Table,
     ram: [Table; LINUX_END / STACK_TOP],
 }
+const ANONYMOUS: u8 = 8; // Software ownership bit, never copied into an EPT entry.
 const READ: u64 = 1;
 const WRITE: u64 = 2;
 const EXEC: u64 = 4;
@@ -370,9 +450,22 @@ impl Ept {
                 ram.write(name, arg);
                 name += arg.len() + 1; // Fresh process RAM is zeroed.
             }
-            let tail = LINUX_SP + (args.len() + 1) * 8;
+            let mut tail = LINUX_SP + (args.len() + 1) * 8;
+            if option_env!("LINUX_MODE") == Some("threaded") {
+                // One malloc arena suffices on this single-vCPU process.
+                let env = b"GLIBC_TUNABLES=glibc.malloc.arena_max=1\0";
+                if name.checked_add(env.len())? > STACK_TOP {
+                    return None;
+                }
+                ram.write(name, env);
+                ram.word(tail, 0);
+                ram.word(tail + 8, name as u64);
+                tail += 16;
+            } else {
+                ram.word(tail, 0);
+                tail += 8;
+            }
             for (i, value) in [
-                0, // argv terminator
                 0, // envp terminator
                 3,
                 phdr_address?,

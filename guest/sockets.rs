@@ -20,7 +20,7 @@ pub struct Sockets {
     call_len: usize,
     reply: [u8; 8 + LIMIT],
     reply_len: usize,
-    output: [u8; 512],
+    output: [u8; crate::link::channel::WEB_LIMIT],
     written: usize,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -48,7 +48,7 @@ impl Sockets {
             call_len: 0,
             reply: [0; 8 + LIMIT],
             reply_len: 0,
-            output: [0; 512],
+            output: [0; crate::link::channel::WEB_LIMIT],
             written: 0,
         }
     }

@@ -21,8 +21,9 @@ ENV RUSTFLAGS="-C link-arg=/timestamp:0"
 RUN TOY_IPV4=$TOY_IPV4 guest/build.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
     if [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \
     rustc --edition=2021 --test monitor/check.rs -o /tmp/check && /tmp/check && \
-    cargo build --locked --release --target x86_64-unknown-uefi
+    cargo build --locked --release --target x86_64-unknown-uefi && \
+    mkdir /tmp/selected-linux && cp "$LINUX_HTTPD" /tmp/selected-linux/
 
 FROM scratch
 COPY --from=build /src/target/x86_64-unknown-uefi/release/toy.efi /
-COPY --from=build /tmp/linux/httpd /
+COPY --from=build /tmp/selected-linux/ /

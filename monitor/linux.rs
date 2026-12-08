@@ -194,10 +194,42 @@ impl Process {
         let mut size = HEADER;
         let mut expected = Reply::Scalar;
         let error = match nr {
+            9 if a != 0
+                || !matches!(c, 0 | 1 | 3)
+                || gpr[9] & !0x24000 != 0x22
+                || gpr[7] as i32 != -1
+                || gpr[8] != 0 =>
+            {
+                Some(22)
+            }
+            9 => match ram.map_anonymous(b as usize, c as u8) {
+                Ok(ptr) => {
+                    gpr[0] = ptr as u64;
+                    return Some(true);
+                }
+                Err(e) => Some(e),
+            },
+            10 if matches!(c, 0 | 3) => {
+                match ram.change_anonymous(a as usize, b as usize, Some(c as u8)) {
+                    Ok(()) => {
+                        gpr[0] = 0;
+                        return Some(true);
+                    }
+                    Err(e) => Some(e),
+                }
+            }
             10 if c != 1 => Some(22),
+            11 => match ram.change_anonymous(a as usize, b as usize, None) {
+                Ok(()) => {
+                    gpr[0] = 0;
+                    return Some(true);
+                }
+                Err(e) => Some(e),
+            },
             10 => {
                 gpr[0] = ram
-                    .read_only(a as usize, b as usize)
+                    .change_anonymous(a as usize, b as usize, Some(1))
+                    .or_else(|_| ram.read_only(a as usize, b as usize))
                     .err()
                     .map_or(0, |errno| (-i64::from(errno)) as u64);
                 return Some(true);
@@ -538,7 +570,7 @@ mod tests {
                     match nr {
                         51 | 228 | 257 | 262 => assert!(alive && regs[0] as i64 == -14),
                         54 => assert!(alive && regs[0] as i64 == -92),
-                        7 | 10 | 72 => assert!(alive && regs[0] as i64 == -22),
+                        7 | 9 | 10 | 11 | 72 => assert!(alive && regs[0] as i64 == -22),
                         12 => assert!(alive && regs[0] >= (4 << 20)),
                         158 => assert!(alive && regs[0] == 0),
                         318 => assert!(alive && regs[0] == 0),

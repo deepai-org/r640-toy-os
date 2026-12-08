@@ -126,6 +126,16 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert_eq!(RAM[i].program_break(floor), floor);
             assert!(!RAM[i].user_range(floor, 1, false));
             assert_eq!(RAM[i].program_break(floor + PAGE), floor + PAGE);
+            let mapping = RAM[i].map_anonymous(2 * PAGE, 0).unwrap();
+            assert!(!RAM[i].user_range(mapping, 1, false));
+            RAM[i]
+                .change_anonymous(mapping + PAGE, PAGE, Some(3))
+                .unwrap();
+            assert!(RAM[i].user_range(mapping + PAGE, 1, true));
+            assert_eq!(RAM[i].program_break(mapping + PAGE), floor + PAGE);
+            assert!(RAM[i].change_anonymous(base, PAGE, Some(3)).is_err());
+            RAM[i].change_anonymous(mapping, 2 * PAGE, None).unwrap();
+            assert!(!RAM[i].user_range(mapping + PAGE, 1, false));
             let mut byte = [99];
             RAM[i].read(floor, &mut byte);
             assert_eq!(byte, [0]);

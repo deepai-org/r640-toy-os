@@ -25,6 +25,10 @@ COPY probe-clock.c /tmp/
 RUN x86_64-linux-gnu-gcc -static -Os -s /tmp/probe-clock.c -o probe-clock
 COPY probe-poll.c /tmp/
 RUN x86_64-linux-gnu-gcc -static -Os -s /tmp/probe-poll.c -o probe-poll
+COPY probe-threads.c /tmp/
+RUN x86_64-linux-gnu-gcc -static -pthread -Os -s /tmp/probe-threads.c -o probe-threads
+COPY probe-map.c /tmp/
+RUN x86_64-linux-gnu-gcc -static -Os -s /tmp/probe-map.c -o probe-map
 COPY probe-file.c /tmp/
 RUN x86_64-linux-gnu-gcc -static -Os -s /tmp/probe-file.c -o probe-file
 COPY probe-random.S /tmp/
@@ -47,3 +51,5 @@ COPY --from=build /target/probe-relro /probe-relro
 COPY --from=build /target/probe-file /probe-file
 COPY --from=build /target/probe-clock /probe-clock
 COPY --from=build /target/probe-poll /probe-poll
+COPY --from=build /target/probe-threads /probe-threads
+COPY --from=build /target/probe-map /probe-map
