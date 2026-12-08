@@ -1,0 +1,34 @@
+# Ubuntu dynamic-linking workloads
+
+The fixture extracts Ubuntu 24.04's amd64 grep and sed, their ELF interpreter
+and their shared objects. The binaries are copied directly from the pinned
+Ubuntu image. Build from the repository root:
+
+    docker buildx build --platform linux/amd64 --output type=local,dest=/tmp/ubuntu-payload linux/ubuntu
+    docker buildx build --build-context linux-payload=/tmp/ubuntu-payload \
+      --build-arg LINUX_EXECUTABLE=grep --build-arg LINUX_DIAGNOSTIC=1 \
+      --target test-image --output type=local,dest=/tmp/ubuntu-grep .
+
+Use the same second command with `LINUX_EXECUTABLE=sed` and a separate output
+directory for sed. Set the usual network build arguments for a physical R640.
+Read the process output and exit status with `linux/python/status.py HOST`.
+
+Each row of `files.list` gives an absolute guest path and the source filename
+in the payload directory. The executable supplies its interpreter path in
+`PT_INTERP`. The monitor maps both ELFs into the process and enters the
+interpreter, passing the main program's headers and entry point and the
+interpreter's base in the Linux auxiliary vector. Ubuntu's loader opens the
+shared objects by pathname, maps their segments, resolves symbols and applies
+relocations inside the guest. Private writable mappings have non-executable
+backing. Executable file mappings are populated from the read-only package.
+
+As with the other diskless demos, the build embeds the selected workload bytes
+in the boot image. The normal build has an empty package and uses no Ubuntu
+loader or libraries.
+
+The grep fixture uses a PCRE2 lookbehind to extract `R640` from the kernel
+guest's sample file. The sed fixture replaces `Python` with `Ubuntu` in that
+file. Save the status report and run `python3 linux/ubuntu/verify.py grep REPORT`
+(or `sed REPORT`) to check exact stdout, stderr and process exit status. For
+the negative control, remove the libpcre2 row from the staged payload's
+`files.list`, rebuild the grep image and run the verifier with `missing-pcre2`.

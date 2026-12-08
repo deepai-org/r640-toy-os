@@ -5,6 +5,7 @@ mod channel;
 mod lock;
 #[allow(dead_code)]
 mod memory;
+mod package;
 #[path = "../src/mmio.rs"]
 #[allow(dead_code)]
 mod mmio;
@@ -193,6 +194,33 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 }
                 assert_eq!(entry(sp + (expected.len() + 1) * 8), 0);
                 assert_eq!(entry(sp + (expected.len() + 2) * 8), 0);
+            }
+            if let Some((_, loader)) = memory::workload::FILES.iter().find(|(p, _)| p.starts_with("/lib64/ld-")) {
+                let ram = &RAM[i];
+                let (rip, sp) = ram.start(role);
+                let argc = entry(sp as usize);
+                let mut aux = sp as usize + 8 * (argc as usize + 3);
+                let mut values = [0u64; 10];
+                loop {
+                    let tag = entry(aux);
+                    if tag == 0 { break; }
+                    if tag < 10 { values[tag as usize] = entry(aux + 8); }
+                    aux += 16;
+                }
+                let relative_entry = u64::from_le_bytes(loader[24..32].try_into().unwrap());
+                assert_eq!(rip, values[7] + relative_entry);
+                assert_ne!(rip, values[9]);
+                assert_eq!(ept.permissions(values[9] as usize), 5);
+                assert_eq!(values[4], 56);
+                let addr = ram.map_file(loader, PAGE, 0, PAGE, 5, false).unwrap();
+                let mut first = [0; 8];
+                assert!(ram.read(addr, &mut first));
+                assert_eq!(first, loader[PAGE..PAGE + 8]);
+                assert!(!ram.user_range(addr, PAGE, true));
+                assert_eq!(entry(0x6000 + addr / PAGE * 8) & !4095, (addr + memory::LINUX_END) as u64);
+                assert!(ram.map_file(loader, 0, addr, PAGE, 7, true).is_err());
+                assert!(ram.map_file(loader, 0, values[9] as usize & !(PAGE - 1), PAGE, 3, true).is_err());
+                ram.change_anonymous(addr, PAGE, None).unwrap();
             }
             let floor = RAM[i].program_break(0);
             assert!(!RAM[i].user_range(floor, 1, true));

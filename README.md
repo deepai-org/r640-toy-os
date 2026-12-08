@@ -92,7 +92,9 @@ links to musl startup and POSIX socket functions. It contains no toy IPC code
 or operating-system detection. On x86-64 Linux, run `./httpd` as an ordinary
 user. On either system run `python3 smoke.py SERVER_IP --linux-only`.
 
-The loader maps static ELF load segments with separate code and data rights,
+The [Ubuntu grep and sed workloads](linux/ubuntu/README.md) use the executable’s PT_INTERP path to start Ubuntu’s dynamic loader. The loader maps the workload’s shared libraries and resolves symbols inside the Linux guest.
+
+For static executables, the loader maps ELF load segments with separate code and data rights,
 enters at the ELF entry point and supplies a Linux initial stack with argv,
 payload-specific environment and a small auxiliary vector. Virtualization keeps the task at CPL3.
 With guest SYSCALL disabled, the monitor intercepts invalid-opcode exits,
@@ -208,7 +210,7 @@ RIP. An acknowledged APIC interrupt receives EOI only for the matching
 in-service vector. Guest exceptions still retire the offending VM. The
 monitor has no platform watchdog recovery service or general host NMI handler.
 
-All guests trap RDTSC and RDPMC. While a Linux thread waits for socket readiness, a connection, or stream I/O,
+All guests trap RDTSC and RDPMC. Linux workloads with a packaged interpreter receive a millisecond-resolution virtual timestamp on RDTSC. While a Linux thread waits for socket readiness, a connection, or stream I/O,
 the monitor updates `monotonic_ms` on that thread’s request page when it
 checks for a reply. The kernel sibling can read this millisecond clock for
 timeouts and TCP handshake retries. It can observe when the monitor services

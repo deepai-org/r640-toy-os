@@ -3,6 +3,7 @@
 use super::{channel::Role, jit};
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 
+pub mod workload { include!(env!("WORKLOAD_FILES")); }
 pub const PAGE: usize = 4096;
 pub const ENTRY: usize = 0x10_0000;
 use super::channel::{Direction, Page as Mailbox, MAILBOX_COUNT};
@@ -57,6 +58,7 @@ pub struct Ram(
     Option<&'static LinuxPages>,
     AtomicUsize, // initial process break
     AtomicUsize, // current process break
+    pub(super) super::package::Descriptors,
 );
 const LINUX_SP: usize = STACK_TOP - 8192;
 pub const LINUX_RANDOM: usize = LINUX_SP + 384;
@@ -79,6 +81,7 @@ impl Ram {
             None,
             AtomicUsize::new(0),
             AtomicUsize::new(0),
+            super::package::Descriptors::new(),
         )
     }
     pub const fn with_linux_pages(high: &'static LinuxPages) -> Self {
@@ -243,6 +246,7 @@ impl Ram {
         let pte = match prot {
             0 => 0,
             1 => page as u64 | 0x65,
+            5 => (page + LINUX_END) as u64 | 0x65,
             _ => page as u64 | 0x67,
         };
         self.word(0x6000 + page / PAGE * 8, pte);
@@ -291,6 +295,15 @@ impl Ram {
             }
         }
         Err(12)
+    }
+    pub fn map_file(&self, data: &[u8], offset: usize, addr: usize, len: usize, prot: u8, fixed: bool) -> Result<usize, i32> {
+        if workload::FILES.is_empty() || !matches!(prot, 1 | 3 | 5) || offset % PAGE != 0 || offset >= data.len() { return Err(22); }
+        let dest = if fixed { self.replace_anonymous(addr, len, 0)? } else { self.map_anonymous(len, 0)? };
+        let size = len.checked_next_multiple_of(PAGE).ok_or(22)?;
+        let source = &data[offset..];
+        self.write(dest, &source[..source.len().min(size)]);
+        for page in (dest..dest + size).step_by(PAGE) { self.anon_protection(page, prot); }
+        Ok(dest)
     }
     // Linux MADV_DONTNEED on private anonymous pages discards their contents.
     // Validate the whole range before zeroing even when it is currently PROT_NONE.
@@ -474,6 +487,7 @@ pub struct Ept {
     pointers: Table,
     low_directory: Table,
     ram: [Table; LINUX_END / STACK_TOP],
+    file_exec: [Table; if workload::FILES.is_empty() { 0 } else { LINUX_END / STACK_TOP }],
     code: [Table; if NODE { 2 } else { 0 }],
 }
 const ANONYMOUS: u8 = 8; // Software ownership bit, never copied into an EPT entry.
@@ -488,6 +502,7 @@ impl Ept {
             pointers: Table::empty(),
             low_directory: Table::empty(),
             ram: [const { Table::empty() }; LINUX_END / STACK_TOP],
+            file_exec: [const { Table::empty() }; if workload::FILES.is_empty() { 0 } else { LINUX_END / STACK_TOP }],
             code: [const { Table::empty() }; if NODE { 2 } else { 0 }],
         }
     }
@@ -567,91 +582,121 @@ impl Ept {
             _ => 32 * 1024,
         };
         self.map(ram, STACK_TOP - stack_size, STACK_TOP, READ | WRITE)?;
-        // A static PIE relocates itself at startup. It gets only private guest
-        // pages and must have no PT_INTERP. Fixed-address guests keep their layout.
-        let pie = role.linux_abi() && u16_at(elf, 16)? == 3;
-        let bias = if pie { HIGH_BASE } else { 0 };
-        if elf.get(..7)? != b"\x7fELF\x02\x01\x01"
-            || u16_at(elf, 18)? != 62
-            || (!pie && u16_at(elf, 16)? != 2)
-            || (!role.linux_abi() && u64_at(elf, 24)? != ENTRY as u64)
-        {
-            return None;
-        }
-        let ph = usize::try_from(u64_at(elf, 32)?).ok()?;
-        if u16_at(elf, 54)? != 56 {
-            return None;
-        }
+        let mut interpreter = None;
+        let mut interpreter_base = 0;
         let mut dma_len = 0;
         let mut phdr_address = None;
-        let mut image_end = 0;
-        for i in 0..usize::from(u16_at(elf, 56)?) {
-            let h = elf.get(ph.checked_add(i * 56)?..)?.get(..56)?;
-            if u32_at(h, 0)? == 3 || (!pie && u32_at(h, 0)? == 2) {
-                return None;
-            } // no dynamic loader
-            if u32_at(h, 0)? != 1 {
-                continue;
-            }
-            let flags = u32_at(h, 4)?;
-            let file = usize::try_from(u64_at(h, 8)?).ok()?;
-            let virtual_addr = usize::try_from(u64_at(h, 16)?).ok()?;
-            let addr = virtual_addr.checked_add(bias)?;
-            let size = usize::try_from(u64_at(h, 32)?).ok()?;
-            let mem = usize::try_from(u64_at(h, 40)?).ok()?;
-            if mem == 0 {
-                continue;
-            }
-            let end = addr.checked_add(mem)?;
-            if size > mem || virtual_addr != u64_at(h, 24)? as usize {
-                return None;
-            }
-            let perms = match flags {
-                4 => READ,
-                5 => READ | EXEC,
-                6 => READ | WRITE,
-                _ => return None,
-            };
-            if addr == DMA && role == Role::Nic && end <= 0x1c0000 && size == 0 && perms == 3 {
-                dma_len = mem;
-            } else if role == Role::Kernel
-                && addr == 0x20000
-                && end <= ENTRY
-                && perms == READ
-                && size == mem
+        let mut image_end: usize = 0;
+        let mut application_entry = 0;
+        let mut entry = 0;
+        for is_interpreter in [false, true] {
+            let elf = if is_interpreter {
+                let Some(loader) = interpreter else { break };
+                interpreter_base = image_end.max(HIGH_BASE).checked_next_multiple_of(PAGE)?;
+                loader
+            } else { elf };
+            let pie = role.linux_abi() && u16_at(elf, 16)? == 3;
+            let bias = if is_interpreter { interpreter_base } else if pie { HIGH_BASE } else { 0 };
+            if is_interpreter && !pie { return None; }
+            if elf.get(..7)? != b"\x7fELF\x02\x01\x01"
+                || u16_at(elf, 18)? != 62
+                || (!pie && u16_at(elf, 16)? != 2)
+                || (!role.linux_abi() && u64_at(elf, 24)? != ENTRY as u64)
             {
-                // Read-only library segment inside the kernel sibling's own low memory.
-                for p in (addr..end).step_by(PAGE) {
-                    ram.word(0x6000 + p / PAGE * 8, p as u64 | 0x65);
+                return None;
+            }
+            let ph = usize::try_from(u64_at(elf, 32)?).ok()?;
+            if u16_at(elf, 54)? != 56 {
+                return None;
+            }
+            let image_entry = usize::try_from(u64_at(elf, 24)?).ok()?.checked_add(bias)?;
+            let mut executable_entry = false;
+            for i in 0..usize::from(u16_at(elf, 56)?) {
+                let h = elf.get(ph.checked_add(i * 56)?..)?.get(..56)?;
+                if u32_at(h, 0)? == 3 {
+                    if !role.linux_abi() || interpreter.is_some() || is_interpreter { return None; }
+                    let pos = usize::try_from(u64_at(h, 8)?).ok()?;
+                    let len = usize::try_from(u64_at(h, 32)?).ok()?;
+                    let path = elf.get(pos..pos.checked_add(len)?)?.strip_suffix(&[0])?;
+                    interpreter = Some(workload::FILES.iter().find(|(name, _)| name.as_bytes() == path)?.1);
                 }
-            } else if addr < ENTRY
-                || (end > super::channel::BASE
-                    && !(role.linux_abi() && addr >= HIGH_BASE && end <= ram.limit()))
-            {
-                return None;
-            }
-            image_end = image_end.max(end);
-            let page = addr & !(PAGE - 1);
-            if role.linux_abi() {
-                if addr % PAGE != file % PAGE {
+                if !role.linux_abi() && !pie && u32_at(h, 0)? == 2 {
                     return None;
                 }
-                let headers_end = ph.checked_add(usize::from(u16_at(elf, 56)?) * 56)?;
-                if file <= ph && headers_end <= file.checked_add(size)? {
-                    phdr_address = Some(addr + (ph - file));
+                if u32_at(h, 0)? != 1 {
+                    continue;
                 }
-            } else if page != addr {
-                return None;
+                let flags = u32_at(h, 4)?;
+                let file = usize::try_from(u64_at(h, 8)?).ok()?;
+                let virtual_addr = usize::try_from(u64_at(h, 16)?).ok()?;
+                let addr = virtual_addr.checked_add(bias)?;
+                let size = usize::try_from(u64_at(h, 32)?).ok()?;
+                let mem = usize::try_from(u64_at(h, 40)?).ok()?;
+                if mem == 0 {
+                    continue;
+                }
+                let end = addr.checked_add(mem)?;
+                if size > mem || virtual_addr != u64_at(h, 24)? as usize {
+                    return None;
+                }
+                let perms = match flags {
+                    4 => READ,
+                    5 => READ | EXEC,
+                    6 => READ | WRITE,
+                    _ => return None,
+                };
+                if addr == DMA && role == Role::Nic && end <= 0x1c0000 && size == 0 && perms == 3 {
+                    dma_len = mem;
+                } else if role == Role::Kernel
+                    && addr == 0x20000
+                    && end <= ENTRY
+                    && perms == READ
+                    && size == mem
+                {
+                    // Read-only library segment inside the kernel sibling's own low memory.
+                    for p in (addr..end).step_by(PAGE) {
+                        ram.word(0x6000 + p / PAGE * 8, p as u64 | 0x65);
+                    }
+                } else if addr < ENTRY
+                    || (end > super::channel::BASE
+                        && !(role.linux_abi() && addr >= HIGH_BASE && end <= ram.limit()))
+                {
+                    return None;
+                }
+                executable_entry |= perms & EXEC != 0 && (addr..end).contains(&image_entry);
+                image_end = image_end.max(end);
+                let page = addr & !(PAGE - 1);
+                if role.linux_abi() {
+                    if addr % PAGE != file % PAGE {
+                        return None;
+                    }
+                    let headers_end = ph.checked_add(usize::from(u16_at(elf, 56)?) * 56)?;
+                    if file <= ph && headers_end <= file.checked_add(size)? {
+                        if !is_interpreter { phdr_address = Some(addr + (ph - file)); }
+                    }
+                } else if page != addr {
+                    return None;
+                }
+                self.map(ram, page, end, perms)?;
+                ram.write(addr, elf.get(file..file.checked_add(size)?)?);
             }
-            self.map(ram, page, end, perms)?;
-            ram.write(addr, elf.get(file..file.checked_add(size)?)?);
+            if !executable_entry { return None; }
+            entry = image_entry;
+            if !is_interpreter { application_entry = entry; }
         }
-        let entry = usize::try_from(u64_at(elf, 24)?).ok()?.checked_add(bias)?;
         if role.linux_abi() {
             if ram.3.is_some() {
                 let heap = image_end.max(HIGH_BASE).next_multiple_of(PAGE);
                 if heap < ram.limit() {
                     self.map(ram, heap, ram.limit(), READ | WRITE)?;
+                    if interpreter.is_some() {
+                        for page in (heap..ram.limit()).step_by(PAGE) {
+                            let bank = page / STACK_TOP;
+                            let table = self.file_exec.get_mut(bank)?;
+                            self.low_directory.0[LINUX_END / STACK_TOP + bank] = table.addr() | 7;
+                            table.0[(page % STACK_TOP) / PAGE] = ram.physical(page)? | WB | READ | EXEC;
+                        }
+                    }
                     for page in (heap..ram.limit()).step_by(PAGE) {
                         ram.word(0x6000 + page / PAGE * 8, 0);
                         ram.1[page / PAGE].store(0, Relaxed);
@@ -661,7 +706,7 @@ impl Ept {
                 }
             }
             // Linux process entry: argc, argv, envp, then (tag,value) auxv pairs.
-            let args: &[&[u8]] = match option_env!("LINUX_EXECUTABLE") {
+            let args: &[&[u8]] = if role == Role::Linux && !workload::ARGS.is_empty() { workload::ARGS } else { match option_env!("LINUX_EXECUTABLE") {
                 Some("dropbearmulti") if role == Role::Shell => &[b"/bin/bash", b"--noprofile", b"--norc", b"-s"],
                 Some("dropbearmulti") => &[b"dropbear", b"-i", b"-E", b"-m", b"-s", b"-w", b"-k", b"-z", b"-R", b"-D", b"/auth"],
                 Some("curl") => &[b"/curl", b"-q", b"-4", b"--noproxy", b"*", b"--max-time", b"15",
@@ -764,8 +809,8 @@ impl Ept {
                     ],
                     _ => &[b"/python", b"-I", b"-S", b"-c", b"print(6 * 7)"],
                 },
-                _ => &[b"httpd"],
-            };
+                _ => &[env!("LINUX_EXECUTABLE").as_bytes()],
+            }};
             let mut name = LINUX_SP + 512;
             ram.word(LINUX_SP, args.len() as u64);
             for (i, arg) in args.iter().enumerate() {
@@ -807,8 +852,10 @@ impl Ept {
                 usize::from(u16_at(elf, 56)?),
                 6,
                 PAGE,
-                9,
-                entry,
+                7, // AT_BASE, load bias of the workload interpreter
+                interpreter_base,
+                9, // AT_ENTRY always belongs to the main executable
+                application_entry,
                 25, // AT_RANDOM, seeded by the monitor before VM entry
                 LINUX_RANDOM,
                 11,

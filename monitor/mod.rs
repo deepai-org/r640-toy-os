@@ -385,6 +385,16 @@ fn step(
     } {
         return Some(());
     }
+    // ld.so samples RDTSC during startup. Keep the same millisecond precision
+    // that this process sees through clock_gettime and withhold host TSC bits.
+    const RDTSC_EXIT: u64 = 16;
+    if ring3 && role == Role::Linux && reason == RDTSC_EXIT && !memory::workload::FILES.is_empty() {
+        let (seconds, nanos) = crate::ticks::clock(1)?;
+        let ticks = seconds.wrapping_mul(1_000_000_000).wrapping_add(nanos);
+        cpu.regs.gpr[0] = ticks & u64::from(u32::MAX);
+        cpu.regs.gpr[3] = ticks >> 32;
+        return vmx::advance();
+    }
     const CPUID_EXIT: u64 = 10;
     if ring3
         && role == Role::Kernel

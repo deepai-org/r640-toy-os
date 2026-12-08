@@ -1,0 +1,40 @@
+"""Embed optional read-only workload files listed as guest-path / payload-filename."""
+import json
+import pathlib
+import sys
+import struct
+
+root, output = map(pathlib.Path, sys.argv[1:3])
+program = root / sys.argv[3]
+manifest = root / "files.list"
+rows = []
+args = []
+def needs_interpreter(path):
+    if not path.is_file():
+        return False
+    elf = path.read_bytes()
+    if elf[:5] != b"\x7fELF\x02":
+        return False
+    offset, = struct.unpack_from("<Q", elf, 32)
+    stride, count = struct.unpack_from("<HH", elf, 54)
+    return any(struct.unpack_from("<I", elf, offset + i * stride)[0] == 3 for i in range(count))
+
+
+if needs_interpreter(program):
+    arguments = root / (program.name + ".argv")
+    if arguments.exists():
+        args = arguments.read_bytes().splitlines()
+        if len(args) > 16 or any(b"\0" in arg for arg in args):
+            raise ValueError("invalid workload arguments")
+    for line in manifest.read_text().splitlines():
+        guest, source = line.split()
+        if not guest.startswith("/") or pathlib.Path(source).name != source:
+            raise ValueError(line)
+        rows.append((guest, str(root / source)))
+if len(dict(rows)) != len(rows):
+    raise ValueError("duplicate guest path")
+output.write_text("pub const FILES: &[(&str, &[u8])] = &[\n" + "".join(
+    f"    ({json.dumps(name)}, include_bytes!({json.dumps(path)})),\n"
+    for name, path in rows) + "];\n" +
+    "pub const ARGS: &[&[u8]] = &[" + ", ".join(
+        "&[" + ",".join(map(str, arg)) + "]" for arg in args) + "];\n")

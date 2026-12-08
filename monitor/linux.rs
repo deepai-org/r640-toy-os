@@ -46,7 +46,7 @@ pub fn cpuid(leaf: u32) -> [u32; 4] {
         // Legacy Intel descriptors for 32 KiB L1d, 32 KiB L1i and 256 KiB L2.
         2 => [u32::from_le_bytes([1, 0x2c, 0x30, 0x21]), 0, 0, 0],
         0x8000_0000 => [0x8000_0001, 0, 0, 0],
-        0x8000_0001 => [0, 0, 0, 1 << 29],
+        0x8000_0001 => [0, 0, 0, (1 << 11) | (1 << 29)],
         _ => [0; 4],
     }
 }
@@ -275,6 +275,10 @@ impl Process {
             4 | 6 => (NEWFSTATAT, -100i64 as u64, a, b, 0),
             _ => (nr, a, b, c, gpr[9]),
         };
+        if let Some(answer) = super::package::syscall(ram, nr, [a, b, c, stat_flags, gpr[7], gpr[8]]) {
+            gpr[0] = answer.map_or_else(|e| (-i64::from(e)) as u64, |v| v as u64);
+            return Some(true);
+        }
         let mut args = [nr, a, b, c];
         let mut packet = [0; HEADER + LIMIT];
         let mut size = HEADER;

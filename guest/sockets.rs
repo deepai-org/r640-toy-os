@@ -25,6 +25,7 @@ pub struct Sockets {
     files: crate::files::Files,
     events: crate::events::Events,
     console_aliases: [Option<(u64, bool)>; 8],
+    closed_stdio: [u8; THREAD_SLOTS],
     stdio_flags: [u64; 3],
     shell_stdio_flags: [u64; 3],
     shell_io: crate::shell_io::ShellIo,
@@ -81,6 +82,7 @@ impl Sockets {
             files: crate::files::Files::new(),
             events: crate::events::Events::new(),
             console_aliases: [None; 8],
+            closed_stdio: [0; THREAD_SLOTS],
             stdio_flags: [0; 3],
             shell_stdio_flags: [0; 3],
             shell_io: crate::shell_io::ShellIo::new(),
@@ -251,6 +253,9 @@ impl Sockets {
             .position(|s| s.client.is_none() && s.tcp.stream_id().is_some());
         let outbound = (self.listener == Listener::Dialing && fd == LISTENER) || (fd == DIAL_FD && self.streams[DIAL_SLOT].client.is_some());
         let shell = SSH && self.slot == THREAD_SLOTS - 1;
+        let process = if shell || crate::link::channel::SQL_RECOVERY_TEST { self.slot } else { 0 };
+        let standard = (fd < 3).then(|| 1u8 << fd);
+        let closed = standard.is_some_and(|bit| self.closed_stdio[process] & bit != 0);
         let alias_index = fd.wrapping_sub(CONSOLE_ALIAS_BASE) as usize;
         let alias = self.console_aliases.get(alias_index).copied().flatten();
         // Duplicates share stream state. FD_CLOEXEC and close are descriptor-local.
@@ -273,6 +278,12 @@ impl Sockets {
         // the SSH server's sockets, files, handles or control descriptors.
 
         let result: i64 = match nr {
+            CLOSE | READ | WRITE | FCNTL | DUP | LSEEK if closed => -9,
+            NEWFSTATAT if closed && body.is_empty() && c == 0x1000 => -9,
+            CLOSE if standard.is_some() => {
+                self.closed_stdio[process] |= standard.unwrap_or(0);
+                0
+            }
             GETPEERNAME | GETSOCKNAME if inetd_fd && self.streams[0].client.is_none() => {
                 return self.wait_or_again(false)
             }

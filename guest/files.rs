@@ -202,7 +202,8 @@ impl Files {
         let Some(node) = Node::lookup(path) else {
             return -2;
         };
-        // Linux O_NONBLOCK, O_LARGEFILE, O_DIRECTORY, O_CLOEXEC.
+        // These virtual files cannot become a controlling terminal, so O_NOCTTY is a no-op.
+        const O_NOCTTY: u64 = 0x100;
         let key = match node {
             Node::Host => Some(0),
             Node::TempHost => Some(1),
@@ -231,7 +232,7 @@ impl Files {
         } else {
             0
         };
-        if flags & !(writable | 0x800 | 0x8000 | 0x10000 | 0x80000) != 0 {
+        if flags & !(writable | O_NOCTTY | 0x800 | 0x8000 | 0x10000 | 0x80000) != 0 {
             return -30;
         }
         if flags & 0x10000 != 0 && node.mode() & 0o170000 != 0o040000 {
