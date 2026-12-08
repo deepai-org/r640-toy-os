@@ -22,6 +22,8 @@ mod kernel;
 mod link;
 #[cfg(role = "kernel")]
 mod net;
+#[cfg(role = "kernel")]
+mod route;
 #[cfg(role = "driver")]
 mod nic;
 

@@ -529,10 +529,10 @@ impl Ept {
             ram.word(GDT + i * 8, desc);
         }
         ram.write(TSS + 102, &104u16.to_le_bytes());
-        let stack_size = if role == Role::Linux {
-            128 * 1024
-        } else {
-            32 * 1024
+        let stack_size = match role {
+            Role::Linux => 128 * 1024,
+            Role::Kernel => 96 * 1024, // network queues and per-thread pending I/O
+            _ => 32 * 1024,
         };
         self.map(ram, STACK_TOP - stack_size, STACK_TOP, READ | WRITE)?;
         // A static PIE relocates itself at startup. It gets only private guest
@@ -630,6 +630,7 @@ impl Ept {
             }
             // Linux process entry: argc, argv, envp, then (tag,value) auxv pairs.
             let args: &[&[u8]] = match option_env!("LINUX_EXECUTABLE") {
+                Some("curl") => &[b"/curl", b"-q", b"-4", b"--noproxy", b"*", b"--max-time", b"15", b"-sSI", b"http://1.1.1.1/", b"http://1.0.0.1/"],
                 Some("nginx") => &[b"/nginx", b"-p", b"/", b"-e", b"stderr", b"-c", b"/nginx.conf"],
                 Some("redis-server") => &[
                     b"/redis-server", b"--port", b"8080", b"--bind", env!("LINUX_BIND").as_bytes(),

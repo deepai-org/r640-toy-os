@@ -131,7 +131,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             };
             // These published binaries place their ELF headers in the RX text segment.
             let header_permissions = match env!("LINUX_EXECUTABLE") {
-                "node" | "bash" | "dropbearmulti" => 5,
+                "node" | "bash" | "dropbearmulti" | "curl" => 5,
                 _ => 1,
             };
             assert_eq!(ept.permissions(base), header_permissions);
@@ -516,6 +516,20 @@ fn epoll_preserves_the_token_and_drops_watches_when_descriptors_are_reused() {
     assert_eq!(events.counter(1, 0), reader as i64);
     assert_eq!(events.wait(ep, &mut reply, |_| 0), 0);
     assert_eq!(events.write(writer, b"x"), -32);
+}
+
+#[test]
+fn edge_triggered_socket_is_rearmed_after_drain() {
+    let mut e = events::Events::new();
+    let ep = e.create(0) as u64;
+    let mut event = [0; 12];
+    event[..4].copy_from_slice(&0x80000001u32.to_le_bytes());
+    assert_eq!(e.ctl(ep, 1, 4, &event, true), 0);
+    let mut out = [0; 12];
+    assert_eq!(e.wait(ep, &mut out, |_| 1), 1);
+    assert_eq!(e.wait(ep, &mut out, |_| 1), 0);
+    e.drained(4, 1);
+    assert_eq!(e.wait(ep, &mut out, |_| 1), 1);
 }
 
 mod jit;

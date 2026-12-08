@@ -3,6 +3,7 @@
 // belong to the kernel sibling, which already owns file and socket state.
 pub const BASE: u64 = 32;
 const N: usize = 16;
+const EDGE: u32 = 1 << 31;
 const WATCHES: usize = 12;
 const NONBLOCK: u64 = 0x800;
 const CLOEXEC: u64 = 0x80000;
@@ -10,6 +11,7 @@ const CLOEXEC: u64 = 0x80000;
 struct Watch {
     fd: u64,
     mask: u32,
+    delivered: u32,
     data: [u8; 8],
 }
 #[derive(Clone, Copy)]
@@ -134,6 +136,7 @@ impl Events {
                 };
                 out[..8].copy_from_slice(&n.to_le_bytes());
                 *n = 0;
+                self.drained(fd, 1);
                 8
             }
             Some(Object::Reader { buf, len }) => {
@@ -144,6 +147,9 @@ impl Events {
                 out[..n].copy_from_slice(&buf[..n]);
                 buf.copy_within(n..*len, 0);
                 *len -= n;
+                if *len == 0 {
+                    self.drained(fd, 1);
+                }
                 n as i64
             }
             Some(_) => -22,
@@ -188,6 +194,14 @@ impl Events {
             _ => -22,
         }
     }
+    pub fn readiness(&self, fd: u64) -> Option<u32> {
+        Some(match &self.entry(fd)?.object {
+            Object::Counter(v) => u32::from(*v != 0) | 4,
+            Object::Reader { len, .. } => u32::from(*len != 0),
+            Object::Writer(_) => 4,
+            Object::Epoll(_) => 0,
+        })
+    }
     pub fn ctl(&mut self, ep: u64, op: u64, fd: u64, event: &[u8], socket: bool) -> i64 {
         if !socket && self.entry(fd).is_none() {
             return -9;
@@ -221,17 +235,28 @@ impl Events {
             return -22;
         };
         let mask = u32::from_le_bytes(bytes[..4].try_into().unwrap());
-        if mask & !(1 | 2 | 4 | 8 | 16 | 0x2000) != 0 {
+        if mask & !(EDGE | 1 | 2 | 4 | 8 | 16 | 0x2000) != 0 {
             return -22;
         }
         w[slot] = Some(Watch {
             fd,
             mask,
+            delivered: 0,
             data: bytes[4..].try_into().unwrap(),
         });
         0
     }
-    pub fn wait(&self, ep: u64, out: &mut [u8], socket: impl Fn(u64) -> u32) -> i64 {
+    // An edge becomes eligible again when the underlying queue drains.
+    pub fn drained(&mut self, fd: u64, bits: u32) {
+        for descriptor in self.0.iter_mut().flatten() {
+            if let Object::Epoll(watches) = &mut descriptor.object {
+                for watch in watches.iter_mut().flatten().filter(|w| w.fd == fd) {
+                    watch.delivered &= !bits;
+                }
+            }
+        }
+    }
+    pub fn wait(&mut self, ep: u64, out: &mut [u8], socket: impl Fn(u64) -> u32) -> i64 {
         let Some(Descriptor {
             object: Object::Epoll(w),
             ..
@@ -241,19 +266,34 @@ impl Events {
         };
         let mut dest = out.chunks_exact_mut(12);
         let mut n = 0;
-        for watch in w.iter().flatten() {
+        let mut watches = *w;
+        for watch in watches.iter_mut().flatten() {
             let ready = match self.entry(watch.fd).map(|d| &d.object) {
                 Some(Object::Counter(v)) => u32::from(*v != 0) | 4,
                 Some(Object::Reader { len, .. }) => u32::from(*len != 0),
                 Some(Object::Writer(_)) => 4,
                 _ => socket(watch.fd),
             } & (watch.mask | 8 | 16);
-            if ready != 0 {
+            watch.delivered &= ready;
+            let pending = if watch.mask & EDGE != 0 {
+                ready & !watch.delivered
+            } else {
+                ready
+            };
+            if pending != 0 {
                 let Some(entry) = dest.next() else { break };
-                entry[..4].copy_from_slice(&ready.to_le_bytes());
+                entry[..4].copy_from_slice(&pending.to_le_bytes());
+                watch.delivered |= pending;
                 entry[4..].copy_from_slice(&watch.data);
                 n += 1;
             }
+        }
+        if let Some(Descriptor {
+            object: Object::Epoll(w),
+            ..
+        }) = self.entry_mut(ep)
+        {
+            *w = watches;
         }
         n
     }

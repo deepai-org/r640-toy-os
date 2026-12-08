@@ -33,6 +33,8 @@ fn tcp_sum(src: &[u8], dst: &[u8], segment: &[u8]) -> u16 {
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Phase {
     Idle,
+    Resolving,
+    Connecting,
     Handshake,
     Reading,
     Dispatch,
@@ -56,6 +58,9 @@ pub struct Server {
     tx: u32,
     message: [u8; TOKEN_BYTES + WEB_LIMIT],
     used: usize,
+    unacked: [u8; WEB_LIMIT],
+    in_flight: usize,
+    retry_at: u64,
 }
 impl Server {
     pub fn new(local_port: u16) -> Self {
@@ -73,7 +78,34 @@ impl Server {
             tx: 0,
             message: [0; TOKEN_BYTES + WEB_LIMIT],
             used: 0,
+            unacked: [0; WEB_LIMIT],
+            in_flight: 0,
+            retry_at: 0,
         }
+    }
+    pub fn dial(&mut self, ip: [u8; 4], port: u16, entropy: u64) {
+        *self = Self::new(49152 | ((entropy >> 32) as u16 & 0x3fff));
+        self.token = 1;
+        self.peer_ip = ip;
+        self.port = port;
+        self.tx = entropy as u32;
+        self.phase = Phase::Resolving;
+    }
+    fn next_hop(&self) -> [u8; 4] {
+        crate::route::next_hop(self.peer_ip, crate::net::GATEWAY, 24)
+    }
+    pub fn dial_packet(&mut self, mac: [u8; 6], now: u64, out: &mut [u8]) -> Option<usize> {
+        if now < self.retry_at {
+            return None;
+        }
+        let n = match self.phase {
+            Phase::Resolving => crate::route::who_has(out, mac, self.next_hop()),
+            Phase::Connecting => self.emit(out, self.tx.wrapping_sub(1), SYN, &[]),
+            _ => None,
+        }?;
+        self.local_mac = mac;
+        self.retry_at = now.saturating_add(500);
+        Some(n)
     }
     fn emit(&self, out: &mut [u8], sequence: u32, flags: u8, body: &[u8]) -> Option<usize> {
         let n = DATA + body.len();
@@ -112,6 +144,12 @@ impl Server {
         )
     }
     pub fn receive(&mut self, p: &[u8], mac: &[u8; 6], out: &mut [u8]) -> Option<usize> {
+        if self.phase == Phase::Resolving {
+            self.peer_mac = crate::route::resolved(p, *mac, self.next_hop())?;
+            self.phase = Phase::Connecting;
+            self.retry_at = 0;
+            return self.dial_packet(*mac, 0, out);
+        }
         if p.len() < DATA
             || p[..6] != *mac
             || word(p, 12) != 0x0800
@@ -137,7 +175,22 @@ impl Server {
         let ack = seq(t, 8);
         let flags = t[13];
         let peer = self.port == src && self.peer_ip == p[IP + 12..IP + 16];
-        if flags & (SYN | ACK | RST | FIN) == SYN {
+        if self.phase == Phase::Connecting {
+            if !peer || ack != self.tx || flags & ACK == 0 {
+                return None;
+            }
+            if flags & RST != 0 {
+                self.phase = Phase::Idle;
+                return Some(0);
+            }
+            if flags & SYN == 0 {
+                return None;
+            }
+            self.rx = sequence.wrapping_add(1);
+            self.phase = Phase::Reading;
+            return self.emit(out, self.tx, ACK, &[]);
+        }
+        if flags & (SYN | ACK | RST | FIN) == SYN && self.local_port < 49152 {
             if !(self.phase == Phase::Handshake && peer && sequence == self.initial_rx) {
                 self.token = self.token.wrapping_add(1);
                 self.tx = (self.token as u32)
@@ -147,6 +200,8 @@ impl Server {
                 self.initial_rx = sequence;
                 self.rx = sequence.wrapping_add(1);
                 self.used = 0;
+                self.in_flight = 0;
+                self.retry_at = 0;
                 self.eof = false;
                 self.message[..TOKEN_BYTES].copy_from_slice(&self.token.to_le_bytes());
                 self.local_mac = *mac;
@@ -185,6 +240,14 @@ impl Server {
             }
             return Some(0);
         }
+        if self.local_port != 80 && self.in_flight != 0 {
+            let consumed = ack.wrapping_sub(self.tx) as usize;
+            if consumed <= self.in_flight {
+                self.unacked.copy_within(consumed..self.in_flight, 0);
+                self.in_flight -= consumed;
+                self.tx = ack;
+            }
+        }
         if ack != self.tx {
             return Some(0);
         }
@@ -213,7 +276,7 @@ impl Server {
         self.rx = self
             .rx
             .wrapping_add(bytes.len() as u32 + u32::from(flags & FIN != 0));
-        if self.local_port == 8080 {
+        if self.local_port != 80 {
             self.eof |= flags & FIN != 0;
             return self.emit(out, self.tx, ACK, &[]);
         }
@@ -273,7 +336,33 @@ impl Server {
         self.used -= n;
         Some(n)
     }
-    pub fn stream_close(&mut self, body: &[u8], out: &mut [u8]) -> Option<usize> {
+    pub fn writable(&self) -> usize {
+        WEB_LIMIT - self.in_flight
+    }
+    pub fn stream_write(&mut self, body: &[u8], now: u64, out: &mut [u8]) -> Option<usize> {
+        let end = self.in_flight.checked_add(body.len())?;
+        let packet = self.emit(
+            out,
+            self.tx.wrapping_add(self.in_flight as u32),
+            PSH | ACK,
+            body,
+        )?;
+        self.unacked
+            .get_mut(self.in_flight..end)?
+            .copy_from_slice(body);
+        self.in_flight = end;
+        self.retry_at = now.saturating_add(250);
+        Some(packet)
+    }
+    pub fn retransmit(&mut self, now: u64, out: &mut [u8]) -> Option<usize> {
+        if self.phase != Phase::Reading || self.in_flight == 0 || now < self.retry_at {
+            return None;
+        }
+        self.retry_at = now.saturating_add(250);
+        self.emit(out, self.tx, PSH | ACK, &self.unacked[..self.in_flight])
+    }
+    pub fn stream_close(&mut self, out: &mut [u8]) -> Option<usize> {
+        let body = &self.unacked[..self.in_flight];
         self.message
             .get_mut(TOKEN_BYTES..TOKEN_BYTES + body.len())?
             .copy_from_slice(body);

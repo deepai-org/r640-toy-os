@@ -1,0 +1,36 @@
+#![forbid(unsafe_code)]
+use crate::net::ADDRESS;
+
+// The R640 deployment supplies its IPv4 gateway and prefix at image build time.
+pub fn next_hop(dest: [u8; 4], gateway: [u8; 4], prefix: u32) -> [u8; 4] {
+    let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+    if (u32::from_be_bytes(ADDRESS) ^ u32::from_be_bytes(dest)) & mask == 0 {
+        dest
+    } else {
+        gateway
+    }
+}
+pub fn who_has(out: &mut [u8], mac: [u8; 6], target: [u8; 4]) -> Option<usize> {
+    let p = out.get_mut(..42)?;
+    p.fill(0);
+    p[..6].fill(0xff);
+    p[6..12].copy_from_slice(&mac);
+    p[12..22].copy_from_slice(&[8, 6, 0, 1, 8, 0, 6, 4, 0, 1]);
+    p[22..28].copy_from_slice(&mac);
+    p[28..32].copy_from_slice(&ADDRESS);
+    p[38..42].copy_from_slice(&target);
+    Some(p.len())
+}
+pub fn resolved(p: &[u8], mac: [u8; 6], target: [u8; 4]) -> Option<[u8; 6]> {
+    if p.len() < 42
+        || p[..6] != mac
+        || p[12..22] != [8, 6, 0, 1, 8, 0, 6, 4, 0, 2]
+        || p[6..12] != p[22..28]
+        || p[28..32] != target
+        || p[32..38] != mac
+        || p[38..42] != ADDRESS
+    {
+        return None;
+    }
+    p[22..28].try_into().ok()
+}

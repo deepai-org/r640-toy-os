@@ -58,6 +58,7 @@ enum Reply {
     },
     Poll {
         dst: usize,
+        count: usize,
     },
     Fixed {
         dst: usize,
@@ -178,16 +179,22 @@ impl Process {
                     ram.write(dst, data);
                     true
                 }
-                Reply::Poll { dst } => {
-                    if !data.is_empty()
-                        || !matches!(ret, 0 | 1 | 32)
-                        || !ram.user_range(dst, 2, true)
+                Reply::Poll { dst, count } => {
+                    if data.len() != count * 2 || !ram.user_range(dst, count * 8, true) {
+                        return true;
+                    }
+                    let ready = data
+                        .chunks_exact(2)
+                        .map(|v| u16::from_ne_bytes([v[0], v[1]]));
+                    if ready.clone().any(|v| v & !0x3f != 0)
+                        || ready.filter(|v| *v != 0).count() != ret as usize
                     {
                         return true;
                     }
-                    ram.write(dst, &(ret as i16).to_ne_bytes());
-                    *result = u64::from(ret != 0);
-                    return true;
+                    for (index, mask) in data.chunks_exact(2).enumerate() {
+                        ram.write(dst + index * 8 + 6, mask);
+                    }
+                    true
                 }
                 Reply::Scalar => data.is_empty(),
             }
@@ -202,7 +209,9 @@ impl Process {
                                                               // The connected forms of sendto/recvfrom have read/write semantics.
         let nr = match nr {
             SENDTO | RECVFROM
-                if (gpr[9] == 0 || (nr == RECVFROM && gpr[9] == MSG_DONTWAIT))
+                if (gpr[9] == 0
+                    || (nr == SENDTO && gpr[9] == 0x4000)
+                    || (nr == RECVFROM && gpr[9] == MSG_DONTWAIT))
                     && gpr[7] == 0
                     && gpr[8] == 0 =>
             {
@@ -452,29 +461,47 @@ impl Process {
                 }
             }
             POLL => {
-                if b != 1 {
+                if !(1..=2).contains(&b) {
                     Some(22)
-                } else if !ram.user_range(a as usize, 8, true) {
+                } else if !ram.user_range(a as usize, b as usize * 8, true) {
                     Some(14)
                 } else {
-                    let mut p = [0; 8];
-                    ram.read(a as usize, &mut p);
-                    if i16::from_ne_bytes([p[4], p[5]]) != 1 {
-                        Some(22)
-                    } else {
-                        let fd = i32::from_ne_bytes([p[0], p[1], p[2], p[3]]);
-                        let timeout = c as i32;
-                        let deadline = if timeout < 0 {
+                    args = [
+                        POLL,
+                        u64::MAX,
+                        u64::MAX,
+                        if (c as i32) < 0 {
                             u64::MAX
                         } else {
-                            now_ms().saturating_add(timeout as u64)
-                        };
-                        expected = Reply::Poll {
-                            dst: a as usize + 6,
-                        };
-                        args = [POLL, fd as u64, 0, deadline];
-                        None
+                            now_ms().saturating_add(c as u32 as u64)
+                        },
+                    ];
+                    for index in 0..b as usize {
+                        let mut bytes = [0; 8];
+                        ram.read(a as usize + 8 * index, &mut bytes[..6]);
+                        args[index + 1] = u64::from_ne_bytes(bytes);
                     }
+                    expected = Reply::Poll {
+                        dst: a as usize,
+                        count: b as usize,
+                    };
+                    None
+                }
+            }
+            GETSOCKOPT if b == 1 && c == 4 => {
+                let (ptr, len) = (gpr[9] as usize, gpr[7] as usize);
+                let mut n = [0; 4];
+                if !ram.user_range(len, 4, true)
+                    || !ram.read(len, &mut n)
+                    || !ram.user_range(ptr, 4, true)
+                {
+                    Some(14)
+                } else if u32::from_ne_bytes(n) != 4 {
+                    Some(22)
+                } else {
+                    args = [GETSOCKOPT, a, b, c];
+                    expected = Reply::Fixed { dst: ptr, len: 4 };
+                    None
                 }
             }
             SETSOCKOPT if b == 1 && c == 2 && gpr[7] == 4 => {
@@ -595,8 +622,8 @@ impl Process {
                     }
                 }
             }
-            BIND if c != 16 => Some(22),
-            BIND | READ | WRITE | PREAD | PWRITE | GETDENTS64 => {
+            BIND | CONNECT if c != 16 => Some(22),
+            BIND | CONNECT | READ | WRITE | PREAD | PWRITE | GETDENTS64 => {
                 let count = usize::try_from(c.min(LIMIT as u64)).ok()?;
                 if !ram.user_range(b as usize, count, matches!(nr, READ | PREAD | GETDENTS64)) {
                     Some(14)
@@ -606,6 +633,9 @@ impl Process {
                     } else {
                         0
                     };
+                    if nr == CONNECT {
+                        args[2] = crate::cpu::random_word()?;
+                    }
                     args[3] = count as u64; // never forward a guest address
                     if matches!(nr, READ | PREAD | GETDENTS64) {
                         expected = Reply::Read {
@@ -795,7 +825,7 @@ mod tests {
                         }
                         16 => assert!(alive && regs[0] as i64 == -25),
                         54 => assert!(alive && regs[0] as i64 == -92),
-                        7 | 9 | 10 | 11 | 233 | 281 => assert!(alive && regs[0] as i64 == -22),
+                        7 | 9 | 10 | 11 | 42 | 233 | 281 => assert!(alive && regs[0] as i64 == -22),
                         12 => assert!(alive && regs[0] >= (4 << 20)),
                         158 => assert!(alive && regs[0] == 0),
                         318 => assert!(alive && regs[0] == 0),

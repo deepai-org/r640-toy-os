@@ -18,6 +18,7 @@ pub struct Sockets {
     files: crate::files::Files,
     events: crate::events::Events,
     stdio_flags: [u64; 3],
+    local_mac: Option<[u8; 6]>,
     listener: Listener,
     listener_cloexec: bool,
     listener_nonblocking: bool,
@@ -25,6 +26,7 @@ pub struct Sockets {
     slot: usize,
     waiting: [Option<[u8; HEADER]>; THREAD_SLOTS],
     notified: [bool; THREAD_SLOTS],
+    blocked_writes: [[u8; LIMIT]; THREAD_SLOTS],
     call: [u8; HEADER + LIMIT],
     call_len: usize,
     reply: [u8; 8 + LIMIT],
@@ -35,13 +37,12 @@ struct Stream {
     cloexec: bool,
     nonblocking: bool,
     tcp: Server,
-    output: [u8; crate::link::channel::WEB_LIMIT],
-    written: usize,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Listener {
     Closed,
     Created,
+    Dialing,
     Bound,
     Listening,
 }
@@ -59,6 +60,7 @@ impl Sockets {
             files: crate::files::Files::new(),
             events: crate::events::Events::new(),
             stdio_flags: [0; 3],
+            local_mac: None,
             listener: Listener::Closed,
             listener_cloexec: false,
             listener_nonblocking: false,
@@ -67,12 +69,11 @@ impl Sockets {
                 cloexec: false,
                 nonblocking: false,
                 tcp: Server::new(8080),
-                output: [0; crate::link::channel::WEB_LIMIT],
-                written: 0,
             }),
             slot: 0,
             waiting: [None; THREAD_SLOTS],
             notified: [false; THREAD_SLOTS],
+            blocked_writes: [[0; LIMIT]; THREAD_SLOTS],
             call: [0; HEADER + LIMIT],
             call_len: 0,
             reply: [0; 8 + LIMIT],
@@ -97,6 +98,14 @@ impl Sockets {
         true
     }
     pub fn receive(&mut self, frame: &[u8], mac: &[u8; 6], out: &mut [u8]) -> Option<usize> {
+        self.local_mac = Some(*mac);
+        if self.listener == Listener::Dialing {
+            let result = self.streams[0].tcp.receive(frame, mac, out);
+            if result.is_some() {
+                self.notified.fill(true);
+            }
+            return result;
+        }
         if self.listener != Listener::Listening {
             return None;
         }
@@ -133,6 +142,25 @@ impl Sockets {
         None
     }
     pub fn poll(&mut self, out: &mut [u8]) -> Option<usize> {
+        let now = (0..THREAD_SLOTS)
+            .map(|i| Link::socket_endpoint(i).peer.monotonic_ms.load(Relaxed))
+            .max()
+            .unwrap_or(0);
+        if self.listener == Listener::Dialing {
+            if let Some(n) = self
+                .local_mac
+                .and_then(|mac| self.streams[0].tcp.dial_packet(mac, now, out))
+            {
+                return Some(n);
+            }
+        }
+        if let Some(n) = self
+            .streams
+            .iter_mut()
+            .find_map(|s| s.tcp.retransmit(now, out))
+        {
+            return Some(n);
+        }
         if self.reply_len != 0 {
             if Link::socket_endpoint(self.slot).send(&self.reply[..self.reply_len]) {
                 self.reply_len = 0;
@@ -149,6 +177,11 @@ impl Sockets {
             self.waiting[self.slot] = None;
             self.call[..HEADER].copy_from_slice(&header);
             self.call_len = HEADER;
+            if word(&header, 0) == Some(WRITE) {
+                let n = (word(&header, 3)? as usize).min(LIMIT);
+                self.call[HEADER..HEADER + n].copy_from_slice(&self.blocked_writes[self.slot][..n]);
+                self.call_len += n;
+            }
         } else {
             let Received::Message(n) = Link::socket_endpoint(self.slot).receive(&mut self.call)
             else {
@@ -165,21 +198,71 @@ impl Sockets {
             .streams
             .iter()
             .position(|s| s.client.is_none() && s.tcp.stream_id().is_some());
-        let index = fd.wrapping_sub(CLIENT) as usize;
+        let outbound = self.listener == Listener::Dialing && fd == LISTENER;
+        let index = if outbound {
+            0
+        } else {
+            fd.wrapping_sub(CLIENT) as usize
+        };
         let result: i64 = match nr {
-            POLL if fd == LISTENER
-                && self.listener == Listener::Listening
-                && available.is_some() =>
-            {
-                1
-            }
-            POLL if (fd == LISTENER && self.listener == Listener::Listening) || (fd as i64) < 0 => {
-                if !self.deadline_reached(c) {
+            POLL => {
+                let count = if b == u64::MAX { 1 } else { 2 };
+                let mut hits = 0;
+                for (i, spec) in [fd, b].into_iter().take(count).enumerate() {
+                    let target = spec as i32;
+                    let requested = (spec >> 32) as u16;
+                    let state = if target < 0 {
+                        0
+                    } else if target as u64 == LISTENER && self.listener == Listener::Listening {
+                        u32::from(available.is_some())
+                    } else if target as u64 == LISTENER && self.listener == Listener::Dialing {
+                        let tcp = &self.streams[0].tcp;
+                        if tcp.stream_id().is_some() {
+                            u32::from(tcp.readable()) | (u32::from(tcp.writable() != 0) * 4)
+                        } else if tcp.reusable() {
+                            8 | 16
+                        } else {
+                            0
+                        }
+                    } else {
+                        self.events.readiness(target as u64).unwrap_or(32)
+                    };
+                    let ready = state as u16 & (requested | 8 | 16 | 32);
+                    hits += i64::from(ready != 0);
+                    self.reply[8 + i * 2..10 + i * 2].copy_from_slice(&ready.to_ne_bytes());
+                }
+                if hits == 0 && !self.deadline_reached(c) {
                     return self.wait_or_again(false);
                 }
+                copied = 2 * count;
+                hits
+            }
+            CONNECT
+                if fd == LISTENER
+                    && self.listener == Listener::Created
+                    && body.len() == 16
+                    && body[..2] == [2, 0] =>
+            {
+                let ip = body[4..8].try_into().ok()?;
+                self.streams[0]
+                    .tcp
+                    .dial(ip, u16::from_be_bytes([body[2], body[3]]), b);
+                self.streams[0].client = Some(1);
+                self.streams[0].nonblocking = self.listener_nonblocking;
+                self.listener = Listener::Dialing;
+                -115
+            }
+            CONNECT => -22,
+            GETSOCKOPT if outbound => {
+                let error: i32 = if self.streams[0].tcp.reusable() {
+                    111
+                } else {
+                    0
+                };
+                self.reply[8..12].copy_from_slice(&error.to_ne_bytes());
+                copied = 4;
                 0
             }
-            POLL => 32, // POLLNVAL
             SETSOCKOPT
                 if fd == LISTENER
                     && self.listener != Listener::Closed
@@ -253,7 +336,9 @@ impl Sockets {
                         self.streams
                             .get(target.wrapping_sub(CLIENT) as usize)
                             .filter(|s| s.client.is_some())
-                            .map_or(0, |s| 4 | u32::from(s.tcp.readable()))
+                            .map_or(0, |s| {
+                                (u32::from(s.tcp.writable() != 0) * 4) | u32::from(s.tcp.readable())
+                            })
                     },
                 );
                 if n == 0 && !self.deadline_reached(c) {
@@ -447,16 +532,32 @@ impl Sockets {
                 stream.client = stream.tcp.stream_id();
                 stream.nonblocking = c & SOCK_NONBLOCK != 0;
                 stream.cloexec = c & SOCK_CLOEXEC != 0;
-                stream.written = 0;
+
                 if b == 1 {
                     copied = SOCKADDR_BYTES;
                     self.reply[8..8 + copied].copy_from_slice(&stream.tcp.address(true));
+                }
+                if self
+                    .streams
+                    .iter()
+                    .all(|s| s.client.is_some() || s.tcp.stream_id().is_none())
+                {
+                    self.events.drained(LISTENER, 1);
                 }
                 (CLIENT + i as u64) as i64
             }
             GETSOCKNAME if fd == LISTENER && self.listener != Listener::Closed => {
                 copied = SOCKADDR_BYTES;
                 self.reply[8..8 + copied].copy_from_slice(&self.streams[0].tcp.address(false));
+                0
+            }
+            CLOSE if outbound => {
+                let s = &mut self.streams[0];
+                if s.tcp.stream_id().is_some() {
+                    frame = s.tcp.stream_close(out);
+                }
+                s.client = None;
+                self.listener = Listener::Closed;
                 0
             }
             CLOSE if fd == LISTENER && self.listener != Listener::Closed => {
@@ -481,7 +582,7 @@ impl Sockets {
                 } else if s.client != s.tcp.stream_id() {
                     -107
                 } else {
-                    frame = s.tcp.stream_close(&s.output[..s.written], out);
+                    frame = s.tcp.stream_close(out);
                     0
                 }
             }
@@ -496,7 +597,7 @@ impl Sockets {
             CLOSE => {
                 let s = &mut self.streams[index];
                 if s.client == s.tcp.stream_id() {
-                    frame = s.tcp.stream_close(&s.output[..s.written], out);
+                    frame = s.tcp.stream_close(out);
                 }
                 s.client = None;
                 0
@@ -514,20 +615,30 @@ impl Sockets {
                     return self
                         .wait_or_again(self.streams[index].nonblocking || b == MSG_DONTWAIT);
                 };
+                if !self.streams[index].tcp.readable() {
+                    self.events.drained(fd, 1);
+                }
                 copied = n;
                 copied as i64
             }
             WRITE if body.len() as u64 != c => -22,
             WRITE => {
                 let s = &mut self.streams[index];
-                let n = body.len().min(s.output.len() - s.written);
+                let n = body.len().min(s.tcp.writable());
                 if n == 0 && !body.is_empty() {
-                    -90
-                } else {
-                    s.output[s.written..s.written + n].copy_from_slice(&body[..n]);
-                    s.written += n;
-                    n as i64
+                    let nonblocking = s.nonblocking;
+                    if !nonblocking {
+                        self.blocked_writes[self.slot][..body.len()].copy_from_slice(body);
+                    }
+                    return self.wait_or_again(nonblocking);
                 }
+                if n != 0 {
+                    frame = s.tcp.stream_write(&body[..n], now, out);
+                    if s.tcp.writable() == 0 {
+                        self.events.drained(fd, 4);
+                    }
+                }
+                n as i64
             }
             _ => -38,
         };

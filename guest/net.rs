@@ -19,6 +19,7 @@ const fn ipv4(hex: &str) -> [u8; 4] {
     value.to_be_bytes()
 }
 pub(crate) const ADDRESS: [u8; 4] = ipv4(env!("TOY_IPV4"));
+pub(crate) const GATEWAY: [u8; 4] = ipv4(env!("TOY_GATEWAY"));
 fn word(p: &[u8], i: usize) -> u16 {
     u16::from_be_bytes([p[i], p[i + 1]])
 }

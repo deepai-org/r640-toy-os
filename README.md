@@ -131,8 +131,8 @@ End-to-end syscall latency has not been measured.
 
 This ABI supports the statically linked server built here. It has one IPv4
 stream listener bound to wildcard port 8080 and up to two accepted connections.
-Reads can return partial data. Writes buffer at most 1024 bytes per response
-and flush on close. The kernel also exposes a read-only /www/hello.txt. Linux compatibility remains limited to the tested operations.
+Reads and writes may complete partially. A write sends data on the open
+connection. Each stream retains at most 1,024 unacknowledged bytes for retransmission. The kernel also exposes a read-only /www/hello.txt. Linux compatibility remains limited to the tested operations.
 
 **Hardware verification.** The 9,272-byte `httpd` with SHA-256
 `44db7f0de42120bfe1afcfb0a232b1ddd75758233dcf4df30a5de36e72d033e5`
