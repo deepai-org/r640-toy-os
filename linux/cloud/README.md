@@ -19,3 +19,8 @@ status 0. SQLite also reported that the optional per-user startup file
 could not be located. The database is in memory.
 
     python3 linux/python/status.py 192.168.1.253
+
+On the same R640, the pinned nginx 1.31.6 binary served an HTTP 200 with
+the body `nginx on toy OS` over the LAN address on port 8080. The Bash image
+ran a loop in Bash 5.3.9, printed `bash 5.3.9(1)-release sum=13`, and
+exited with status 0. This Bash check exercises the standalone interpreter.
