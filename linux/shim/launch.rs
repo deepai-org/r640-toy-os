@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#![forbid(unsafe_code)]
+#[allow(dead_code)]
+mod workload {
+    include!(env!("WORKLOAD_FILES"));
+}
+
+pub fn prepare(
+    boot: &[u64; 6],
+    stack_base: usize,
+    strings: &mut [u8],
+    header: &mut [u64; 48],
+) -> Option<()> {
+    // The loader supplies PHDR, PHNUM, interpreter bias, entry, random seed
+    // address and the boot image variant. argv and envp are guest policy.
+    const MAIN: u64 = 0;
+    const SHELL: u64 = 1;
+    const SQL_WRITER: u64 = 2;
+    const SQL_RECOVERY: u64 = 3;
+    let role = boot[5];
+    let args: &[&[u8]] = if role == MAIN && !workload::ARGS.is_empty() {
+        workload::ARGS
+    } else {
+        match option_env!("LINUX_EXECUTABLE") {
+                Some("dropbearmulti") if role == SHELL => &[b"/bin/bash", b"--noprofile", b"--norc", b"-s"],
+                Some("dropbearmulti") => &[b"dropbear", b"-i", b"-E", b"-m", b"-s", b"-w", b"-k", b"-z", b"-R", b"-D", b"/auth"],
+                Some("curl") => &[b"/curl", b"-q", b"-4", b"--noproxy", b"*", b"--max-time", b"15",
+                    b"--http1.0", b"--fail-early", b"-sSI", b"-w", b"%{remote_ip} %{http_code}\n",
+                    b"-o", b"/dev/null", b"http://1.1.1.1/", b"-o", b"/dev/null", b"http://1.0.0.1/"],
+                Some("openssl") if option_env!("LINUX_MODE") == Some("tls-server") => &[
+                    b"/openssl", b"s_server", b"-4", b"-accept", b"8080", b"-cert", b"/identity.pem",
+                    b"-key", b"/identity.pem", b"-WWW",
+                ],
+                Some("openssl") => &[
+                    b"/openssl", b"s_client", b"-4", b"-quiet", b"-connect", b"192.168.1.9:8080",
+                    b"-CAfile", b"/ca.pem", b"-verify_return_error", b"-verify_hostname",
+                    if option_env!("LINUX_MODE") == Some("tls-client-wrong") { b"wrong.test" } else { b"r640.test" },
+                ],
+                Some("memcached") => &[
+                    b"/memcached", b"-l", env!("LINUX_BIND").as_bytes(), b"-p", b"8080",
+                    b"-m", b"4", b"-c", b"48", b"-o", b"no_modern,no_hashexpand", b"-t",
+                    if option_env!("LINUX_MODE") == Some("memcached-two") { b"2" } else { b"1" },
+                ],
+                Some("haproxy") => &[b"/haproxy", b"-db", b"-f", b"/haproxy.cfg"],
+                Some("nginx") => &[b"/nginx", b"-p", b"/", b"-e", b"stderr", b"-c", b"/nginx.conf"],
+                Some("redis-server") => &[
+                    b"/redis-server", b"--port", b"8080", b"--bind", env!("LINUX_BIND").as_bytes(),
+                    b"--save", b"", b"--appendonly", b"no", b"--maxclients", b"2",
+                    b"--maxmemory", b"8mb",
+                ],
+                Some("bash") => &[b"/bin/bash", b"--noprofile", b"--norc", b"-c",
+                    br#"for n in 6 7; do ((sum+=n)); done; printf 'bash %s sum=%d\n' "$BASH_VERSION" "$sum""#],
+                Some("sqlite3") if option_env!("LINUX_MODE") == Some("sqlite-contention") && role == SQL_WRITER => &[
+                    b"/sqlite3", b"-batch", b"/db", b"BEGIN IMMEDIATE; UPDATE t SET v=99;", b".read /hold",
+                ],
+                Some("sqlite3") if option_env!("LINUX_MODE") == Some("sqlite-contention") && role == SQL_RECOVERY => &[
+                    b"/sqlite3", b"-batch", b"/db", b".read /contend.sql",
+                ],
+                Some("sqlite3") if option_env!("LINUX_MODE") == Some("sqlite-contention") => &[
+                    b"/sqlite3", b"-batch", b"/db", b"CREATE TABLE t(v); INSERT INTO t VALUES(17);",
+                ],
+                Some("sqlite3") if role == SQL_WRITER => &[
+                    b"/sqlite3", b"-batch", b"/db",
+                    b"SELECT 'fresh='||v FROM t WHERE k=1; PRAGMA cache_size=2; BEGIN IMMEDIATE; UPDATE t SET v=99 WHERE k=1; INSERT INTO t SELECT k+100,zeroblob(700) FROM t; COMMIT;",
+                ],
+                Some("sqlite3") if role == SQL_RECOVERY => &[
+                    b"/sqlite3", b"-batch", b"/db",
+                    b"SELECT 'recovered='||v||' count='||(SELECT count(*) FROM t) FROM t WHERE k=1; PRAGMA integrity_check;",
+                ],
+                Some("sqlite3") if option_env!("LINUX_MODE") == Some("sqlite-file") => &[
+                    b"/sqlite3", b"-batch", b"/db",
+                    b"PRAGMA page_size=1024; CREATE TABLE t(k INTEGER PRIMARY KEY,v); INSERT INTO t VALUES(1,17); WITH RECURSIVE n(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM n WHERE x<12) INSERT INTO t SELECT x,zeroblob(700) FROM n; SELECT 'committed='||v FROM t WHERE k=1;",
+                ],
+                Some("sqlite3") => &[
+                    b"/sqlite3", b"-batch", b":memory:",
+                    b"CREATE TABLE t(x); INSERT INTO t VALUES(6),(7); BEGIN; INSERT INTO t VALUES(100); ROLLBACK; SELECT min(x)*max(x) FROM t;",
+                ],
+                Some("node") => &[
+                    b"/node",
+                    if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
+                        b"--allow-natives-syntax"
+                    } else {
+                        b"--no-concurrent-recompilation"
+                    },
+                    b"--v8-pool-size=1",
+                    b"--max-old-space-size=12",
+                    b"-e",
+                    if option_env!("LINUX_DIAGNOSTIC") == Some("1") && option_env!("LINUX_MODE") == Some("jit-bench") {
+                        include_bytes!("../node/jit-bench.js")
+                    } else if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
+                        concat!(
+                            include_str!("../node/jit-check.js"),
+                            "\n",
+                            include_str!("../node/http.js")
+                        )
+                        .as_bytes()
+                    } else {
+                        include_bytes!("../node/http.js")
+                    },
+                ],
+                Some("python") => match option_env!("LINUX_MODE") {
+                    Some("socket") => &[
+                        b"/python",
+                        b"-I",
+                        b"-S",
+                        b"-c",
+                        include_bytes!("../python/socket_http.py"),
+                    ],
+                    Some("file") => &[
+                        b"/python",
+                        b"-I",
+                        b"-S",
+                        b"-c",
+                        include_bytes!("../python/single-http.py"),
+                        env!("LINUX_BIND").as_bytes(),
+                    ],
+                    Some("threaded") => &[
+                        b"/python",
+                        b"-m",
+                        b"http.server",
+                        b"8080",
+                        b"--bind",
+                        env!("LINUX_BIND").as_bytes(),
+                        b"--directory",
+                        b"/www",
+                    ],
+                    _ => &[b"/python", b"-I", b"-S", b"-c", b"print(6 * 7)"],
+                },
+                _ => &[env!("LINUX_EXECUTABLE").as_bytes()],
+            }
+    };
+
+    let env: Option<&[u8]> = match (option_env!("LINUX_EXECUTABLE"), option_env!("LINUX_MODE")) {
+        (Some("node"), _) => Some(b"PKG_EXECPATH=PKG_INVOKE_NODEJS"),
+        (_, Some("threaded")) if include_bytes!(env!("PYTHON_ZIP")).is_empty() => {
+            Some(b"GLIBC_TUNABLES=glibc.malloc.arena_max=1")
+        }
+        (_, Some("threaded")) => Some(b"PYTHONHOME=/"),
+        _ => None,
+    };
+    let mut cursor = 0usize;
+    let mut copy = |arg: &[u8]| {
+        let start = cursor;
+        let end = start.checked_add(arg.len())?;
+        strings.get_mut(start..end)?.copy_from_slice(arg);
+        *strings.get_mut(end)? = 0;
+        cursor = end + 1;
+        stack_base
+            .checked_add(512)?
+            .checked_add(start)
+            .map(|p| p as u64)
+    };
+    let mut layout = [0; super::stack::BOOT_WORDS];
+    layout[..5].copy_from_slice(&boot[..5]);
+    layout[6] = args.len() as u64;
+    for (i, arg) in args.iter().enumerate() {
+        *layout.get_mut(7 + i)? = copy(arg)?;
+    }
+    if let Some(env) = env {
+        layout[5] = copy(env)?;
+    }
+    super::stack::initialize(header, &layout)
+}

@@ -2,8 +2,10 @@
 ENTRY(shim_start)
 SECTIONS {
     . = 0x80000;
-    .shim : { KEEP(*(.text.entry)) *(.text .text.*) *(.rodata .rodata.*) *(.got .got.*) }
+    .shim : { KEEP(*(.text.entry)) *(.text .text.*) }
     ASSERT(SIZEOF(.shim) <= 4096, "shim exceeds shared code page")
-    .pad 0x80fff : { BYTE(0) }
+    .constants 0x82000 : { *(.rodata .rodata.*) *(.data.rel.ro*) *(.got .got.*) }
+    ASSERT(SIZEOF(.constants) < 12288, "shim constants exceed mapping")
+    .pad 0x84fff : { BYTE(0) }
     /DISCARD/ : { *(.comment*) *(.eh_frame*) }
 }

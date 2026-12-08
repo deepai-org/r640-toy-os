@@ -8,6 +8,7 @@ shim_start:
     leaq -4096(%rsp), %rax
     pushq %rsi
     pushq %rdi
+    leaq 512(%rsi), %rdx
     movq %rsi, %rdi
     movq %rax, %rsi
     call initial_stack

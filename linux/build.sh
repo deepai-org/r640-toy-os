@@ -7,9 +7,12 @@ target=x86_64-unknown-linux-musl
 lib=$(rustc --print target-libdir --target "$target")/self-contained
 host=$(rustc -vV | sed -n 's/^host: //p')
 ld=$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld
-rustc linux/httpd.rs --edition 2021 --target "$target" --crate-type staticlib -C panic=abort -C opt-level=z -C lto=fat -C relocation-model=static -o "$out/libhttp.a"
-"$ld" -flavor gnu -static --gc-sections -z separate-code --image-base=0x100000 -s -o "$out/httpd" "$lib/crt1.o" "$out/libhttp.a" "$lib/libc.a"
-readelf -lW "$out/httpd"
+if [ "${2:-}" != shim ]; then
+    rustc linux/httpd.rs --edition 2021 --target "$target" --crate-type staticlib -C panic=abort -C opt-level=z -C lto=fat -C relocation-model=static -o "$out/libhttp.a"
+    "$ld" -flavor gnu -static --gc-sections -z separate-code --image-base=0x100000 -s -o "$out/httpd" "$lib/crt1.o" "$out/libhttp.a" "$lib/libc.a"
+    readelf -lW "$out/httpd"
+    exit 0
+fi
 rustc linux/shim/main.rs --target x86_64-unknown-none --edition 2021 --crate-type lib --emit=obj -C opt-level=s -C relocation-model=static -C panic=abort -o "$out/shim.o"
 "$ld" -flavor gnu -m elf_x86_64 --oformat=binary --gc-sections -T linux/shim/layout.ld -o "$out/shim.bin" "$out/shim.o" "$lib/libc.a"
-test "$(wc -c < "$out/shim.bin")" -eq 4096
+test "$(wc -c < "$out/shim.bin")" -eq 20480

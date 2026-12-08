@@ -24,6 +24,10 @@ impl OwnedPage {
     pub fn shim_code() -> EptLeaf {
         Self(super::SHIM.0.as_ptr() as u64).leaf(Perms::Execute)
     }
+    pub fn shim_data(index: usize) -> Option<EptLeaf> {
+        let page = super::SHIM.0.chunks_exact(PAGE).nth(index)?;
+        (index >= 2).then(|| Self(page.as_ptr() as u64).leaf(Perms::Read))
+    }
     pub fn mailbox(role: Role, direction: Direction, slot: usize) -> Option<EptLeaf> {
         if role.linux_abi() || slot >= direction.pages() {
             return None;

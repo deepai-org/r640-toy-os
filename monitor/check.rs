@@ -2,7 +2,9 @@
 #[allow(dead_code)] // The host tests supply safe byte slices in place of firmware.
 mod acpi;
 #[path = "../linux/shim/stack.rs"]
-mod shim_stack;
+mod stack;
+#[path = "../linux/shim/launch.rs"]
+mod launch;
 mod capability;
 mod manager_abi;
 mod allocation;
@@ -129,9 +131,11 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         };
         if role.linux_abi() {
             let boot = std::array::from_fn(|n| entry(memory::SHIM_STACK_TOP - PAGE + 8 * n));
-            let mut words = [0; shim_stack::STACK_WORDS];
-            shim_stack::initialize(&mut words, &boot).expect("guest initial stack");
+            let mut words = [0; stack::STACK_WORDS];
             let sp = RAM[i].start(role).1 as usize;
+            let mut strings = [0; 7680];
+            launch::prepare(&boot, sp, &mut strings, &mut words).expect("guest initial stack");
+            assert!(RAM[i].write(sp + 512, &strings));
             for (n, value) in words.into_iter().enumerate() {
                 assert!(RAM[i].write(sp + 8 * n, &value.to_le_bytes()));
             }
