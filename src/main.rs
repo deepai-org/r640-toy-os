@@ -3,8 +3,9 @@
 #![deny(unsafe_op_in_unsafe_fn, static_mut_refs)]
 
 mod cpu;
-mod net;
-mod nic;
+mod display;
+#[path = "../monitor/mod.rs"]
+mod monitor;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -57,6 +58,14 @@ static mut MAP: MemoryMap = MemoryMap {
 pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable) -> Status {
     // SAFETY: UEFI supplies a live system and boot-services table to this entry point.
     let boot = unsafe { &*(*system).boot_services };
+    unsafe {
+        display::capture(boot);
+    }
+    display::report(0x00000001);
+    if unsafe { monitor::platform::discover(&*system) }.is_none() {
+        display::report(0xdead0001);
+        return Status::UNSUPPORTED;
+    }
     let mut image = null_mut();
     // SAFETY: use our firmware image handle and a writable protocol out-pointer.
     let status = unsafe { (boot.handle_protocol)(handle, &LoadedImageProtocol::GUID, &mut image) };

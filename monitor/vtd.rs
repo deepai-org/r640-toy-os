@@ -1,0 +1,166 @@
+// VT-d legacy root/context mode, four-level second-level translation. Configure
+// exactly the DRHD covering the NIC. Unmapped pages and interrupt entries fault.
+use super::memory::{Ram, Table, DMA, PAGE};
+use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{fence, AtomicU32, Ordering};
+
+struct Registers(usize);
+impl Registers {
+    fn r32(&self, o: usize) -> u32 {
+        unsafe { read_volatile((self.0 + o) as *const u32) }
+    }
+    fn r64(&self, o: usize) -> u64 {
+        unsafe { read_volatile((self.0 + o) as *const u64) }
+    }
+    fn w32(&self, o: usize, v: u32) {
+        unsafe { write_volatile((self.0 + o) as *mut u32, v) }
+    }
+    fn w64(&self, o: usize, v: u64) {
+        unsafe { write_volatile((self.0 + o) as *mut u64, v) }
+    }
+    fn wait(&self, bit: u32, set: bool) -> Option<()> {
+        for _ in 0..1_000_000 {
+            if (self.r32(0x1c) & bit != 0) == set {
+                return Some(());
+            }
+            core::hint::spin_loop();
+        }
+        None
+    }
+    fn cmd(&self, value: u32, bit: u32) -> Option<()> {
+        self.w32(0x18, value);
+        self.wait(bit, true)
+    }
+}
+pub struct Domain {
+    root: Table,
+    context: Table,
+    l4: Table,
+    l3: Table,
+    l2: Table,
+    l1: Table,
+    irq: Table,
+    queue: Table,
+    complete: AtomicU32,
+}
+impl Domain {
+    pub const fn new() -> Self {
+        Self {
+            root: Table::empty(),
+            context: Table::empty(),
+            l4: Table::empty(),
+            l3: Table::empty(),
+            l2: Table::empty(),
+            l1: Table::empty(),
+            irq: Table::empty(),
+            queue: Table::empty(),
+            complete: AtomicU32::new(0),
+        }
+    }
+    fn map_nic(&mut self, bdf: u16, ram: &Ram, size: usize, cap: u64) {
+        self.root.0[usize::from(bdf >> 8) * 2] = self.context.addr() | 1;
+        let slot = usize::from(bdf & 255) * 2;
+        self.context.0[slot] = self.l4.addr() | 1;
+        self.context.0[slot + 1] = (1 << 8) | 2; // domain 1, 48-bit AGAW
+        self.l4.0[0] = self.l3.addr() | 3;
+        self.l3.0[0] = self.l2.addr() | 3;
+        self.l2.0[0] = self.l1.addr() | 3;
+        for addr in (DMA..DMA + size).step_by(PAGE) {
+            let page = (addr - DMA) / PAGE;
+            // Descriptor rings are bidirectional. TX payloads are read-only.
+            // Some VT-d units require read permission for zero-length RX reads.
+            let permissions = match page {
+                0 => 3,
+                1..=8 if cap & (1 << 22) != 0 => 2,
+                1..=8 => 3,
+                _ => 1,
+            };
+            self.l1.0[addr / PAGE] = ram.physical(addr) | permissions;
+        }
+    }
+    pub fn install(&mut self, unit: u64, bdf: u16, ram: &Ram, size: usize) -> Option<()> {
+        let r = Registers(unit as usize);
+        let cap = r.r64(8);
+        let ecap = r.r64(16);
+        const QI: u32 = 1 << 26;
+        const TE: u32 = 1 << 31;
+        const IR: u32 = 1 << 25;
+        if cap & (1 << 10) == 0
+            || ecap & 0xb != 0xb
+            || size == 0
+            || size % PAGE != 0
+            || size != 17 * PAGE
+        {
+            return None;
+        }
+        // Do not replace a live firmware DMA/interrupt domain.
+        if r.r32(0x1c) & (QI | TE | IR) != 0 {
+            return None;
+        }
+        self.map_nic(bdf, ram, size, cap);
+        // Global context-cache, IOTLB and interrupt-entry invalidations, followed
+        // by a write-completion descriptor. No requester has bus mastering yet.
+        self.queue.0[0] = 0x11;
+        self.queue.0[2] = 0x12 | ((cap >> 54) & 1) << 6 | ((cap >> 55) & 1) << 7;
+        self.queue.0[4] = 4;
+        self.queue.0[6] = (1 << 32) | (1 << 5) | 5;
+        self.queue.0[7] = self.complete.as_ptr() as u64;
+        fence(Ordering::SeqCst);
+        if cap & (1 << 4) != 0 {
+            r.w32(0x18, 1 << 27);
+            r.wait(1 << 27, false)?;
+        }
+        r.w64(0x20, self.root.addr());
+        r.cmd(1 << 30, 1 << 30)?;
+        r.w64(0x88, 0);
+        r.w64(0x90, self.queue.addr());
+        r.cmd(QI, QI)?;
+        r.w64(0xb8, self.irq.addr()); // two empty interrupt-remapping entries
+        r.cmd(QI | (1 << 24), 1 << 24)?;
+        r.w64(0x88, 64);
+        for _ in 0..1_000_000 {
+            if self.complete.load(Ordering::Acquire) == 1 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if self.complete.load(Ordering::Acquire) != 1 {
+            return None;
+        }
+        r.cmd(QI | IR, IR)?;
+        r.wait(1 << 23, false)?; // block compatibility-format interrupts
+        r.cmd(QI | IR | TE, TE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_assigned_requester_and_dma_pages_are_present() {
+        static RAM: Ram = Ram::new();
+        let mut domain = Domain::new();
+        let bdf = 0x1900;
+        domain.map_nic(bdf, &RAM, 17 * PAGE, 1 << 22);
+        assert_eq!(domain.root.0.iter().filter(|e| **e != 0).count(), 1);
+        assert_eq!(domain.root.0[2 * 0x19], domain.context.addr() | 1);
+        assert!(domain.context.0[2..].iter().all(|e| *e == 0));
+        for (i, entry) in domain.l1.0.iter().copied().enumerate() {
+            let perms = match (i * PAGE).checked_sub(DMA).map(|off| off / PAGE) {
+                Some(0) => 3,
+                Some(1..=8) => 2,
+                Some(9..=16) => 1,
+                _ => 0,
+            };
+            assert_eq!(
+                entry,
+                if perms == 0 {
+                    0
+                } else {
+                    RAM.physical(i * PAGE) | perms
+                }
+            );
+        }
+        assert!(domain.irq.0.iter().all(|entry| *entry == 0));
+    }
+}

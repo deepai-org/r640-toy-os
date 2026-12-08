@@ -29,7 +29,13 @@ static mut STACK: Stack = Stack {
     _bytes: [0; 32 * 1024],
 };
 // Null, readable kernel code, writable kernel data.
-static GDT: [u64; 3] = [0, 0x00af9b000000ffff, 0x00cf93000000ffff];
+pub(crate) static GDT: [AtomicU64; 5] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0x00af9b000000ffff),
+    AtomicU64::new(0x00cf93000000ffff),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 // SAFETY: caller must have exited boot services with a valid identity-mapped root.
 pub unsafe fn enter(root: *const u64) -> ! {
     // LGDT copies this operand before changing CR3; only GDT itself must persist.
@@ -71,5 +77,5 @@ extern "win64" fn kernel() -> ! {
     unsafe {
         asm!("lidt [{}]", in(reg) &register, options(readonly,nostack,preserves_flags));
     }
-    crate::nic::run()
+    crate::monitor::run()
 }

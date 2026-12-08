@@ -1,99 +1,101 @@
 # R640 toy OS
 
-A diskless x86-64 kernel in freestanding Rust, tested on a Dell PowerEdge R640. It answers
-ARP, IPv4 ICMP echo, and UDP port 6400. The original firmware-hosted
-version is available at tag `v0.1.0`.
+A freestanding Rust hypervisor for a diskless Dell PowerEdge R640. UEFI PXE
+loads one executable containing the monitor and three independently linked
+x86-64 guests. After exiting boot services, the monitor takes control of the
+boot CPU, enters Intel VMX root mode, and starts all three guests in VMX
+non-root mode. One physical core schedules them round-robin using VM exits
+and the VMX preemption timer.
 
-UEFI downloads the executable and starts its loader. The loader gets the
-memory map, calls `ExitBootServices`, and enters the kernel only on success.
-The kernel installs its own stack, GDT, page tables and IDT, discovers the
-NIC through PCI configuration space, resets it, and programs its RX/TX DMA
-rings. All executable code, tables and packet buffers belong to this image.
-There is no initrd, OS filesystem, firmware network protocol, UEFI runtime
-call or other resident software dependency after handoff. The platform still
-initializes the processor and RAM and assigns the PCI BAR before boot.
+| VM | Responsibility | Authority |
+|---|---|---|
+| Application | Decide how to answer UDP port 6400 | Runs at CPL3. Receives an opaque request ID, payload length, and four-byte prefix. Returns the ID and four replacement bytes. |
+| Kernel | Ethernet, ARP, IPv4, ICMP, and UDP | Exchanges Ethernet frames with the driver and application messages with the app. Keeps addresses and the payload suffix private. |
+| NIC driver | Reset and poll the I350, manage DMA descriptors and packet buffers | Access to four register pages in the assigned NIC's BAR and one kernel endpoint. |
 
-## Follow one boot and one packet
+The monitor owns PCI configuration, VMCS state, EPT, VT-d, scheduling and
+four single-message mailboxes. Guest code uses an intercepted CPUID leaf to
+send, receive, or stop. The monitor derives the caller from the active vCPU,
+looks up its local endpoint, validates the message size, and copies through a
+fixed page private to that guest. There is no shared guest RAM or app-to-driver
+endpoint. Full mailboxes drop new messages. The kernel retains one UDP reply
+in progress.
 
-| Read in this order | What to look for |
-|---|---|
-| [main.rs](src/main.rs) · `efi_main` | An identity map gives each mapped virtual address the same physical address. The loader builds the map while firmware services are available. A successful `ExitBootServices` is the last firmware call. |
-| [entry.S](entry.S) · `enter_kernel` | The CPU moves to the kernel stack, reloads its segment descriptors, switches address spaces with CR3, and calls the Rust kernel. The stack, page tables and segment descriptors are Rust statics. |
-| [cpu.rs](src/cpu.rs) · `kernel` | Installs the interrupt descriptor table. Maskable interrupts stay off; the main loop checks the NIC directly. |
-| [nic.rs](src/nic.rs) · `run` | Finds the Intel controller, resets it, and gives it two circular lists of descriptors. Each descriptor points to a packet buffer that the device can read or write directly (DMA). |
-| [net.rs](src/net.rs) · `reply` | Reads the Ethernet type to distinguish ARP from IPv4. Inside IPv4, the protocol selects ICMP or UDP. The function edits the received frame in place and returns its reply length, or `None` to discard it. |
+## Isolation
 
-For example, follow a UDP `ping` through the loop in `src/nic.rs`. The NIC fills
-a receive buffer and marks its descriptor done. The driver copies the frame
-into a CPU-owned scratch buffer before `reply` changes the
-payload to `pong`, addresses the reply to the sender, and updates the IPv4
-checksum. If a transmit slot is free, the driver copies the reply into that
-slot and advances the transmit tail to notify the NIC. It then returns the
-receive slot to the NIC, ready for the next frame.
+Each guest has its own EPT root. Code pages are read/execute, mutable pages
+are read/write, and all other guest addresses are unmapped. The monitor
+intercepts port I/O, MSRs, exceptions and unrecognized guest calls. An
+unexpected guest exit retires that VM. Retiring the driver also disables PCI
+bus mastering. The boot framebuffer reports the stopped role and exit reason.
 
-## Unsafe Rust inventory
+The monitor locates the I350's DMA remapping hardware through ACPI DMAR.
+It installs one requester context and an empty interrupt-remapping table before
+enabling bus mastering. DMA reaches one descriptor page, eight receive pages and eight transmit
+pages in the driver VM. Transmit buffers are
+read-only to the device. Receive buffers are write-only on units supporting
+zero-length reads on write-only pages. The device has no mapping for guest
+code, IPC pages, application/kernel RAM or monitor memory.
 
-| Source | Operations requiring an unsafe block |
-|---|---|
-| [Loader](src/main.rs) | Dereference the firmware tables, call `handle_protocol`, dereference the loaded-image interface, disable the watchdog, retrieve the memory map, exit boot services, enter the kernel. |
-| [CPU](src/cpu.rs) | Call the assembly halt routine, call the assembly stack and page-table handoff, load the interrupt descriptor table with `lidt`. |
-| [NIC](src/nic.rs) | Read PCI configuration space, write the PCI command register, read the timestamp counter during reset, read and write memory-mapped registers. |
+This is experimental systems software. The firmware, CPU, monitor and NIC
+hardware are trusted. The monitor claims the NIC's remapping unit. Other devices retain their
+firmware configuration. Cache/timing side channels
+and denial of network service by the NIC's owner are outside the design.
 
-The two unsafe functions are the firmware entry point and the CPU handoff.
-Two mutable statics provide the firmware memory-map buffer and kernel stack.
-The crate requires explicit blocks for unsafe operations even inside unsafe
-functions. The packet parser forbids unsafe Rust.
+## Build and boot
 
-Descriptors and DMA packet buffers use atomic integers. Correctness still
-requires coherent identity DMA, a single controlling CPU, and observing the
-device's completion and ownership rules. A 2 KiB stack buffer and one extra
-receive-side copy keep device memory out of the parser's mutable slices.
-
-## Build and test
-
-Build the default QEMU image in Docker. Cargo targets `x86_64-unknown-uefi` with `#![no_std]`, no allocator, and locked dependencies. The loader uses `uefi-raw` for the firmware ABI. The assembly handoff remains in `entry.S`.
-
-    docker buildx build --output type=local,dest=out .
-
-On a Linux host with Python 3, QEMU x86 (with the igb device), and OVMF:
-
-    python3 smoke.py out/toy.efi
-
-The VM boots via a virtio PXE adapter. The test sends ARP and a fresh UDP
-challenge over a **separate** Intel 82576 adapter. Only the native driver
-can answer on that link.
-
-## Physical machine
-
-Use the first port of a supported Intel I350 copper NIC (8086:1521).
-The driver uses PCI segment zero, function zero, a 32-bit MMIO aperture
-and identity DMA. It runs one core, polls one queue and uses untagged
-Ethernet. It does not configure an IOMMU or negotiate DHCP.
-
-Choose an unused IPv4 address reserved for that MAC on the test LAN. Build
-it into the image as a 32-bit number in network order. For example, for
-192.0.2.10:
+Choose an unused IPv4 address reserved for the NIC MAC. This example uses 192.0.2.10.
 
     docker buildx build --build-arg TOY_IPV4=0xc000020a --output type=local,dest=out .
 
-Direct UEFI IPv4 PXE can load `out/toy.efi` with Secure Boot disabled or
-a suitable trusted signature. Select it for the test port only and restore
-the normal PXE selection after download. The running kernel stays active
-until reset. The default build uses 10.0.2.15 for the isolated emulator.
+Docker cross-compiles the guests, tests their actual ELF layouts and channel
+permissions, then builds the monitor. The only output is `out/toy.efi`.
+The default address is 10.0.2.15. Select the EFI image for **only the test
+machine's PXE MAC**. Once the transfer completes, restore the normal PXE selection. The
+system stays in RAM until reset.
 
-## Verify from another machine
+The current target is Intel x86-64 with firmware-enabled VMX outside SMX,
+EPT, the VMX preemption timer, a supported legacy-mode VT-d unit with
+interrupt remapping, and an I350 copper NIC (8086:1521, PCI segment zero,
+function zero, BAR below 4 GiB). Firmware must hand off the selected unit
+with its translation engines inactive. The monitor refuses a firmware-reserved
+DMA region on that unit. Use unsigned PXE only where the machine's boot policy
+allows it, or sign the image with a trusted key.
 
-Run `ping SERVER_IP` for ICMP. On UDP 6400, four bytes `ping` return `pong`.
-A longer datagram beginning with `ping` returns `bare` followed by the
-original suffix. The following probe checks that a fresh nonce comes back:
+## Test the running system
 
-    python3 - SERVER_IP <<'PY'
-    import secrets, socket, sys
-    with socket.socket(type=socket.SOCK_DGRAM) as s:
-        s.settimeout(3)
-        s.connect((sys.argv[1], 6400))
-        nonce = secrets.token_bytes(16)
-        s.send(b'ping' + nonce)
-        assert s.recv(64) == b'bare' + nonce
-        print('Bare-metal challenge passed')
-    PY
+Run the probe from a machine on the same Ethernet LAN.
+
+    python3 smoke.py SERVER_IP
+
+The probe checks ICMP, UDP `ping` → `pong`, fresh `ping` + nonce →
+`bare` + the same nonce, and rejection of an unsupported prefix. The largest
+probe needs an unfragmented 1,432-byte IPv4 packet. The kernel drops fragments.
+
+Build the diagnostic image to exercise application failure containment.
+
+    docker buildx build --build-arg APP_FAULT_TEST=1 --build-arg TOY_IPV4=0xc000020a --output type=local,dest=fault .
+    python3 smoke.py SERVER_IP --fault-test
+
+The diagnostic sends a privileged instruction from the CPL3 guest, after first
+checking normal service. UDP then stops and ICMP must continue. Boot the
+normal image to restore the application. The normal image excludes the trigger.
+
+## Source and extension
+
+- [Monitor entry and guest scheduling](monitor/mod.rs), [VMX controls](monitor/vmx.rs) and [register switch](monitor/switch.S).
+- [EPT and ELF loader](monitor/memory.rs), [firmware/PCI discovery](monitor/platform.rs) and [VT-d domain](monitor/vtd.rs).
+- [Monitor channel policy](monitor/channel.rs), [guest call ABI](monitor/abi.rs) and [guest transport](guest/link.rs).
+- [Application](guest/app.rs), [kernel service](guest/kernel.rs), [packet processing](guest/net.rs) and [I350 driver](guest/nic.rs).
+
+For another driver, add a separately linked guest and vCPU, its own RAM/EPT,
+a kernel-to-driver protocol with explicit sizes, and only the device mappings
+that role needs. A DMA-capable device needs its own requester domain with
+explicit buffer permissions. Keep PCI configuration and the remapping tables
+in the monitor. The current device assignment is static at boot.
+
+Unsafe Rust is concentrated in firmware handoff, descriptor tables, privileged
+instructions, ACPI reads, framebuffer and device register access, and the
+guest-call boundary. The application, kernel packet parser and kernel service
+forbid unsafe Rust. The older single-kernel design remains available at
+commit `f178b18`.

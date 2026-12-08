@@ -52,7 +52,7 @@ fn arp(p: &mut [u8], mac: &[u8; 6]) -> Option<usize> {
     p[14..18].copy_from_slice(&ADDRESS);
     Some(28)
 }
-fn ip_reply(p: &mut [u8]) -> Option<usize> {
+fn ip_reply(p: &mut [u8], udp: &mut bool) -> Option<usize> {
     // Require a plain 20-byte IPv4 header and a complete, unfragmented packet.
     if p.len() < 28
         || p[0] != 0x45
@@ -79,18 +79,10 @@ fn ip_reply(p: &mut [u8]) -> Option<usize> {
             put(payload, 2, sum);
         }
         17 => {
-            if word(payload, 2) != TOY_PORT
-                || word(payload, 4) as usize != payload.len()
-                || payload.get(8..12)? != b"ping"
-            {
+            if word(payload, 2) != TOY_PORT || word(payload, 4) as usize != payload.len() {
                 return None;
             }
-            let response = if payload.len() == 12 {
-                b"pong"
-            } else {
-                b"bare"
-            };
-            payload[8..12].copy_from_slice(response);
+            *udp = true;
             payload.copy_within(0..2, 2);
             put(payload, 0, TOY_PORT);
             put(payload, 6, 0);
@@ -105,13 +97,13 @@ fn ip_reply(p: &mut [u8]) -> Option<usize> {
     put(p, 10, sum);
     Some(len)
 }
-pub fn reply(frame: &mut [u8], mac: &[u8; 6]) -> Option<usize> {
+pub fn reply(frame: &mut [u8], mac: &[u8; 6], udp: &mut bool) -> Option<usize> {
     if frame.len() < ETH_HEADER {
         return None;
     }
     let len = match word(frame, 12) {
         0x0806 => arp(&mut frame[ETH_HEADER..], mac)?,
-        0x0800 => ip_reply(&mut frame[ETH_HEADER..])?,
+        0x0800 => ip_reply(&mut frame[ETH_HEADER..], udp)?,
         _ => return None,
     };
     frame.copy_within(6..12, 0);
