@@ -1,104 +1,151 @@
-// The monitor owns the mailboxes. A VM cannot map a queue or name an arbitrary
-// destination. Each send/receive copies between a private page and one slot.
-use super::abi::MAX_FRAME;
+// Each direction has a dedicated 4 KiB page. Its sender writes the payload,
+// publication counter and acknowledgment for the reverse direction.
 use core::sync::atomic::{
-    AtomicU8, AtomicUsize,
+    AtomicU32, AtomicU8,
     Ordering::{Acquire, Relaxed, Release},
 };
 
+pub const BASE: usize = 0x160000;
+pub const MAX_FRAME: usize = 2054;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     App,
     Kernel,
     Nic,
 }
-
-#[repr(align(64))]
-struct Slot {
-    bytes: [AtomicU8; MAX_FRAME],
-    used: AtomicUsize,
-}
-impl Slot {
-    const EMPTY: Self = Self {
-        bytes: [const { AtomicU8::new(0) }; MAX_FRAME],
-        used: AtomicUsize::new(0),
-    };
-}
-
 #[derive(Clone, Copy)]
-enum Route {
-    RxFrame,
-    TxFrame,
+pub enum Direction {
+    Rx,
+    Tx,
     Request,
     Response,
 }
-impl Route {
-    fn sender(role: Role, endpoint: u32) -> Option<Self> {
-        match (role, endpoint) {
-            (Role::Nic, 0) => Some(Self::RxFrame),
-            (Role::Kernel, 0) => Some(Self::TxFrame),
-            (Role::Kernel, 1) => Some(Self::Request),
-            (Role::App, 0) => Some(Self::Response),
-            _ => None,
+impl Direction {
+    pub const ALL: [Self; 4] = [Self::Rx, Self::Tx, Self::Request, Self::Response];
+    pub const fn address(self) -> usize {
+        BASE + self as usize * 4096
+    }
+    pub const fn owner(self) -> Role {
+        match self {
+            Self::Rx => Role::Nic,
+            Self::Tx | Self::Request => Role::Kernel,
+            Self::Response => Role::App,
         }
     }
-    fn receiver(role: Role, endpoint: u32) -> Option<Self> {
-        match (role, endpoint) {
-            (Role::Nic, 0) => Some(Self::TxFrame),
-            (Role::Kernel, 0) => Some(Self::RxFrame),
-            (Role::Kernel, 1) => Some(Self::Response),
-            (Role::App, 0) => Some(Self::Request),
-            _ => None,
+    pub const fn reverse(self) -> Self {
+        match self {
+            Self::Rx => Self::Tx,
+            Self::Tx => Self::Rx,
+            Self::Request => Self::Response,
+            Self::Response => Self::Request,
         }
     }
     fn permits(self, size: usize) -> bool {
         match self {
-            Self::RxFrame => (20..=MAX_FRAME).contains(&size),
-            Self::TxFrame => (14..=2048).contains(&size),
+            Self::Rx => (20..=MAX_FRAME).contains(&size),
+            Self::Tx => (14..=2048).contains(&size),
             Self::Request => size == 14,
             Self::Response => size == 12,
         }
     }
 }
-
-pub struct Channels([Slot; 4]);
-impl Channels {
-    pub const fn new() -> Self {
-        Self([const { Slot::EMPTY }; 4])
+#[repr(C, align(4096))]
+pub struct Page {
+    published: AtomicU32,
+    acknowledged: AtomicU32,
+    length: AtomicU32,
+    payload: [AtomicU8; MAX_FRAME],
+}
+const _: () = assert!(core::mem::size_of::<Page>() == 4096);
+impl Page {
+    pub const fn empty() -> Self {
+        Self {
+            published: AtomicU32::new(0),
+            acknowledged: AtomicU32::new(0),
+            length: AtomicU32::new(0),
+            payload: [const { AtomicU8::new(0) }; MAX_FRAME],
+        }
     }
-    pub fn send(&self, source: Role, endpoint: u32, message: &[u8]) -> bool {
-        let Some(route) = Route::sender(source, endpoint) else {
-            return false;
-        };
-        if !route.permits(message.len()) {
+}
+pub struct Endpoint<'a> {
+    pub outbound: Direction,
+    pub own: &'a Page,
+    pub peer: &'a Page,
+}
+impl Endpoint<'_> {
+    pub fn send(&self, bytes: &[u8]) -> bool {
+        if !self.outbound.permits(bytes.len()) {
             return false;
         }
-        let slot = &self.0[route as usize];
-        if slot.used.load(Acquire) != 0 {
+        let previous = self.own.published.load(Relaxed);
+        if self.peer.acknowledged.load(Acquire) != previous {
+            core::hint::spin_loop();
             return false;
         }
-        for (slot, byte) in slot.bytes.iter().zip(message) {
-            slot.store(*byte, Relaxed);
+        for (slot, b) in self.own.payload.iter().zip(bytes) {
+            slot.store(*b, Relaxed);
         }
-        slot.used.store(message.len(), Release);
+        self.own.length.store(bytes.len() as u32, Relaxed);
+        self.own.published.store(previous.wrapping_add(1), Release);
         true
     }
-    pub fn receive(&self, consumer: Role, endpoint: u32, dest: &mut [u8]) -> usize {
-        let Some(route) = Route::receiver(consumer, endpoint) else {
-            return 0;
-        };
-        let slot = &self.0[route as usize];
-        let size = slot.used.load(Acquire);
-        if size == 0 {
-            return 0;
+    pub fn receive(&self, dst: &mut [u8]) -> Option<usize> {
+        let seen = self.own.acknowledged.load(Relaxed);
+        let next = self.peer.published.load(Acquire);
+        if next == seen {
+            core::hint::spin_loop();
+            return None;
         }
-        let Some(out) = dest.get_mut(..size) else {
-            return 0;
-        };
-        for (byte, slot) in out.iter_mut().zip(&slot.bytes) {
-            *byte = slot.load(Relaxed);
+        let len = self.peer.length.load(Relaxed) as usize;
+        // The peer controls all its page bytes. Validate once before indexing,
+        // and give the parser a private snapshot, even if the peer misbehaves.
+        let valid = next == seen.wrapping_add(1)
+            && self.outbound.reverse().permits(len)
+            && len <= dst.len();
+        if valid {
+            for (out, slot) in dst[..len].iter_mut().zip(&self.peer.payload) {
+                *out = slot.load(Relaxed);
+            }
         }
-        slot.used.store(0, Release);
-        size
+        self.own.acknowledged.store(next, Release);
+        valid.then_some(len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn receiver_bounds_untrusted_lengths_and_handles_counter_wrap() {
+        let (own, peer) = (Page::empty(), Page::empty());
+        let endpoint = Endpoint {
+            outbound: Direction::Request,
+            own: &own,
+            peer: &peer,
+        };
+        let mut dst = [9; 12];
+        peer.length.store(u32::MAX, Relaxed);
+        peer.published.store(1, Release);
+        assert_eq!(endpoint.receive(&mut dst), None);
+        assert_eq!(dst, [9; 12]);
+        peer.length.store(12, Relaxed);
+        peer.published.store(u32::MAX, Release);
+        assert_eq!(endpoint.receive(&mut dst), None);
+        peer.published.store(0, Release);
+        assert_eq!(endpoint.receive(&mut dst), Some(12));
+        assert_eq!(dst, [0; 12]);
+    }
+    #[test]
+    fn each_direction_enforces_its_wire_size() {
+        for (dir, lo, hi) in [
+            (Direction::Request, 14, 14),
+            (Direction::Response, 12, 12),
+            (Direction::Tx, 14, 2048),
+            (Direction::Rx, 20, 2054),
+        ] {
+            for size in 0..=2055 {
+                assert_eq!(dir.permits(size), (lo..=hi).contains(&size));
+            }
+        }
     }
 }

@@ -1,70 +1,49 @@
 #[cfg(all(role = "app", app_fault_test))]
 use core::arch::asm;
-use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
-
-#[path = "../monitor/abi.rs"]
-mod abi;
-use abi::*;
-
-// The VM monitor copies in and out of this guest-private page. Guest code
-// cannot supply either host pointers or addresses in a sibling.
-#[repr(align(4096))]
-struct Page([AtomicU8; 4096]);
-#[link_section = ".ipc"]
-static TRANSFER: Page = Page([const { AtomicU8::new(0) }; 4096]);
-
-fn request(operation: u32, endpoint: u32, length: usize) -> usize {
-    let argument = ((length as u32) << 1) | endpoint;
-    core::arch::x86_64::__cpuid_count(operation, argument).eax as usize
-}
-
-pub fn stop() -> ! {
-    // An unknown CPUID leaf retires the caller under the monitor ABI.
-    loop {
-        core::arch::x86_64::__cpuid_count(0, 0);
-    }
-}
+#[path = "../monitor/channel.rs"]
+#[allow(dead_code)]
+mod channel;
+use channel::{Direction, Endpoint, Page, MAX_FRAME};
 
 pub struct Link {
-    endpoint: u32,
+    endpoint: Endpoint<'static>,
     scratch: [u8; MAX_FRAME],
 }
 impl Link {
-    pub fn first() -> Self {
+    fn open(outbound: Direction) -> Self {
+        // These fixed addresses map initialized, page-aligned atomic mailboxes
+        // for this role. EPT grants write permission only to our outbound page.
+        let page = |direction: Direction| unsafe { &*(direction.address() as *const Page) };
         Self {
-            endpoint: 0,
+            endpoint: Endpoint {
+                outbound,
+                own: page(outbound),
+                peer: page(outbound.reverse()),
+            },
             scratch: [0; MAX_FRAME],
         }
+    }
+    pub fn first() -> Self {
+        #[cfg(role = "app")]
+        let dir = Direction::Response;
+        #[cfg(role = "kernel")]
+        let dir = Direction::Tx;
+        #[cfg(role = "driver")]
+        let dir = Direction::Rx;
+        Self::open(dir)
     }
     #[cfg(role = "kernel")]
     pub fn second() -> Self {
-        Self {
-            endpoint: 1,
-            scratch: [0; MAX_FRAME],
-        }
+        Self::open(Direction::Request)
     }
     pub fn send(&self, bytes: &[u8]) -> bool {
-        if bytes.len() > MAX_FRAME {
-            return false;
-        }
-        for (slot, byte) in TRANSFER.0.iter().zip(bytes) {
-            slot.store(*byte, Relaxed);
-        }
-        request(SEND, self.endpoint, bytes.len()) != 0
+        self.endpoint.send(bytes)
     }
     pub fn receive(&mut self) -> Option<&[u8]> {
-        let len = request(RECEIVE, self.endpoint, 0);
-        if len == 0 {
-            return None;
-        }
-        let bytes = self.scratch.get_mut(..len)?;
-        for (byte, slot) in bytes.iter_mut().zip(&TRANSFER.0) {
-            *byte = slot.load(Relaxed);
-        }
-        Some(bytes)
+        let size = self.endpoint.receive(&mut self.scratch)?;
+        Some(&self.scratch[..size])
     }
 }
-
 #[cfg(all(role = "app", app_fault_test))]
 pub fn exercise_app_fault() -> ! {
     // Test-only privileged instruction. At CPL3 the monitor intercepts the

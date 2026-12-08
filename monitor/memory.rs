@@ -1,11 +1,11 @@
-// Static per-VM memory and 4 KiB EPT leaves. No guest-physical ranges alias
-// another VM or the monitor. Only the driver's explicit DMA segment is exported.
+// Each guest owns its RAM. Only endpoint pages alias between guest EPTs.
 use super::channel::Role;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 pub const PAGE: usize = 4096;
 pub const ENTRY: usize = 0x10_0000;
-pub const TRANSFER: usize = 0x16_0000;
+use super::channel::{Direction, Page as Mailbox};
+static MAILBOXES: [Mailbox; 4] = [const { Mailbox::empty() }; 4];
 pub const DMA: usize = 0x18_0000;
 pub const STACK_TOP: usize = 0x20_0000;
 pub const GDT: usize = 0x4000;
@@ -26,6 +26,7 @@ impl Ram {
             slot.store(*b, Relaxed);
         }
     }
+    #[cfg(test)]
     pub fn read(&self, addr: usize, dst: &mut [u8]) {
         for (b, slot) in dst.iter_mut().zip(&self.0[addr..]) {
             *b = slot.load(Relaxed);
@@ -85,20 +86,6 @@ impl Ept {
             *slot = ram.physical(page) | WB | perms;
         }
         Some(())
-    }
-    pub fn bench_words(&mut self, role: Role, owners: &[Ram; 3]) {
-        use super::abi::{REPLY_WORD, REQUEST_WORD};
-        if role == Role::Nic {
-            return;
-        }
-        for (address, owner, writer) in
-            [(REQUEST_WORD, 1, Role::Kernel), (REPLY_WORD, 0, Role::App)]
-        {
-            self.ram.0[address / PAGE] = owners[owner].physical(address)
-                | WB
-                | READ
-                | if role == writer { WRITE } else { 0 };
-        }
     }
     pub fn init(
         &mut self,
@@ -195,19 +182,25 @@ impl Ept {
             };
             if addr == DMA && role == Role::Nic && end <= 0x1c0000 && size == 0 && perms == 3 {
                 dma_len = mem;
-            } else if addr == TRANSFER && mem == PAGE && size == 0 && perms == 3 {
-                // Fixed private IPC transfer page.
-            } else if addr < ENTRY || end > TRANSFER {
+            } else if addr < ENTRY || end > super::channel::BASE {
                 return None;
             }
             self.map(ram, addr, end, perms)?;
             ram.write(addr, elf.get(file..file.checked_add(size)?)?);
         }
-        if self.ram.0[ENTRY / PAGE] & EXEC == 0
-            || self.ram.0[TRANSFER / PAGE] & 7 != 3
-            || (role == Role::Nic) != (dma_len > 0)
-        {
+        if self.ram.0[ENTRY / PAGE] & EXEC == 0 || (role == Role::Nic) != (dma_len > 0) {
             return None;
+        }
+        for direction in Direction::ALL {
+            let perms = if role == direction.owner() {
+                READ | WRITE
+            } else if role == direction.reverse().owner() {
+                READ
+            } else {
+                continue;
+            };
+            self.ram.0[direction.address() / PAGE] =
+                (&MAILBOXES[direction as usize] as *const Mailbox as u64) | WB | perms;
         }
         Some(dma_len)
     }

@@ -4,8 +4,7 @@
 
 #[cfg(role = "app")]
 mod app;
-#[cfg(all(ipc_bench, any(role = "app", role = "kernel")))]
-mod bench;
+
 #[cfg(role = "kernel")]
 mod kernel;
 mod link;
@@ -33,5 +32,6 @@ extern "C" fn guest_start() -> ! {
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
-    link::stop()
+    // A guest panic raises #UD; the exception exit retires only this vCPU.
+    unsafe { core::arch::asm!("ud2", options(noreturn, nostack)) }
 }

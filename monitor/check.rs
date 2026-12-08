@@ -1,48 +1,11 @@
-#[allow(dead_code)]
-mod abi;
-#[allow(dead_code)]
 mod acpi;
+#[allow(dead_code)]
 mod channel;
-#[test]
-fn only_the_intended_peer_receives_each_message() {
-    use channel::{Channels, Role::*};
-    for (sender, endpoint, receiver, peer_endpoint, len) in [
-        (Nic, 0, Kernel, 0, 80),
-        (Kernel, 0, Nic, 0, 60),
-        (Kernel, 1, App, 0, 14),
-        (App, 0, Kernel, 1, 12),
-    ] {
-        let channels = Channels::new();
-        assert!(channels.send(sender, endpoint, &[0xb5; 80][..len]));
-        assert!(!channels.send(sender, endpoint, &[0; 80][..len]));
-        let mut buffer = [0; 80];
-        for role in [App, Nic, Kernel] {
-            for ep in 0..3 {
-                if role != receiver || ep != peer_endpoint {
-                    assert_eq!(channels.receive(role, ep, &mut buffer), 0);
-                }
-            }
-        }
-        assert_eq!(channels.receive(receiver, peer_endpoint, &mut buffer), len);
-        assert_eq!(&buffer[..len], &[0xb5; 80][..len]);
-        assert_eq!(channels.receive(receiver, peer_endpoint, &mut buffer), 0);
-    }
-}
-#[test]
-fn unprivileged_endpoint_cannot_send_ethernet_or_choose_other_peer() {
-    let c = channel::Channels::new();
-    for ep in [0, 1, 2, u32::MAX] {
-        assert!(!c.send(channel::Role::App, ep, &[0; 60]));
-    }
-    assert!(!c.send(channel::Role::App, 1, &[0; 12]));
-    assert!(!c.send(channel::Role::Nic, 1, &[0; 14]));
-}
-
 #[allow(dead_code)]
 mod memory;
 #[allow(dead_code)]
 mod vtd;
-use memory::{Ept, Ram, DMA, ENTRY, MMIO, PAGE, STACK_TOP, TRANSFER};
+use memory::{Ept, Ram, DMA, ENTRY, MMIO, PAGE, STACK_TOP};
 
 #[test]
 fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
@@ -69,12 +32,13 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         ];
         let bar = (role == channel::Role::Nic).then_some(&bars);
         let dma = ept.init(&RAM[i], role, images[i], bar).unwrap();
-        for address in [abi::REQUEST_WORD, abi::REPLY_WORD] {
-            assert_eq!(ept.permissions(address), 0);
+        for (dir, perms) in
+            channel::Direction::ALL
+                .into_iter()
+                .zip([[0, 1, 3], [0, 3, 1], [1, 3, 0], [3, 1, 0]])
+        {
+            assert_eq!(ept.permissions(dir.address()), perms[i]);
         }
-        ept.bench_words(role, &RAM);
-        assert_eq!(ept.permissions(abi::REQUEST_WORD), [1, 3, 0][i]);
-        assert_eq!(ept.permissions(abi::REPLY_WORD), [3, 1, 0][i]);
         let entry = |address| {
             let mut bytes = [0; 8];
             RAM[i].read(address, &mut bytes);
@@ -94,7 +58,6 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             );
         }
         assert_eq!(ept.permissions(ENTRY), 5);
-        assert_eq!(ept.permissions(TRANSFER), 3);
         assert_eq!(ept.permissions(STACK_TOP - PAGE), 3);
         assert_eq!(ept.permissions(0), 0);
         for addr in (0..STACK_TOP).step_by(PAGE) {
@@ -119,22 +82,33 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
 
 #[test]
 fn concurrent_mailbox_preserves_sequence_and_payload() {
-    use channel::{Channels, Role};
-    let channels = Channels::new();
+    use channel::{Direction, Endpoint, Page};
+    let (app, kernel) = (Page::empty(), Page::empty());
+    let tx = Endpoint {
+        outbound: Direction::Response,
+        own: &app,
+        peer: &kernel,
+    };
+    let rx = Endpoint {
+        outbound: Direction::Request,
+        own: &kernel,
+        peer: &app,
+    };
+    assert!(!tx.send(&[0; 14]));
+    assert!(tx.send(&[1; 12]));
+    assert!(!tx.send(&[2; 12]));
+    let mut buf = [0; 12];
+    assert_eq!(rx.receive(&mut buf), Some(12));
+    assert_eq!(buf, [1; 12]);
     std::thread::scope(|scope| {
         scope.spawn(|| {
             for seq in 1..=10_000u32 {
-                let message = seq.to_le_bytes().repeat(3);
-                while !channels.send(Role::App, 0, &message) {
-                    std::thread::yield_now();
-                }
+                let bytes = seq.to_le_bytes().repeat(3);
+                while !tx.send(&bytes) {}
             }
         });
-        let mut buf = [0; 12];
         for seq in 1..=10_000u32 {
-            while channels.receive(Role::Kernel, 1, &mut buf) == 0 {
-                std::thread::yield_now();
-            }
+            while rx.receive(&mut buf).is_none() {}
             assert_eq!(buf.as_slice(), seq.to_le_bytes().repeat(3));
         }
     });

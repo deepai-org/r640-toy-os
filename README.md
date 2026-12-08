@@ -4,10 +4,9 @@ A freestanding Rust hypervisor for a diskless Dell PowerEdge R640. UEFI PXE
 loads one executable containing the monitor and three independently linked
 x86-64 guests. After exiting boot services, the monitor takes control of the
 boot CPU, enters Intel VMX root mode, and starts all three guests in VMX
-non-root mode at CPL3. Only the monitor runs at ring 0. By default one core
-schedules the three guests round-robin. Add `--build-arg SMP=1` to give the
-NIC, kernel and app one physical core each on the boot socket. Use
-`--build-arg SMP=cross` to put the application across the socket boundary
+non-root mode at CPL3. Only the monitor runs at ring 0. By default the NIC, kernel and app each run
+on a dedicated physical core on the boot socket. Use `--build-arg SMP=0`
+to time-share one core or `--build-arg SMP=cross` to place the app across a socket boundary
 from the kernel. The monitor selects enabled ACPI processors using CPUID
 topology, excludes SMT siblings, and starts the two secondary cores after
 firmware exit. Each core owns its VMXON region, host stack, GDT, TSS and
@@ -19,13 +18,14 @@ active VMCS. Unsupported placement fails during startup.
 | Kernel | Ethernet, ARP, IPv4, ICMP, and UDP | Exchanges Ethernet frames with the driver and application messages with the app. Keeps addresses and the payload suffix private. |
 | NIC driver | Reset and poll the I350, manage DMA descriptors and packet buffers | Owns the I350 controller, including shared resets. Has read/write access to each present function’s BAR0 and one kernel endpoint. |
 
-The monitor owns PCI configuration, VMCS state, EPT, VT-d, scheduling and
-four single-message mailboxes. Guest code uses intercepted CPUID leaves to
-send or receive. The monitor derives the caller from the active vCPU,
-looks up its local endpoint, validates the message size, and copies through a
-fixed page private to that guest. In the normal image there is no shared guest RAM or app-to-driver
-endpoint. Full mailboxes drop new messages. The kernel retains one UDP reply
-in progress.
+Each peer pair has two 4 KiB shared-memory pages, one written by each guest.
+The NIC and kernel exchange Ethernet frames. The kernel and application exchange
+14-byte requests and 12-byte replies. EPT grants each peer read-only access to
+the other side’s page. Each sender publishes its payload with a release store.
+The receiver uses an acquire load, checks the length, copies into private memory
+and acknowledges on its own page. Polls on empty or full channels execute x86
+`PAUSE`. A full channel rejects a new send until the receiver acknowledges.
+The VMM sets up the mappings at boot. All message transfers run in guest ring 3.
 
 ## Isolation
 
@@ -97,27 +97,12 @@ The diagnostic sends a privileged instruction from the CPL3 guest, after first
 checking normal service. UDP then stops and ICMP must continue. Boot the
 normal image to restore the application. The normal image excludes the trigger.
 
-## IPC benchmark
+## Historical IPC benchmark
 
-Build with `--build-arg IPC_BENCH=1` and one of the three placements above.
-After the image boots, run `python3 bench.py SERVER_IP`. The reported APIC IDs
-come from VM exits on the actual executing processors, in application, kernel,
-NIC order. The UDP client starts batches and retrieves results. Both fenced
-TSC reads are inside the kernel guest on the same processor, so the measurements
-exclude network latency and need no synchronization between socket clocks.
-
-The benchmark compares the regular 14-byte request and 12-byte reply, a
-four-byte register send/receive hypercall, and a four-byte shared-memory
-request/reply with either PAUSE or tight polling. The register and shared
-methods carry the same nonzero sequence number. Copied messages also exercise
-the normal application protocol. Only the benchmark image exposes two dedicated
-shared pages between the kernel and application, one writable by each guest
-and read-only to its peer. Neither page is mapped to the NIC or in its DMA
-domain. The kernel is granted timestamp access only in this image. The caller
-discards 32 warmups and reports min, median, p99 and max for 256 round trips
-per batch. The client rotates method order across six batches per method.
-
-### R640 measurements
+The [benchmark revision](https://github.com/deepai-org/r640-toy-os/tree/7b50991)
+contains the original method comparison, client and reproduction instructions.
+The shared-word microbenchmark timed a four-byte handshake. The current
+transport also validates and copies variable-size messages.
 
 Measured on a dual-socket Xeon Gold 6148. Each cell gives median / p99
 round-trip latency in TSC ticks, summarized as the median of the six batch
@@ -146,7 +131,7 @@ buffers. [Per-batch results](benchmarks/r640-ipc.csv)
 
 - [Monitor entry and guest scheduling](monitor/mod.rs), [VMX controls](monitor/vmx.rs) and [register switch](monitor/switch.S).
 - [EPT and ELF loader](monitor/memory.rs), [firmware/PCI discovery](monitor/platform.rs) and [VT-d domain](monitor/vtd.rs).
-- [Monitor channel policy](monitor/channel.rs), [guest call ABI](monitor/abi.rs) and [guest transport](guest/link.rs).
+- [Shared-page format and message rules](monitor/channel.rs) and [guest transport](guest/link.rs).
 - [Application](guest/app.rs), [kernel service](guest/kernel.rs), [packet processing](guest/net.rs) and [I350 driver](guest/nic.rs).
 
 For another driver, add a separately linked guest and vCPU, its own RAM/EPT,
@@ -157,6 +142,6 @@ in the monitor. The current device assignment is static at boot.
 
 Unsafe Rust is concentrated in firmware handoff, descriptor tables, privileged
 instructions, ACPI reads, device register access, and the
-guest-call boundary. The application, kernel packet parser and kernel service
+shared-page mapping boundary. The application, kernel packet parser and kernel service
 forbid unsafe Rust. The older single-kernel design remains available at
 commit `f178b18`.

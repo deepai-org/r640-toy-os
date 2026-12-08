@@ -6,8 +6,7 @@ COPY src ./src
 COPY guest ./guest
 COPY monitor ./monitor
 COPY entry.S .
-ARG SMP=0
-ARG IPC_BENCH=0
+ARG SMP=1
 ARG APP_FAULT_TEST=0
 ARG TOY_IPV4=0x0a00020f
 ENV RUSTFLAGS="-C link-arg=/timestamp:0"

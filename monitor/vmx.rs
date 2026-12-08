@@ -213,13 +213,7 @@ impl Cpu {
         const MOV_DR: u32 = 1 << 23;
         const IO: u32 = 1 << 24;
         const SECONDARY: u32 = 1 << 31;
-        let clock = if role == Role::Nic
-            || (role == Role::Kernel && option_env!("IPC_BENCH") == Some("1"))
-        {
-            0
-        } else {
-            RDTSC
-        };
+        let clock = if role == Role::Nic { 0 } else { RDTSC };
         write(
             CPU_CONTROLS,
             control(
@@ -311,11 +305,5 @@ impl Cpu {
         }
         self.launched = true;
         read(EXIT_REASON)
-    }
-    pub fn advance(&self) -> Option<()> {
-        write(
-            GUEST_RIP,
-            read(GUEST_RIP)?.checked_add(read(EXIT_INSTRUCTION_LENGTH)?)?,
-        )
     }
 }

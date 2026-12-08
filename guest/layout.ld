@@ -3,7 +3,6 @@ PHDRS {
     code PT_LOAD FLAGS(5);
     ro PT_LOAD FLAGS(4);
     data PT_LOAD FLAGS(6);
-    transfer PT_LOAD FLAGS(6);
     dma PT_LOAD FLAGS(6);
 }
 SECTIONS {
@@ -14,10 +13,7 @@ SECTIONS {
     . = ALIGN(4096);
     .data : { *(.data .data.* .got .got.*) } :data
     .bss (NOLOAD) : { *(.bss .bss.* COMMON) } :data
-    ASSERT(. <= 0x160000, "guest private image overlaps transfer page")
-    . = 0x160000;
-    .ipc (NOLOAD) : { KEEP(*(.ipc)) } :transfer
-    ASSERT(SIZEOF(.ipc) == 4096, "exactly one guest-private transfer page")
+    ASSERT(. <= 0x160000, "guest private image overlaps IPC mailboxes")
     . = 0x180000;
     .dma (NOLOAD) : { *(.dma.rings)
         . = ALIGN(4096); rx_start = .; *(.dma.rx)
