@@ -230,12 +230,12 @@ fn step(cpu: &mut vmx::Cpu, role: Role, device: Option<&mut nic::Device>) -> Opt
 }
 pub fn ap(index: usize) -> ! {
     let i = [1, 0, 3, 4][index - 1]; // APs run the kernel, UDP app, native HTTP task, and Linux process.
-    let gdt = crate::cpu::GDT_START.map(core::sync::atomic::AtomicU64::new);
-    crate::cpu::load_gdt(&gdt);
+    let gdt = &crate::cpu::AP_GDTS[index - 1];
+    crate::cpu::load_gdt(gdt);
     let mut vmxon = Table::empty();
     let mut tss = vmx::HostTss::new();
     let mut cpu = vmx::Cpu::new();
-    if let Some(hw) = vmx::Hardware::enable(&mut vmxon, &mut tss, &gdt) {
+    if let Some(hw) = vmx::Hardware::enable(&mut vmxon, &mut tss, gdt) {
         if cpu
             .init(
                 &hw,
@@ -248,5 +248,5 @@ pub fn ap(index: usize) -> ! {
             while cpu.alive && step(&mut cpu, ROLES[i], None).is_some() {}
         }
     }
-    crate::cpu::halt(&(&vmxon, &tss, &cpu, &gdt))
+    crate::cpu::halt(&(&vmxon, &tss, &cpu))
 }

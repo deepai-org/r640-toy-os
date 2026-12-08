@@ -2,6 +2,12 @@
 // public methods fix the transaction width and accept every possible bit pattern.
 use core::marker::PhantomData;
 
+// A volatile read must produce a valid value for every device bit pattern.
+trait RegisterWord: Copy {}
+impl RegisterWord for u16 {}
+impl RegisterWord for u32 {}
+impl RegisterWord for u64 {}
+
 pub(crate) struct Mmio {
     // Device handles stay on the acquiring core: neither Send nor Sync.
     core_local: PhantomData<*mut ()>,
@@ -32,14 +38,14 @@ impl Mmio {
         address.is_multiple_of(align_of::<T>()).then_some(address)
     }
 
-    fn read<T: Copy>(&self, off: usize) -> Option<T> {
+    fn read<T: RegisterWord>(&self, off: usize) -> Option<T> {
         let addr = self.address::<T>(off)?;
         // SAFETY: new established the mapping; address checked width and alignment.
         // Only integer accessors below instantiate T.
         Some(unsafe { core::ptr::read_volatile(core::ptr::without_provenance(addr)) })
     }
 
-    fn write<T>(&self, off: usize, value: T) -> Option<()> {
+    fn write<T: RegisterWord>(&self, off: usize, value: T) -> Option<()> {
         let addr = self.address::<T>(off)?;
         // SAFETY: same range, alignment and device contract as read.
         unsafe { core::ptr::write_volatile(core::ptr::without_provenance_mut(addr), value) };

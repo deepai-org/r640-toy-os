@@ -10,7 +10,9 @@ impl<'a> Acpi<'a> {
         let Some(end) = address.checked_add(len as u64) else {
             return false;
         };
-        address != 0
+        self.stride >= 10
+            && len <= isize::MAX as usize
+            && address != 0
             && self.map.chunks_exact(self.stride).any(|d| {
                 // EFI_MEMORY_DESCRIPTOR: type, padding, physical start, virtual
                 // start, page count, attributes. Never read the padding word.
@@ -27,13 +29,6 @@ impl<'a> Acpi<'a> {
                         .and_then(|size| start.checked_add(size))
                         .is_some_and(|limit| end <= limit)
             })
-    }
-    // Only call for immutable firmware table bytes reached from the ACPI root.
-    fn bytes(&self, address: u64, len: usize) -> Option<&'a [u8]> {
-        if !self.contains(address, len) {
-            return None;
-        }
-        Some(unsafe { core::slice::from_raw_parts(address as *const u8, len) })
     }
 }
 fn sum(bytes: &[u8]) -> u8 {
@@ -83,7 +78,14 @@ pub(super) unsafe fn firmware<'a>(
     stride: usize,
 ) -> Option<Root<'a, impl Fn(u64, usize) -> Option<&'a [u8]>>> {
     let acpi = Acpi { map, stride };
-    Root::open(rsdp, move |address, len| acpi.bytes(address, len))
+    Root::open(rsdp, move |address, len| {
+        if !acpi.contains(address, len) {
+            return None;
+        }
+        // SAFETY: the caller guarantees immutable, identity-mapped firmware
+        // tables for this lifetime. The complete range is in an ACPI descriptor.
+        Some(unsafe { core::slice::from_raw_parts(address as *const u8, len) })
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -98,6 +100,13 @@ mod tests {
             map: &words,
             stride: 12,
         };
+        for stride in 0..10 {
+            assert!(!Acpi {
+                map: &words,
+                stride
+            }
+            .contains(0x1000, 36));
+        }
         assert!(acpi.contains(0x1000, 4096));
         assert!(acpi.contains(0x1_0000_4000, 8192));
         assert!(!acpi.contains(0x1fff, 2));

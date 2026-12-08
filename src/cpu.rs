@@ -3,20 +3,20 @@ use core::mem::{size_of, size_of_val};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 global_asm!(include_str!("../entry.S"), options(att_syntax));
-extern "win64" {
+unsafe extern "win64" {
     fn enter_kernel(
         root: *const u64,
         stack_top: *mut u8,
         gdtr: *const TableRegister,
         new_cr4: u64,
     ) -> !;
-    fn fault_halt(keep_live: *const ()) -> !;
+    // The assembly disables interrupts and halts forever. It never dereferences its argument.
+    safe fn fault_halt(keep_live: *const ()) -> !;
     fn ignore_nmi();
 }
 
 pub fn halt<T>(keep_live: &T) -> ! {
-    // SAFETY: every caller runs at ring zero; this assembly routine never returns.
-    unsafe { fault_halt(core::ptr::from_ref(keep_live).cast()) }
+    fault_halt(core::ptr::from_ref(keep_live).cast())
 }
 
 #[repr(C, packed)]
@@ -27,14 +27,18 @@ struct TableRegister {
 const _: () = assert!(size_of::<TableRegister>() == 10);
 
 // Null, readable kernel code, writable kernel data.
-pub(crate) const GDT_START: [u64; 5] = [0, 0x00af9b000000ffff, 0x00cf93000000ffff, 0, 0];
-pub(crate) static GDT: [AtomicU64; 5] = [
-    AtomicU64::new(GDT_START[0]),
-    AtomicU64::new(GDT_START[1]),
-    AtomicU64::new(GDT_START[2]),
-    AtomicU64::new(GDT_START[3]),
-    AtomicU64::new(GDT_START[4]),
-];
+const fn initial_gdt() -> [AtomicU64; 5] {
+    [
+        AtomicU64::new(0),
+        AtomicU64::new(0x00af9b000000ffff),
+        AtomicU64::new(0x00cf93000000ffff),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ]
+}
+pub(crate) static GDT: [AtomicU64; 5] = initial_gdt();
+// GDTR retains a pointer after LGDT returns. Each AP owns a permanent table.
+pub(crate) static AP_GDTS: [[AtomicU64; 5]; 4] = [const { initial_gdt() }; 4];
 // SAFETY: caller must have exited boot services with a valid identity-mapped root and an exclusive, aligned stack.
 pub unsafe fn enter(root: *const u64, top: *mut u8) -> ! {
     // LGDT copies this operand before changing CR3; only GDT itself must persist.
@@ -87,7 +91,7 @@ pub(crate) fn cr4() -> u64 {
     v
 }
 
-pub(crate) fn load_gdt(gdt: &[AtomicU64; 5]) {
+pub(crate) fn load_gdt(gdt: &'static [AtomicU64; 5]) {
     let register = TableRegister {
         limit: (size_of_val(gdt) - 1) as u16,
         base: gdt.as_ptr() as u64,

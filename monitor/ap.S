@@ -2,7 +2,6 @@
 // DS=CS in real mode; ESI keeps the physical base across the long-mode jump.
 .text
 .globl ap_blob
-.globl ap_blob_end
 .code16
 ap_blob:
     cli
@@ -43,4 +42,4 @@ ap_blob:
 .org ap_blob + {gdtr}
 .space {gdt} - {gdtr}
 .quad 0,0x00af9b000000ffff,0x00cf93000000ffff
-ap_blob_end:
+.org ap_blob + {blob_bytes}

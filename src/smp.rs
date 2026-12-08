@@ -15,17 +15,19 @@ const CPU_INDEX: usize = STACK_TOP + 8;
 const RUST_ENTRY: usize = CPU_INDEX + 8;
 const GDT: usize = RUST_ENTRY + 8;
 const GDT_ENTRIES: usize = 3; // null, code, data
+const TRAMPOLINE_BYTES: usize = GDT + GDT_ENTRIES * size_of::<u64>();
 const PAGE: usize = 4096;
+const _: () = assert!(TRAMPOLINE_BYTES <= PAGE);
 // SIPI page followed by a PML4, a PDPT, and a directory with one 2 MiB leaf.
 const STARTUP_PAGES: usize = 4;
 global_asm!(include_str!("../monitor/ap.S"),
     long_mode=const LONG_MODE, gdtr=const GDTR, far_jump=const FAR_JUMP,
     host_cr3=const HOST_CR3, stack_top=const STACK_TOP, cpu_index=const CPU_INDEX,
-    rust_entry=const RUST_ENTRY, gdt=const GDT, page=const PAGE,
+    rust_entry=const RUST_ENTRY, gdt=const GDT, page=const PAGE, blob_bytes=const TRAMPOLINE_BYTES,
     options(att_syntax));
-extern "C" {
-    static ap_blob: u8;
-    static ap_blob_end: u8;
+unsafe extern "C" {
+    // The assembly emits an immutable byte array and enforces its extent with .org.
+    safe static ap_blob: [u8; TRAMPOLINE_BYTES];
 }
 pub fn enabled() -> bool {
     matches!(option_env!("SMP"), Some("1" | "cross"))
@@ -99,22 +101,11 @@ pub fn reserve(boot: &BootServices) -> Option<()> {
     if base == 0 || base % PAGE != 0 || base.checked_add(STARTUP_PAGES * PAGE)? > 1 << 20 {
         return None;
     }
-    let start = &raw const ap_blob;
-    let len = (&raw const ap_blob_end as usize).checked_sub(start as usize)?;
-    if len > PAGE {
-        return None;
-    }
-    // SAFETY: EFI just allocated four writable pages exclusively for the BSP.
-    // The linker labels enclose the immutable trampoline. The borrow ends
-    // here before any secondary processor can execute or walk these pages.
-    let (pages, code) = unsafe {
-        (
-            &mut *(base as *mut [core::mem::MaybeUninit<u8>; STARTUP_PAGES * PAGE]),
-            core::slice::from_raw_parts(start, len),
-        )
-    };
+    // SAFETY: EFI just allocated these four writable pages exclusively for the BSP.
+    // Their initialization finishes before any secondary processor can use them.
+    let pages = unsafe { &mut *(base as *mut [core::mem::MaybeUninit<u8>; STARTUP_PAGES * PAGE]) };
     pages.fill(core::mem::MaybeUninit::new(0));
-    pages[..code.len()].write_copy_of_slice(code);
+    pages[..TRAMPOLINE_BYTES].write_copy_of_slice(&ap_blob);
     let mut put = |offset: usize, value: u64| {
         pages[offset..offset + 8].write_copy_of_slice(&value.to_le_bytes());
     };
