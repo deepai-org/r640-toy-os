@@ -234,6 +234,13 @@ impl Process {
                     .map_or(0, |errno| (-i64::from(errno)) as u64);
                 return Some(true);
             }
+            79 if b < 2 => Some(34), // ERANGE: "/" plus terminator
+            79 if !ram.user_range(a as usize, 2, true) => Some(14),
+            79 => {
+                ram.write(a as usize, b"/\0");
+                gpr[0] = 2;
+                return Some(true);
+            }
             72 if a <= 2 && b == 1 => {
                 gpr[0] = 0;
                 return Some(true);
@@ -363,6 +370,33 @@ impl Process {
                 }
             }
             SETSOCKOPT => Some(92),
+            20 if matches!(a, 1 | 2) => {
+                if c > 16 || !ram.user_range(b as usize, (c as usize) * 16, false) {
+                    Some(14)
+                } else {
+                    let mut err = None;
+                    for i in 0..c as usize {
+                        let mut v = [0; 16];
+                        ram.read(b as usize + i * 16, &mut v);
+                        let ptr = word(&v, 0)? as usize;
+                        let take = (word(&v, 1)? as usize).min(packet.len() - size);
+                        if take == 0 {
+                            continue;
+                        }
+                        if !ram.user_range(ptr, take, false) {
+                            err = Some(14);
+                            break;
+                        }
+                        ram.read(ptr, &mut packet[size..size + take]);
+                        size += take;
+                    }
+                    args = [WRITE, a, 0, (size - HEADER) as u64];
+                    expected = Reply::Write {
+                        capacity: size - HEADER,
+                    };
+                    err
+                }
+            }
             SOCKET | LISTEN | CLOSE => None,
             ACCEPT4 if !matches!(gpr[9], 0 | SOCK_CLOEXEC) => Some(22),
             ACCEPT | ACCEPT4 if b == 0 => {
@@ -569,6 +603,7 @@ mod tests {
                     assert!(process.pending.is_none());
                     match nr {
                         51 | 228 | 257 | 262 => assert!(alive && regs[0] as i64 == -14),
+                        79 => assert!(alive && regs[0] as i64 == -34),
                         54 => assert!(alive && regs[0] as i64 == -92),
                         7 | 9 | 10 | 11 | 72 => assert!(alive && regs[0] as i64 == -22),
                         12 => assert!(alive && regs[0] >= (4 << 20)),

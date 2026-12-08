@@ -222,7 +222,34 @@ fn host_interrupts_are_distinguished_from_guest_faults() {
 mod linux;
 mod socket_abi;
 // Host tests run the production syscall dispatcher without entering VMX.
+mod threads;
 mod vmx {
+    #[derive(Clone)]
+    pub struct Registers {
+        pub gpr: [u64; 15],
+    }
+    impl Registers {
+        pub const fn new() -> Self {
+            Self { gpr: [0; 15] }
+        }
+    }
+    #[derive(Clone, Copy)]
+    pub struct UserState {
+        pub rsp: u64,
+        pub fs: u64,
+    }
+    impl UserState {
+        pub const fn new() -> Self {
+            Self { rsp: 0, fs: 0 }
+        }
+        pub fn restore(&self) -> Option<()> {
+            Some(())
+        }
+    }
+    pub fn user_state() -> Option<UserState> {
+        Some(UserState::new())
+    }
+
     pub fn linux_fs(_: u64) -> Option<()> {
         Some(())
     }
@@ -254,11 +281,57 @@ fn immutable_file_checks_access_mode_offset_eof_and_missing_paths() {
     assert_eq!(files.stat(files::FILE_FD, b"", 0x1000, &mut st), 0);
     assert_eq!(u32::from_le_bytes(st[24..28].try_into().unwrap()), 0o100444);
     let mut bytes = [0; 64];
-    assert_eq!(files.read(&mut bytes[..5]), Ok(5));
-    let n = files.read(&mut bytes[5..]).unwrap() + 5;
+    assert_eq!(files.read(files::FILE_FD, &mut bytes[..5]), Ok(5));
+    let n = files.read(files::FILE_FD, &mut bytes[5..]).unwrap() + 5;
     assert_eq!(u64::from_le_bytes(st[48..56].try_into().unwrap()), n as u64);
     assert_eq!(&bytes[..n], include_bytes!("../linux/python/www/hello.txt"));
-    assert_eq!(files.read(&mut bytes), Ok(0));
-    assert_eq!(files.close(), 0);
-    assert_eq!(files.read(&mut bytes), Err(-9));
+    assert_eq!(files.read(files::FILE_FD, &mut bytes), Ok(0));
+    assert_eq!(files.close(files::FILE_FD), 0);
+    assert_eq!(files.read(files::FILE_FD, &mut bytes), Err(-9));
+}
+
+#[test]
+fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
+    static HIGH: memory::LinuxPages = memory::LinuxPages::new();
+    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    let mut ept = Ept::new();
+    ept.init(
+        &RAM,
+        channel::Role::Linux,
+        include_bytes!(env!("LINUX_HTTPD")),
+    )
+    .unwrap();
+    let mut pool = threads::Threads::new();
+    let mut regs = vmx::Registers::new();
+    let sp = STACK_TOP as u64 - 4096;
+    regs.gpr[0] = 56;
+    regs.gpr[5] = 0x003d0f00;
+    regs.gpr[4] = sp;
+    regs.gpr[3] = sp - 16;
+    regs.gpr[9] = sp - 16;
+    assert_eq!(pool.call(&RAM, &mut regs), Some((-22i64) as u64));
+    regs.gpr[7] = sp - 128;
+    assert_eq!(pool.call(&RAM, &mut regs), Some(2));
+    assert_eq!(pool.schedule(&mut regs), Some(true));
+    assert_eq!(regs.gpr[0], 0);
+    regs.gpr[0] = 202;
+    regs.gpr[5] = sp - 16;
+    regs.gpr[4] = 128;
+    regs.gpr[3] = 2;
+    regs.gpr[9] = 0;
+    assert_eq!(pool.call(&RAM, &mut regs), Some(0));
+    pool.schedule(&mut regs).unwrap();
+    regs.gpr[0] = 186;
+    assert_eq!(pool.call(&RAM, &mut regs), Some(1));
+    regs.gpr[0] = 202;
+    regs.gpr[5] = sp - 16;
+    regs.gpr[4] = 129;
+    regs.gpr[3] = 1;
+    assert_eq!(pool.call(&RAM, &mut regs), Some(1));
+    pool.schedule(&mut regs).unwrap();
+    regs.gpr[0] = 60;
+    assert_eq!(pool.call(&RAM, &mut regs), Some(0));
+    let mut tid = [255; 4];
+    RAM.read(sp as usize - 16, &mut tid);
+    assert_eq!(tid, [0; 4]);
 }

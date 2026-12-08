@@ -107,6 +107,18 @@ fn step(cpu: &mut vmx::Cpu, role: Role, device: Option<&mut nic::Device>) -> Opt
     if role == Role::Linux && !cpu.linux.ready(ram, &mut cpu.regs.gpr[0]) {
         return Some(());
     }
+    if role == Role::Linux {
+        cpu.select()?;
+        if let Some((nr, rip)) = cpu.threads.retry.take() {
+            if cpu.regs.gpr[0] == (-11i64) as u64 {
+                cpu.regs.gpr[0] = nr;
+                vmx::resume_syscall(rip)?;
+            }
+        }
+        if !cpu.threads.schedule(&mut cpu.regs)? {
+            return Some(());
+        }
+    }
     let (reason, ring3) = cpu.run()?;
     if role == Role::Linux
         && ring3
@@ -121,7 +133,14 @@ fn step(cpu: &mut vmx::Cpu, role: Role, device: Option<&mut nic::Device>) -> Opt
             vmx::resume_syscall(next)?;
             let nr = cpu.regs.gpr[0];
             let arg = cpu.regs.gpr[5];
-            cpu.alive = cpu.linux.call(ram, &mut cpu.regs.gpr)?;
+            if let Some(result) = cpu.threads.call(ram, &mut cpu.regs) {
+                cpu.regs.gpr[0] = result;
+            } else {
+                cpu.alive = cpu.linux.call(ram, &mut cpu.regs.gpr)?;
+                if matches!(nr, 0 | 43 | 45 | 288) {
+                    cpu.threads.retry = Some((nr, rip as u64));
+                }
+            }
             if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
                 let report = channel::TEST_REPORT;
                 if cpu.regs.gpr[0] == (-38i64) as u64 {

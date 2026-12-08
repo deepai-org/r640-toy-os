@@ -231,6 +231,15 @@ impl Server {
         }
         self.emit(out, self.tx, ACK, &[])
     }
+    pub fn matches_peer(&self, frame: &[u8]) -> bool {
+        frame.len() >= DATA
+            && self.phase != Phase::Idle
+            && self.peer_ip == frame[IP + 12..IP + 16]
+            && self.port == word(frame, TCP)
+    }
+    pub fn reusable(&self) -> bool {
+        matches!(self.phase, Phase::Idle | Phase::Closing)
+    }
     pub fn address(&self, peer: bool) -> [u8; 16] {
         let (ip, port) = if peer {
             (self.peer_ip, self.port)

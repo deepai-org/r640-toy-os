@@ -70,3 +70,11 @@ and `exit_group(0)` for the original 6,969,896-byte executable. The two
 missing-prefix warnings on stderr matched the ordinary Linux empty-root run.
 The first ENOSYS was still set_robust_list. The test machine's default PXE
 selection was restored immediately after image transfer.
+
+The Python socket stage passed the root, fresh per-request echo, split-header,
+404 and 405 tests on DV768M2 from both the LAN and WireGuard. Its interpreter
+(with the frozen HTTP modules) has SHA-256
+`27705e238b5a83d72ae0f2117bde596dcecfb08964db24b56545f84b8b720a44`.
+A separate static pthread probe exited zero on the same R640 under the toy OS.
+It created two worker threads, checked independent TLS, synchronized through
+a mutex and condition variable, and joined both threads.

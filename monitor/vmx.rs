@@ -23,13 +23,14 @@ extern "win64" {
 }
 
 #[repr(C, align(16))]
+#[derive(Clone)]
 pub struct Registers {
     pub gpr: Gprs,
     cr2: u64,
     fx: Fx,
 }
 impl Registers {
-    const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             gpr: [0; 15],
             cr2: 0,
@@ -186,6 +187,7 @@ impl Hardware {
 pub struct Cpu {
     pub regs: Registers,
     pub linux: super::linux::Process,
+    pub threads: super::threads::Threads,
     vmcs: Table,
     launched: bool,
     pub alive: bool,
@@ -195,12 +197,13 @@ impl Cpu {
         Self {
             regs: Registers::new(),
             linux: super::linux::Process::new(),
+            threads: super::threads::Threads::new(),
             vmcs: Table::empty(),
             launched: false,
             alive: false,
         }
     }
-    fn select(&self) -> Option<()> {
+    pub fn select(&self) -> Option<()> {
         let addr = self.vmcs.addr();
         let b: u8;
         unsafe {
@@ -228,7 +231,7 @@ impl Cpu {
     }
 }
 
-pub use vmcs::{advance, linux_fs, resume_syscall};
+pub use vmcs::{advance, linux_fs, resume_syscall, user_state, UserState};
 mod vmcs {
     use super::*;
     fn write(field: u64, val: u64) -> Option<()> {
@@ -370,6 +373,50 @@ mod vmcs {
     const QUANTUM: u64 = 64000;
     pub(super) fn reload_timer() -> Option<()> {
         write(PREEMPTION_TIMER, QUANTUM)
+    }
+    #[derive(Clone, Copy)]
+    pub struct UserState {
+        rip: u64,
+        pub rsp: u64,
+        flags: u64,
+        pub fs: u64,
+        gs: u64,
+        interruptibility: u64,
+    }
+    impl UserState {
+        pub const fn new() -> Self {
+            Self {
+                rip: 0,
+                rsp: 0,
+                flags: 0,
+                fs: 0,
+                gs: 0,
+                interruptibility: 0,
+            }
+        }
+        pub fn restore(&self) -> Option<()> {
+            for (field, value) in [
+                (GUEST_RIP, self.rip),
+                (GUEST_RSP, self.rsp),
+                (GUEST_RFLAGS, self.flags),
+                (GUEST_ES_BASE + 8, self.fs),
+                (GUEST_ES_BASE + 10, self.gs),
+                (GUEST_INTERRUPTIBILITY, self.interruptibility),
+            ] {
+                write(field, value)?;
+            }
+            Some(())
+        }
+    }
+    pub fn user_state() -> Option<UserState> {
+        Some(UserState {
+            rip: read(GUEST_RIP)?,
+            rsp: read(GUEST_RSP)?,
+            flags: read(GUEST_RFLAGS)?,
+            fs: read(GUEST_ES_BASE + 8)?,
+            gs: read(GUEST_ES_BASE + 10)?,
+            interruptibility: read(GUEST_INTERRUPTIBILITY)?,
+        })
     }
     pub fn linux_fs(base: u64) -> Option<()> {
         write(GUEST_ES_BASE + 2 * 4, base)

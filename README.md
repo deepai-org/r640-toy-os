@@ -76,10 +76,11 @@ The [kernel socket service](guest/sockets.rs) owns the descriptors and TCP state
 | Handler | Allowed syscalls |
 |---|---|
 | Socket IPC | `poll(7)` for listener readability, `setsockopt(54)` for SO_REUSEADDR, `read(0)`, `write(1)`, `close(3)`, `socket(41)`, `accept(43)`, `sendto(44)` and `recvfrom(45)` for connected streams, `bind(49)`, `listen(50)`, `getsockname(51)`, `accept4(288)` |
-| Read-only files and stdio | `openat(257)`, `newfstatat(262)`, `fcntl(72)` for F_GETFD on standard descriptors |
+| Read-only files and stdio | `openat(257)`, `newfstatat(262)`, `getcwd(79)` for the fixed root, `writev(20)` for standard output and error, `fcntl(72)` for F_GETFD on standard descriptors |
 | Private memory and entropy | `mmap(9)` and `munmap(11)` for private anonymous storage, `mprotect(10)` for data and guard pages, `brk(12)`, `getrandom(318)` (up to 256 bytes per call) |
 | Time | `clock_gettime(228)` for realtime and monotonic clocks, in milliseconds |
-| Local thread setup | `arch_prctl(158)` with `ARCH_SET_FS`, `set_tid_address(218)` for the single thread |
+| Local thread setup | `arch_prctl(158)` with `ARCH_SET_FS`, `set_tid_address(218)` for the calling thread |
+| Linux thread group | `clone(56)` for the pthread flag combination, `futex(202)` wait/wake and bitset variants, `gettid(186)`, `rt_sigprocmask(14)`, `prlimit64(302)` for the stack limit |
 | Guest retirement | `exit(60)`, `exit_group(231)` |
 
 Other syscall numbers return `-ENOSYS`. The proxy checks buffer permissions
@@ -93,7 +94,7 @@ for buffer arguments. The shared-word benchmark measures a different operation.
 End-to-end syscall latency has not been measured.
 
 This ABI supports the statically linked server built here. It has one IPv4
-stream listener bound to wildcard port 8080 and one accepted connection.
+stream listener bound to wildcard port 8080 and up to two accepted connections.
 Reads can return partial data. Writes buffer at most 1024 bytes per response
 and flush on close. The kernel also exposes a read-only /www/hello.txt. Linux compatibility remains limited to the tested operations.
 

@@ -10,6 +10,7 @@ mod nic_abi;
 mod pcie;
 pub mod platform;
 mod socket_abi;
+mod threads;
 mod vmx;
 mod vtd;
 

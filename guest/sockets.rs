@@ -4,7 +4,7 @@ mod abi;
 use super::{link::Link, tcp::Server};
 use abi::*;
 
-// One listener and one accepted connection. Descriptors and the bind policy
+// One listener and a bounded set of independent accepted streams. Descriptors and the bind policy
 // belong to the kernel VM; the Linux binary receives only syscall results.
 pub struct Sockets {
     #[cfg(linux_diagnostic)]
@@ -13,13 +13,16 @@ pub struct Sockets {
     console_len: [usize; 2],
     files: crate::files::Files,
     listener: Listener,
-    client: Option<u64>,
-    tcp: Server,
+    streams: [Stream; 2],
     link: Link,
     call: [u8; HEADER + LIMIT],
     call_len: usize,
     reply: [u8; 8 + LIMIT],
     reply_len: usize,
+}
+struct Stream {
+    client: Option<u64>,
+    tcp: Server,
     output: [u8; crate::link::channel::WEB_LIMIT],
     written: usize,
 }
@@ -41,15 +44,17 @@ impl Sockets {
             console_len: [0; 2],
             files: crate::files::Files::new(),
             listener: Listener::Closed,
-            client: None,
-            tcp: Server::new(8080),
+            streams: core::array::from_fn(|_| Stream {
+                client: None,
+                tcp: Server::new(8080),
+                output: [0; crate::link::channel::WEB_LIMIT],
+                written: 0,
+            }),
             link: Link::sockets(),
             call: [0; HEADER + LIMIT],
             call_len: 0,
             reply: [0; 8 + LIMIT],
             reply_len: 0,
-            output: [0; crate::link::channel::WEB_LIMIT],
-            written: 0,
         }
     }
     #[cfg(linux_diagnostic)]
@@ -69,7 +74,22 @@ impl Sockets {
         if self.listener != Listener::Listening {
             return None;
         }
-        self.tcp.receive(frame, mac, out)
+        let i = self
+            .streams
+            .iter()
+            .position(|s| s.tcp.matches_peer(frame))
+            .or_else(|| {
+                self.streams
+                    .iter()
+                    .position(|s| s.client.is_none() && s.tcp.reusable())
+            })?;
+        self.streams[i].tcp.receive(frame, mac, out)
+    }
+    fn again(&mut self) -> Option<usize> {
+        self.reply[..8].copy_from_slice(&(-11i64).to_le_bytes());
+        self.reply_len = 8;
+        self.call_len = 0;
+        None
     }
     pub fn poll(&mut self, out: &mut [u8]) -> Option<usize> {
         if self.reply_len != 0 {
@@ -91,9 +111,14 @@ impl Sockets {
         let body = &p[HEADER..];
         let mut frame = None;
         let mut copied = 0;
+        let available = self
+            .streams
+            .iter()
+            .position(|s| s.client.is_none() && s.tcp.stream_id().is_some());
+        let index = fd.wrapping_sub(CLIENT) as usize;
         let result: i64 = match nr {
             POLL if fd == LISTENER && self.listener == Listener::Listening => {
-                i64::from(self.client.is_none() && self.tcp.stream_id().is_some())
+                i64::from(available.is_some())
             }
             POLL if (fd as i64) < 0 => 0,
             POLL => 32, // POLLNVAL
@@ -117,11 +142,11 @@ impl Sockets {
                 }
                 ret
             }
-            CLOSE if fd == crate::files::FILE_FD => self.files.close(),
-            READ if fd == crate::files::FILE_FD => {
+            CLOSE if fd >= crate::files::FILE_FD => self.files.close(fd),
+            READ if fd >= crate::files::FILE_FD => {
                 match self
                     .files
-                    .read(&mut self.reply[8..8 + (c as usize).min(LIMIT)])
+                    .read(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)])
                 {
                     Ok(n) => {
                         copied = n;
@@ -167,51 +192,70 @@ impl Sockets {
                 self.listener = Listener::Listening;
                 0
             }
-            ACCEPT if self.listener != Listener::Listening || self.client.is_some() => -22,
+            ACCEPT if self.listener != Listener::Listening => -22,
             ACCEPT => {
-                self.client = Some(self.tcp.stream_id()?);
-                self.written = 0;
+                let Some(i) = available else {
+                    return self.again();
+                };
+                let stream = &mut self.streams[i];
+                stream.client = stream.tcp.stream_id();
+                stream.written = 0;
                 if b == 1 {
                     copied = SOCKADDR_BYTES;
-                    self.reply[8..8 + copied].copy_from_slice(&self.tcp.address(true));
+                    self.reply[8..8 + copied].copy_from_slice(&stream.tcp.address(true));
                 }
-                CLIENT as i64
+                (CLIENT + i as u64) as i64
             }
-            GETSOCKNAME
-                if (fd == LISTENER && self.listener != Listener::Closed)
-                    || (fd == CLIENT && self.client.is_some()) =>
-            {
+            GETSOCKNAME if fd == LISTENER && self.listener != Listener::Closed => {
                 copied = SOCKADDR_BYTES;
-                self.reply[8..8 + copied].copy_from_slice(&self.tcp.address(false));
+                self.reply[8..8 + copied].copy_from_slice(&self.streams[0].tcp.address(false));
                 0
             }
-            GETSOCKNAME => -9,
             CLOSE if fd == LISTENER && self.listener != Listener::Closed => {
                 self.listener = Listener::Closed;
                 0
             }
-            READ | WRITE | CLOSE if fd != CLIENT || self.client.is_none() => -9,
-            CLOSE => {
-                if self.client == self.tcp.stream_id() {
-                    frame = self.tcp.stream_close(&self.output[..self.written], out);
-                }
-                self.client = None;
+            GETSOCKNAME | CLOSE | READ | WRITE
+                if self.streams.get(index).is_none_or(|s| s.client.is_none()) =>
+            {
+                -9
+            }
+            GETSOCKNAME => {
+                copied = SOCKADDR_BYTES;
+                self.reply[8..8 + copied].copy_from_slice(&self.streams[index].tcp.address(false));
                 0
             }
-            READ | WRITE if self.client != self.tcp.stream_id() => -104,
+            CLOSE => {
+                let s = &mut self.streams[index];
+                if s.client == s.tcp.stream_id() {
+                    frame = s.tcp.stream_close(&s.output[..s.written], out);
+                }
+                s.client = None;
+                0
+            }
+            READ | WRITE if self.streams[index].client != self.streams[index].tcp.stream_id() => {
+                -104
+            }
             READ => {
-                let max = usize::try_from(c).ok()?.min(LIMIT);
-                copied = self.tcp.stream_read(&mut self.reply[8..8 + max])?;
+                let max = (c as usize).min(LIMIT);
+                let Some(n) = self.streams[index]
+                    .tcp
+                    .stream_read(&mut self.reply[8..8 + max])
+                else {
+                    return self.again();
+                };
+                copied = n;
                 copied as i64
             }
             WRITE if body.len() as u64 != c => -22,
             WRITE => {
-                let n = body.len().min(self.output.len() - self.written);
+                let s = &mut self.streams[index];
+                let n = body.len().min(s.output.len() - s.written);
                 if n == 0 && !body.is_empty() {
                     -90
                 } else {
-                    self.output[self.written..self.written + n].copy_from_slice(&body[..n]);
-                    self.written += n;
+                    s.output[s.written..s.written + n].copy_from_slice(&body[..n]);
+                    s.written += n;
                     n as i64
                 }
             }
