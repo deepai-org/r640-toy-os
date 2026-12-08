@@ -64,3 +64,15 @@ Diagnostic Node images run `jit-check.js` before starting the HTTP server.
 The optimization intrinsics are enabled only for that check. The diagnostic
 image on R640 DV768M2 reported `V8 optimized result: 42`; the HTTP checks
 then passed over WireGuard and the LAN.
+
+On December 8, 2026, the six-core diagnostic image on DV768M2 recorded
+1,976 completed translation rendezvous with active peers. The main Linux
+vCPU ran on all six cores, and the NIC vCPU remained on core zero.
+
+The five-core production EFI image (SHA-256
+`09ca55b703cf456982f1652c9023ce41a9d713beef4f44fcd9b62f0e2d459c61`)
+then booted through a one-time PXE override. Node v22.23.5 served overlapping
+file and 404 requests over the LAN and WireGuard. The diagnostic query was
+silent between successful UDP pings. Native HTTP and the 1,400-byte UDP nonce
+echo passed on the LAN. The same large echo timed out over WireGuard.
+The original PXE configuration was restored after the transfer.
