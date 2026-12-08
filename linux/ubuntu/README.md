@@ -48,3 +48,13 @@ the same short file 20,000 times. Check stdout for 20000 and exit status 0.
 `linux/python/status.py HOST --scheduler --sockets` reports first Linux entry
 to process exit in milliseconds, plus kernel call counts. This excludes PXE
 and firmware boot time.
+
+On DV768M2 with the five-core pool, the original unconditional INVEPT build
+finished in 3,629 and 3,618 ms. Tracking generations in physical-core-local
+storage took 3,651 and 3,598 ms. An intermediate implementation kept the same
+cache in migrating vCPU storage and took 4,267 and 4,254 ms. Each run used an
+independent boot, the same Ubuntu executable, the original scheduler, and the
+same diagnostic timer. All six validated 20,000 input lines, completed 40,000
+kernel read calls (including EOF) and exited zero. These timings isolate the
+generation change. The two final samples show no measurable throughput gain
+on this workload.

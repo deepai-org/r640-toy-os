@@ -203,6 +203,9 @@ fn affinity(id: usize) -> usize {
     [1 << 2, 1 << 1, 1, 1 << 3, 1 << 4][id]
 }
 fn serve_core(core: usize, hw: &vmx::Hardware, mut device: Option<&mut nic::Device>) -> Option<()> {
+    // One generation per vCPU on this logical processor. The cache stays
+    // on the core when a pooled VMCS moves to another processor.
+    let mut ept_seen = [u64::MAX; VCPUS];
     let eligible = (0..VCPUS)
         .filter(|&id| affinity(id) & (1 << core) != 0)
         .fold(0, |mask, id| mask | (1 << id));
@@ -217,7 +220,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, mut device: Option<&mut nic::Devi
             if migrates {
                 cpu.attach(hw)?;
             }
-            let result = step(cpu, id, device.as_deref_mut(), previous, core);
+            let result = step(cpu, id, device.as_deref_mut(), previous, core, &mut ept_seen[id]);
             if migrates {
                 cpu.detach()?;
             }
@@ -313,6 +316,7 @@ fn step(
     device: Option<&mut nic::Device>,
     previous: &mut Option<Role>,
     core: usize,
+    ept_seen: &mut u64,
 ) -> Option<()> {
     let role = ROLES[id.min(LINUX_ID)];
     let ram = &RAM[id.min(LINUX_ID)];
@@ -366,10 +370,10 @@ fn step(
         }
         if let Some(current) = ram.file_generation() {
             // INVEPT is local to a logical processor. Pooled vCPUs migrate.
-            if current != cpu.ept_seen[core] || current == u64::MAX {
+            if current != *ept_seen || current == u64::MAX {
                 vmx::invalidate_current_ept()?;
                 if DIAGNOSTIC { INVALIDATIONS.fetch_add(1, Relaxed); }
-                cpu.ept_seen[core] = current;
+                *ept_seen = current;
             }
         }
         if option_env!("LINUX_DIAGNOSTIC") == Some("1") && role == Role::Linux && id == LINUX_ID && RUN_START.load(Relaxed) == 0 {
