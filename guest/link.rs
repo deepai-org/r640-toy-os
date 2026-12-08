@@ -2,7 +2,7 @@
 use core::arch::asm;
 #[path = "../monitor/channel.rs"]
 #[allow(dead_code)]
-mod channel;
+pub(crate) mod channel;
 use channel::{Direction, Endpoint, Page, MAX_FRAME};
 
 // The linker assigns these atomic objects guest addresses; the VMM supplies

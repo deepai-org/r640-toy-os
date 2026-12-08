@@ -1,5 +1,6 @@
 // Each direction has a dedicated 4 KiB page. Its sender writes the payload,
 // publication counter and acknowledgment for the reverse direction.
+use core::mem::size_of;
 use core::sync::atomic::{
     AtomicU32, AtomicU8,
     Ordering::{Acquire, Relaxed, Release},
@@ -9,7 +10,17 @@ pub const BASE: usize = 0x160000;
 // Diagnostic builds use a reserved byte of the request page as a harmless canary.
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const TEST_REPORT: usize = BASE + 4 * 4096;
-pub const MAX_FRAME: usize = 2054;
+pub const MAC_BYTES: usize = 6;
+const ETHERNET_HEADER: usize = 2 * MAC_BYTES + 2;
+pub const FRAME_CAPACITY: usize = 2048;
+pub const MAX_FRAME: usize = MAC_BYTES + FRAME_CAPACITY;
+
+// Kernel/app wire format: sequence, request-only payload length, then prefix.
+pub const TOKEN_BYTES: usize = size_of::<u64>();
+pub const PREFIX_START: usize = TOKEN_BYTES + size_of::<u16>();
+pub const PREFIX_BYTES: usize = 4;
+pub const REQUEST_BYTES: usize = PREFIX_START + PREFIX_BYTES;
+pub const RESPONSE_BYTES: usize = TOKEN_BYTES + PREFIX_BYTES;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     App,
@@ -45,10 +56,10 @@ impl Direction {
     }
     fn permits(self, size: usize) -> bool {
         match self {
-            Self::Rx => (20..=MAX_FRAME).contains(&size),
-            Self::Tx => (14..=2048).contains(&size),
-            Self::Request => size == 14,
-            Self::Response => size == 12,
+            Self::Rx => ((MAC_BYTES + ETHERNET_HEADER)..=MAX_FRAME).contains(&size),
+            Self::Tx => (ETHERNET_HEADER..=FRAME_CAPACITY).contains(&size),
+            Self::Request => size == REQUEST_BYTES,
+            Self::Response => size == RESPONSE_BYTES,
         }
     }
 }

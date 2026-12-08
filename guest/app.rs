@@ -1,30 +1,37 @@
 #![forbid(unsafe_code)]
-use crate::link::Link;
+use crate::link::{
+    channel::{PREFIX_BYTES, PREFIX_START, REQUEST_BYTES, RESPONSE_BYTES, TOKEN_BYTES},
+    Link,
+};
 
 // The monitor starts this entire guest at CPL3. Its only endpoint is the
 // kernel service, and its protocol exposes only length and prefix.
 pub fn run() -> ! {
     let mut kernel = Link::first();
-    let mut reply = [0; 12];
+    let mut reply = [0; RESPONSE_BYTES];
     loop {
         if let Some(message) = kernel.receive() {
-            let Ok(message) = <&[u8; 14]>::try_from(message) else {
+            let Ok(message) = <&[u8; REQUEST_BYTES]>::try_from(message) else {
                 continue;
             };
             #[cfg(app_fault_test)]
-            if &message[10..14] == b"ept!" {
+            if &message[PREFIX_START..] == b"ept!" {
                 crate::link::check_readonly_page();
             }
             #[cfg(app_fault_test)]
-            if &message[10..14] == b"test" {
+            if &message[PREFIX_START..] == b"test" {
                 crate::link::exercise_app_fault();
             }
-            if &message[10..14] != b"ping" {
+            if &message[PREFIX_START..] != b"ping" {
                 continue;
             }
-            reply[..8].copy_from_slice(&message[..8]);
-            let length = u16::from_le_bytes([message[8], message[9]]);
-            reply[8..].copy_from_slice(if length == 4 { b"pong" } else { b"bare" });
+            reply[..TOKEN_BYTES].copy_from_slice(&message[..TOKEN_BYTES]);
+            let length = u16::from_le_bytes([message[TOKEN_BYTES], message[TOKEN_BYTES + 1]]);
+            reply[TOKEN_BYTES..].copy_from_slice(if usize::from(length) == PREFIX_BYTES {
+                b"pong"
+            } else {
+                b"bare"
+            });
             kernel.send(&reply);
         }
     }

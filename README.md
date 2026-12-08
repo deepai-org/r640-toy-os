@@ -159,8 +159,8 @@ in the monitor. The current device assignment is static at boot.
 
 ### Unsafe Rust audit
 
-At this revision the repository has 47 explicit Rust `unsafe` blocks by source
-location. Of these, 46 are used by the production configuration and one only
+At this revision the repository has 46 explicit Rust `unsafe` blocks by source
+location. Of these, 45 are used by the production configuration and one only
 by the privileged-instruction fault diagnostic. There are no mutable statics.
 The timestamp reader is compiled into both the monitor and the driver and is
 counted once. This inventory excludes assembly files, linker scripts and
@@ -169,7 +169,7 @@ dependencies.
 | Boundary | Blocks | Operations |
 |---|---:|---|
 | Firmware entry and handoff | 9 | Firmware table and protocol access, boot-service calls, transition to the monitor |
-| Platform discovery and PCI | 8 | ECAM, PCI configuration ports, ACS control, configuration-table slice, ACPI root acquisition |
+| Platform discovery and PCI | 7 | ECAM, PCI configuration ports, ACS control, configuration-table slice, ACPI root acquisition |
 | Firmware ACPI memory | 1 | Make a byte slice after validating the physical range against a firmware descriptor |
 | Monitor CPU support | 7 | Descriptor tables, control register, MSRs, entry and halt |
 | Secondary CPU startup | 3 | Allocate firmware pages, xAPIC MMIO, borrow startup pages and assembly bytes |

@@ -80,17 +80,28 @@ pub fn isolate_port() -> Option<()> {
         (control.read_volatile() == wanted).then_some(())
     }
 }
+const CONFIG_ADDRESS: u16 = 0xcf8;
+const CONFIG_DATA: u16 = 0xcfc;
+const COMMAND: u8 = 4;
+const IO_SPACE: u16 = 1;
+const MEMORY_SPACE: u16 = 1 << 1;
+const BUS_MASTER: u16 = 1 << 2;
+const INTX_DISABLE: u16 = 1 << 10;
+
+fn out32(port: u16, value: u32) {
+    unsafe {
+        asm!("out dx,eax",in("dx")port,in("eax")value,options(nostack));
+    }
+}
 fn select(bdf: u16, offset: u8) {
     let addr = 0x80000000u32 | (u32::from(bdf) << 8) | u32::from(offset);
-    unsafe {
-        asm!("out dx,eax",in("dx")0xcf8u16,in("eax")addr,options(nostack));
-    }
+    out32(CONFIG_ADDRESS, addr);
 }
 fn pci(bdf: u16, offset: u8) -> u32 {
     select(bdf, offset);
     let v: u32;
     unsafe {
-        asm!("in eax,dx",in("dx")0xcfcu16,out("eax")v,options(nostack));
+        asm!("in eax,dx",in("dx")CONFIG_DATA,out("eax")v,options(nostack));
     }
     v
 }
@@ -100,28 +111,26 @@ pub fn command(enable: bool) {
             continue;
         }
         let bdf = NIC.load(Relaxed) as u16 + function;
-        let old = pci(bdf, 4) as u16;
+        let old = pci(bdf, COMMAND) as u16;
         set_command(
             bdf,
             if enable {
-                (old | 0x406) & !1
+                (old | INTX_DISABLE | MEMORY_SPACE | BUS_MASTER) & !IO_SPACE
             } else {
-                (old | 0x400) & !7
+                (old | INTX_DISABLE) & !(IO_SPACE | MEMORY_SPACE | BUS_MASTER)
             },
         );
     }
 }
 fn set_command(bdf: u16, value: u16) {
-    select(bdf, 4);
+    select(bdf, COMMAND);
     unsafe {
-        asm!("out dx,ax",in("dx")0xcfcu16,in("ax")value,options(nostack));
+        asm!("out dx,ax",in("dx")CONFIG_DATA,in("ax")value,options(nostack));
     }
 }
 fn write_config(bdf: u16, offset: u8, value: u32) {
     select(bdf, offset);
-    unsafe {
-        asm!("out dx,eax",in("dx")0xcfcu16,in("eax")value,options(nostack));
-    }
+    out32(CONFIG_DATA, value);
 }
 // Called after firmware exit with I/O, memory decoding and bus mastering disabled.
 pub fn apertures() -> Option<[(u64, usize); 4]> {
@@ -131,7 +140,7 @@ pub fn apertures() -> Option<[(u64, usize); 4]> {
             continue;
         }
         let bdf = NIC.load(Relaxed) as u16 + function as u16;
-        if pci(bdf, 4) & 7 != 0 {
+        if pci(bdf, COMMAND) as u16 & (IO_SPACE | MEMORY_SPACE | BUS_MASTER) != 0 {
             return None;
         }
         let lo = pci(bdf, 0x10);

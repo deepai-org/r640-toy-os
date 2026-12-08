@@ -1,23 +1,26 @@
 #![forbid(unsafe_code)]
-use crate::link::Link;
+use crate::link::{
+    channel::{FRAME_CAPACITY, MAC_BYTES, PREFIX_BYTES, PREFIX_START, REQUEST_BYTES, TOKEN_BYTES},
+    Link,
+};
 
 // Fixed Ethernet, IPv4 and UDP headers, as validated by net::reply.
 const UDP_DATA: usize = 14 + 20 + 8;
 pub fn run() -> ! {
     let mut driver = Link::first();
     let mut app = Link::second();
-    let mut frame = [0; 2048];
-    let mut pending = [0; 2048];
-    let mut request = [0; 14];
+    let mut frame = [0; FRAME_CAPACITY];
+    let mut pending = [0; FRAME_CAPACITY];
+    let mut request = [0; REQUEST_BYTES];
     let mut pending_len = 0;
     let mut sequence = 0u64;
     loop {
         if let Some(message) = driver.receive() {
-            if let Some((mac, data)) = message.split_first_chunk::<6>() {
+            if let Some((mac, data)) = message.split_first_chunk::<MAC_BYTES>() {
                 frame[..data.len()].copy_from_slice(data);
                 let mut udp = false;
                 if let Some(n) = crate::net::reply(&mut frame[..data.len()], mac, &mut udp) {
-                    if udp && n >= UDP_DATA + 4 {
+                    if udp && n >= UDP_DATA + PREFIX_BYTES {
                         #[cfg(app_fault_test)]
                         if &frame[UDP_DATA..n] == b"stat" {
                             frame[UDP_DATA..n].copy_from_slice(
@@ -31,9 +34,11 @@ pub fn run() -> ! {
                             continue;
                         }
                         let next = sequence.wrapping_add(1);
-                        request[..8].copy_from_slice(&next.to_le_bytes());
-                        request[8..10].copy_from_slice(&((n - UDP_DATA) as u16).to_le_bytes());
-                        request[10..].copy_from_slice(&frame[UDP_DATA..UDP_DATA + 4]);
+                        request[..TOKEN_BYTES].copy_from_slice(&next.to_le_bytes());
+                        request[TOKEN_BYTES..PREFIX_START]
+                            .copy_from_slice(&((n - UDP_DATA) as u16).to_le_bytes());
+                        request[PREFIX_START..]
+                            .copy_from_slice(&frame[UDP_DATA..UDP_DATA + PREFIX_BYTES]);
                         if app.send(&request) {
                             sequence = next;
                             pending[..n].copy_from_slice(&frame[..n]);
@@ -46,12 +51,12 @@ pub fn run() -> ! {
             }
         }
         if let Some(reply) = app.receive() {
-            if let Some((token, data)) = reply.split_first_chunk::<8>() {
-                if pending_len >= UDP_DATA + 4
-                    && data.len() == 4
+            if let Some((token, data)) = reply.split_first_chunk::<TOKEN_BYTES>() {
+                if pending_len >= UDP_DATA + PREFIX_BYTES
+                    && data.len() == PREFIX_BYTES
                     && *token == sequence.to_le_bytes()
                 {
-                    pending[UDP_DATA..UDP_DATA + 4].copy_from_slice(data);
+                    pending[UDP_DATA..UDP_DATA + PREFIX_BYTES].copy_from_slice(data);
                     driver.send(&pending[..pending_len]);
                     pending_len = 0;
                 }
