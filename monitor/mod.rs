@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 use super::{channel, fields, interrupt, memory, nic, nic_abi, platform, vmx, vtd};
+use super::capability::{Right, Space};
 use channel::{Role, SQL_RECOVERY_TEST};
 use core::sync::atomic::Ordering::Relaxed;
 use memory::{Ept, Ram, Table};
@@ -119,8 +120,29 @@ fn service_timers(ms: u64) {
     BELLS.tick();
 }
 
-fn native_bell(id: usize) -> bool {
-    (id == 0 && ROLES[0] == Role::App) || (id == 3 && ROLES[3] == Role::Web)
+const CAP_SLOTS: usize = channel::SOCKET_BELL_BASE as usize + channel::THREAD_SLOTS;
+static CAPS: [super::lock::Lock<Space<CAP_SLOTS>>; 5] =
+    [const { super::lock::Lock::new(Space::new()) }; 5];
+
+// The existing images specify their initial slots through their guest ABI.
+// This bootstrap is the sole issuer until the resource manager takes over.
+fn install_boot_caps() -> Option<()> {
+    for (id, role) in ROLES.iter().enumerate() {
+        if matches!(role, Role::App | Role::Web) {
+            CAPS[id].wait(|space| space.install(0, Right::Wait))?;
+            CAPS[1].wait(|space| space.install(id, Right::Signal(id)))?;
+        }
+        if *role == Role::Nic {
+            CAPS[id].wait(|space| space.install(0, Right::Device))?;
+        }
+    }
+    CAPS[1].wait(|space| {
+        for mailbox in 0..channel::THREAD_SLOTS {
+            let handle = channel::SOCKET_BELL_BASE as usize + mailbox;
+            space.install(handle, Right::Reply { mailbox, vcpu: socket_vcpu(mailbox) })?;
+        }
+        Some(())
+    })
 }
 static RUN_QUEUE: super::runqueue::RunQueue = super::runqueue::RunQueue::new((1 << VCPUS) - 1);
 
@@ -252,6 +274,7 @@ pub fn run() -> ! {
 }
 impl Monitor {
     fn start(&mut self) -> Option<()> {
+        install_boot_caps()?;
         platform::command(false);
         platform::isolate_port()?;
         let bar = platform::aperture()?;
@@ -573,30 +596,30 @@ fn step(
         return vmx::advance();
     }
     const CPUID_EXIT: u64 = 10;
-    if ring3
-        && role == Role::Kernel
-        && reason == CPUID_EXIT
-        && cpu.regs.gpr[0] as u32 == channel::DOORBELL_LEAF
-    {
-        let target = cpu.regs.gpr[2] as usize;
-        if let Some(slot) = target.checked_sub(channel::SOCKET_BELL_BASE as usize).filter(|&n| n < channel::THREAD_SLOTS) {
-            let mailbox = memory::socket_endpoint(slot)?;
-            if mailbox.unread() && mailbox.own.waiting_for_reply.swap(0, core::sync::atomic::Ordering::AcqRel) != 0 {
-                BELLS.wake_socket(socket_vcpu(slot));
+    let caps = &CAPS[id.min(LINUX_ID)];
+    if ring3 && reason == CPUID_EXIT && cpu.regs.gpr[0] as u32 == channel::DOORBELL_LEAF {
+        let right = caps.wait(|space| space.get(cpu.regs.gpr[2]));
+        match right {
+            Some(Right::Reply { mailbox, vcpu }) => {
+                let endpoint = memory::socket_endpoint(mailbox)?;
+                if endpoint.unread() && endpoint.own.waiting_for_reply.swap(0, core::sync::atomic::Ordering::AcqRel) != 0 {
+                    BELLS.wake_socket(vcpu);
+                }
+                if DIAGNOSTIC { REPLY_BELLS.fetch_add(1, Relaxed); }
+                return vmx::advance();
             }
-            // Count the guest's actual doorbell VM exits, including a race
-            // where the waiter has already observed the published reply.
-            if DIAGNOSTIC { REPLY_BELLS.fetch_add(1, Relaxed); }
-        } else if native_bell(target) {
-            BELLS.ring(target);
+            Some(Right::Signal(target)) => {
+                BELLS.ring(target);
+                return vmx::advance();
+            }
+            _ => {} // Unrecognized CPUID leaf follows the guest's usual CPUID path.
         }
-        return vmx::advance();
     }
     if ring3
         && (reason == 12
             || (reason == 0 && vmx::read(fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0b0d))
     {
-        if native_bell(id) {
+        if caps.wait(|space| space.get(0)) == Some(Right::Wait) {
             let rip = vmx::read(fields::GUEST_RIP)? as usize;
             if RAM[id].code_pair(rip, [0xf4, 0xc3]) {
                 vmx::resume_syscall(rip.checked_add(1)? as u64)?;
@@ -610,7 +633,7 @@ fn step(
         cpu.regs.gpr[..4].copy_from_slice(&[eax, ebx, ecx, edx].map(u64::from));
         return vmx::advance();
     }
-    if ring3 && reason == CPUID_EXIT && role == Role::Nic && cpu.regs.gpr[0] as u32 == nic_abi::LEAF
+    if ring3 && reason == CPUID_EXIT && cpu.regs.gpr[0] as u32 == nic_abi::LEAF && caps.wait(|space| space.get(0)) == Some(Right::Device)
     {
         if let Some(result) = device.and_then(|d| d.call(cpu.regs.gpr[2] as u32)) {
             cpu.regs.gpr[0] = u64::from(result as u32);

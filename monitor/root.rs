@@ -1,4 +1,5 @@
 mod acpi;
+mod capability;
 #[allow(dead_code)] // The monitor uses the page layout; guests use the accessors.
 mod channel;
 mod fields;
