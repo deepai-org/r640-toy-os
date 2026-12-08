@@ -1,0 +1,23 @@
+#!/bin/sh
+# Fetch published x86-64 ELF payloads. UPX is needed to unpack the SQLite release.
+set -eu
+out=${1:?usage: fetch.sh OUTPUT_DIRECTORY}
+mkdir -p "$out"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+fetch() {
+    curl --fail --location --silent --show-error "$2" -o "$tmp/$1"
+    (cd "$tmp" && echo "$3  $1" | sha256sum -c -)
+}
+gh=https://github.com
+raw=https://raw.githubusercontent.com
+fetch nginx "$raw/jirutka/nginx-binaries/0d3ae6d7a521371a0da2cb08ef7fa8c70825c0e3/nginx-1.31.6-x86_64-linux" ed87d0f5752c83b3178f5dc3c2b75aaef74ff03c1898078af9d72a5e537c4db3
+fetch redis-server "$gh/phlummox-dev/redis-static-binaries/releases/download/6.2.5.0/redis-server" f8514c1ec1aa7522dcc06e978385ab155872fb4fe264f3cefa2392d516c86a66
+fetch sqlite3.upx "$gh/CompuRoot/static-sqlite3/releases/download/3.46.1_01/sqlite3" 1b924069810732113d5fce16c75e75c04ce0f744bf9e35b986f4f68770170bd7
+static="$raw/ryanwoodsmall/static-binaries/668bee8770bb49622eaf121edfdb37e4b81edfdc/x86_64"
+fetch bash "$static/bash" 06151fdb74a7709dab7fba82991206f3824b1d01fb89e3599605f3a1186cd06b
+fetch dropbearmulti "$static/dropbearmulti" 481745ad4ef1abd8002282c285409d631b6f081b9192a635e1326e13d47ef798
+upx -d "$tmp/sqlite3.upx" -o "$tmp/sqlite3"
+for name in nginx redis-server sqlite3 bash dropbearmulti; do
+    install -m 755 "$tmp/$name" "$out/$name"
+done
