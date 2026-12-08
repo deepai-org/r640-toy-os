@@ -86,6 +86,20 @@ impl Ept {
         }
         Some(())
     }
+    pub fn bench_words(&mut self, role: Role, owners: &[Ram; 3]) {
+        use super::abi::{REPLY_WORD, REQUEST_WORD};
+        if role == Role::Nic {
+            return;
+        }
+        for (address, owner, writer) in
+            [(REQUEST_WORD, 1, Role::Kernel), (REPLY_WORD, 0, Role::App)]
+        {
+            self.ram.0[address / PAGE] = owners[owner].physical(address)
+                | WB
+                | READ
+                | if role == writer { WRITE } else { 0 };
+        }
+    }
     pub fn init(
         &mut self,
         ram: &Ram,

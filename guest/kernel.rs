@@ -17,6 +17,14 @@ pub fn run() -> ! {
                 frame[..data.len()].copy_from_slice(data);
                 let mut udp = false;
                 if let Some(n) = crate::net::reply(&mut frame[..data.len()], mac, &mut udp) {
+                    #[cfg(ipc_bench)]
+                    if udp
+                        && n == UDP_DATA + 40
+                        && crate::bench::measure(&mut frame[UDP_DATA..n], &mut app)
+                    {
+                        driver.send(&frame[..n]);
+                        continue;
+                    }
                     if udp && n >= UDP_DATA + 4 {
                         let next = sequence.wrapping_add(1);
                         request[..8].copy_from_slice(&next.to_le_bytes());

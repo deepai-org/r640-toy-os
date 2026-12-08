@@ -5,6 +5,7 @@
 mod cpu;
 #[path = "../monitor/mod.rs"]
 mod monitor;
+mod smp;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
@@ -87,6 +88,9 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
     let status = unsafe { (boot.set_watchdog_timer)(0, 0, 0, null()) };
     if status != Status::SUCCESS {
         return status;
+    }
+    if smp::enabled() && smp::reserve(boot).is_none() {
+        return Status::OUT_OF_RESOURCES;
     }
     loop {
         let (mut size, mut key, mut stride, mut version) = (size_of::<MemoryMap>(), 0, 0, 0);

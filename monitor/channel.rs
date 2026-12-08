@@ -1,6 +1,10 @@
 // The monitor owns the mailboxes. A VM cannot map a queue or name an arbitrary
 // destination. Each send/receive copies between a private page and one slot.
 use super::abi::MAX_FRAME;
+use core::sync::atomic::{
+    AtomicU8, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -9,15 +13,15 @@ pub enum Role {
     Nic,
 }
 
-#[derive(Clone, Copy)]
+#[repr(align(64))]
 struct Slot {
-    bytes: [u8; MAX_FRAME],
-    used: usize,
+    bytes: [AtomicU8; MAX_FRAME],
+    used: AtomicUsize,
 }
 impl Slot {
     const EMPTY: Self = Self {
-        bytes: [0; MAX_FRAME],
-        used: 0,
+        bytes: [const { AtomicU8::new(0) }; MAX_FRAME],
+        used: AtomicUsize::new(0),
     };
 }
 
@@ -60,34 +64,41 @@ impl Route {
 pub struct Channels([Slot; 4]);
 impl Channels {
     pub const fn new() -> Self {
-        Self([Slot::EMPTY; 4])
+        Self([const { Slot::EMPTY }; 4])
     }
-    pub fn send(&mut self, source: Role, endpoint: u32, message: &[u8]) -> bool {
+    pub fn send(&self, source: Role, endpoint: u32, message: &[u8]) -> bool {
         let Some(route) = Route::sender(source, endpoint) else {
             return false;
         };
         if !route.permits(message.len()) {
             return false;
         }
-        let slot = &mut self.0[route as usize];
-        if slot.used != 0 {
+        let slot = &self.0[route as usize];
+        if slot.used.load(Acquire) != 0 {
             return false;
         }
-        slot.bytes[..message.len()].copy_from_slice(message);
-        slot.used = message.len();
+        for (slot, byte) in slot.bytes.iter().zip(message) {
+            slot.store(*byte, Relaxed);
+        }
+        slot.used.store(message.len(), Release);
         true
     }
-    pub fn receive(&mut self, consumer: Role, endpoint: u32, dest: &mut [u8]) -> usize {
+    pub fn receive(&self, consumer: Role, endpoint: u32, dest: &mut [u8]) -> usize {
         let Some(route) = Route::receiver(consumer, endpoint) else {
             return 0;
         };
-        let slot = &mut self.0[route as usize];
-        let size = slot.used;
+        let slot = &self.0[route as usize];
+        let size = slot.used.load(Acquire);
+        if size == 0 {
+            return 0;
+        }
         let Some(out) = dest.get_mut(..size) else {
             return 0;
         };
-        out.copy_from_slice(&slot.bytes[..size]);
-        slot.used = 0;
+        for (byte, slot) in out.iter_mut().zip(&slot.bytes) {
+            *byte = slot.load(Relaxed);
+        }
+        slot.used.store(0, Release);
         size
     }
 }

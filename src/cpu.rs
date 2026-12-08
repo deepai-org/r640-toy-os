@@ -27,12 +27,13 @@ struct TableRegister {
 const _: () = assert!(size_of::<TableRegister>() == 10);
 
 // Null, readable kernel code, writable kernel data.
+pub(crate) const GDT_START: [u64; 5] = [0, 0x00af9b000000ffff, 0x00cf93000000ffff, 0, 0];
 pub(crate) static GDT: [AtomicU64; 5] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0x00af9b000000ffff),
-    AtomicU64::new(0x00cf93000000ffff),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
+    AtomicU64::new(GDT_START[0]),
+    AtomicU64::new(GDT_START[1]),
+    AtomicU64::new(GDT_START[2]),
+    AtomicU64::new(GDT_START[3]),
+    AtomicU64::new(GDT_START[4]),
 ];
 // SAFETY: caller must have exited boot services with a valid identity-mapped root and an exclusive, aligned stack.
 pub unsafe fn enter(root: *const u64, top: *mut u8) -> ! {
@@ -64,6 +65,10 @@ extern "win64" fn kernel() -> ! {
         );
         gate[1].store(handler >> 32, Relaxed);
     }
+    load_idt();
+    crate::monitor::run()
+}
+pub(crate) fn load_idt() {
     let register = TableRegister {
         limit: (size_of_val(&IDT) - 1) as u16,
         base: IDT.as_ptr() as u64,
@@ -72,7 +77,6 @@ extern "win64" fn kernel() -> ! {
     unsafe {
         asm!("lidt [{}]", in(reg) &register, options(readonly,nostack,preserves_flags));
     }
-    crate::monitor::run()
 }
 
 pub(crate) fn cr4() -> u64 {
@@ -81,4 +85,14 @@ pub(crate) fn cr4() -> u64 {
         asm!("mov {}, cr4",out(reg)v,options(nomem,nostack));
     }
     v
+}
+
+pub(crate) fn load_gdt(gdt: &[AtomicU64; 5]) {
+    let register = TableRegister {
+        limit: (size_of_val(gdt) - 1) as u16,
+        base: gdt.as_ptr() as u64,
+    };
+    unsafe {
+        asm!("lgdt [{}]",in(reg)&register, options(readonly,nostack,preserves_flags));
+    }
 }

@@ -140,7 +140,11 @@ pub unsafe fn discover(system: &SystemTable, map: &[AtomicU32], stride: usize) -
         .iter()
         .find(|t| t.vendor_guid == uefi_raw::guid!("8868e871-e4f1-11d3-bc22-0080c73c8881"))?
         .vendor_table;
-    let dmar = unsafe { super::acpi::dmar(rsdp as u64, map, stride) }?;
+    let dmar = unsafe { super::acpi::table(b"DMAR", rsdp as u64, map, stride) }?;
+    if crate::smp::enabled() {
+        let madt = unsafe { super::acpi::table(b"APIC", rsdp as u64, map, stride) }?;
+        crate::smp::choose(madt)?;
+    }
     let unit = unit_for(dmar, nic)?;
     check_reserved_regions(dmar, unit)?;
     if unit % 4096 != 0 || unit == 0 || unit >= 1 << 32 {

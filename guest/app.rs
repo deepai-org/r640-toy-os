@@ -11,6 +11,12 @@ pub fn run() -> ! {
             let Ok(message) = <&[u8; 14]>::try_from(message) else {
                 continue;
             };
+            #[cfg(ipc_bench)]
+            if message[..8] == [0; 8] && message[8] <= 3 && &message[10..] == b"mode" {
+                let method = message[8];
+                crate::bench::serve(method, &mut kernel);
+                continue;
+            }
             #[cfg(app_fault_test)]
             if &message[10..14] == b"test" {
                 crate::link::exercise_app_fault();

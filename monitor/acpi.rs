@@ -50,7 +50,12 @@ fn sum(bytes: &[u8]) -> u8 {
 }
 /// The descriptors and root pointer must come from live UEFI. Referenced ACPI
 /// tables must remain readable and immutable while the returned slice is used.
-pub(super) unsafe fn dmar(rsdp: u64, map: &[AtomicU32], stride: usize) -> Option<&[u8]> {
+pub(super) unsafe fn table<'a>(
+    signature: &[u8; 4],
+    rsdp: u64,
+    map: &'a [AtomicU32],
+    stride: usize,
+) -> Option<&'a [u8]> {
     let acpi = Acpi { map, stride };
     let root = acpi.bytes(rsdp, 36)?;
     if &root[..8] != b"RSD PTR " || root[15] < 2 || sum(&root[..20]) != 0 || sum(root) != 0 {
@@ -63,7 +68,7 @@ pub(super) unsafe fn dmar(rsdp: u64, map: &[AtomicU32], stride: usize) -> Option
     xsdt[36..]
         .chunks_exact(8)
         .filter_map(|p| acpi.sdt(u64::from_le_bytes(p.try_into().ok()?)))
-        .find(|t| &t[..4] == b"DMAR")
+        .find(|t| &t[..4] == signature)
 }
 #[cfg(test)]
 mod tests {
@@ -112,10 +117,10 @@ mod tests {
         b[137] = sum(&b[128..176]).wrapping_neg();
         // The test owns the aligned page described by this map.
         assert_eq!(
-            unsafe { dmar(b.as_ptr() as u64, &words, 10) }.unwrap(),
+            unsafe { table(b"DMAR", b.as_ptr() as u64, &words, 10) }.unwrap(),
             &b[128..176]
         );
         b[132..136].copy_from_slice(&4096u32.to_le_bytes());
-        assert!(unsafe { dmar(b.as_ptr() as u64, &words, 10) }.is_none());
+        assert!(unsafe { table(b"DMAR", b.as_ptr() as u64, &words, 10) }.is_none());
     }
 }

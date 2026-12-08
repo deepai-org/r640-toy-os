@@ -4,6 +4,8 @@
 
 #[cfg(role = "app")]
 mod app;
+#[cfg(all(ipc_bench, any(role = "app", role = "kernel")))]
+mod bench;
 #[cfg(role = "kernel")]
 mod kernel;
 mod link;
