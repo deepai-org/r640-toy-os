@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 // Each guest owns its RAM. Only endpoint pages alias between guest EPTs.
-use super::channel::Role;
+use super::{channel::Role, jit};
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 pub const PAGE: usize = 4096;
@@ -24,11 +24,26 @@ pub const LINUX_END: usize = if NODE {
 } else {
     48 << 20
 };
-#[repr(align(4096))]
-pub struct LinuxPages([AtomicU8; LINUX_END - HIGH_BASE]);
+const JIT_BYTES: usize = if NODE { jit::BACKED } else { 0 };
+// One guest page table covers the entire physically backed code window.
+const JIT_PT: usize = 0x50000;
+const USER_PTE: u64 = 0x67; // present, writable, user, accessed, dirty
+const STAGING_PTE: u64 = USER_PTE | (1 << 9); // software-owned marker
+
+const _: () = assert!(0x6000 + (LINUX_END / STACK_TOP) * PAGE <= JIT_PT);
+#[repr(C, align(4096))]
+pub struct LinuxPages(
+    [AtomicU8; LINUX_END - HIGH_BASE],
+    [AtomicU8; JIT_BYTES],
+    AtomicUsize,
+);
 impl LinuxPages {
     pub const fn new() -> Self {
-        Self([const { AtomicU8::new(0) }; LINUX_END - HIGH_BASE])
+        Self(
+            [const { AtomicU8::new(0) }; LINUX_END - HIGH_BASE],
+            [const { AtomicU8::new(0) }; JIT_BYTES],
+            AtomicUsize::new(0),
+        )
     }
 }
 
@@ -68,6 +83,108 @@ impl Ram {
         let mut ram = Self::new();
         ram.3 = Some(high);
         ram
+    }
+    pub fn reserve_code_range(&self, len: usize) -> Result<usize, i32> {
+        let high = self.3.filter(|_| NODE).ok_or(12)?;
+        let size = len.checked_next_multiple_of(PAGE).ok_or(12)?;
+        if !(jit::BACKED..=jit::MAX_RESERVATION).contains(&size) {
+            return Err(12);
+        }
+        high.2
+            .compare_exchange(0, size, Relaxed, Relaxed)
+            .map_err(|_| 12)?;
+        Ok(jit::BASE)
+    }
+    pub fn release_code_range(&self, address: usize, len: usize) -> Result<(), i32> {
+        let high = self.3.filter(|_| NODE).ok_or(22)?;
+        let offset = address.checked_sub(jit::BASE).ok_or(22)?;
+        let end = offset
+            .checked_add(len.checked_next_multiple_of(PAGE).ok_or(22)?)
+            .ok_or(22)?;
+        if len == 0 || offset % PAGE != 0 || end != high.2.load(Relaxed) {
+            return Err(22);
+        }
+        for i in (offset / PAGE)..(end.min(jit::BACKED) / PAGE) {
+            self.word(JIT_PT + i * 8, 0);
+        }
+        high.2.store(offset, Relaxed);
+        Ok(())
+    }
+    fn code_pte(&self, index: usize) -> u64 {
+        let mut bytes = [0; 8];
+        self.read(JIT_PT + index * 8, &mut bytes);
+        u64::from_le_bytes(bytes)
+    }
+    pub fn prepare_code(&self, address: usize, len: usize, protection: u64) -> Result<(), i32> {
+        let high = self.3.filter(|_| NODE).ok_or(22)?;
+        let pages = jit::backed_pages(address, len).ok_or(12)?;
+        if pages.end * PAGE > high.2.load(Relaxed) {
+            return Err(12);
+        }
+        let state = jit::PageState::prepare(protection).ok_or(13)?;
+        for i in pages {
+            if self.code_pte(i) == 0 && state != jit::PageState::Uncommitted {
+                for b in &high.1[i * PAGE..(i + 1) * PAGE] {
+                    b.store(0, Relaxed);
+                }
+            }
+            self.set_code_pte(i, state);
+        }
+        Ok(())
+    }
+    fn set_code_pte(&self, i: usize, state: jit::PageState) {
+        let addr = jit::BASE + i * PAGE;
+        // The only user mapping selects exactly one immutable EPT leaf.
+        // The guest cannot write its own page tables. The VM-wide rendezvous
+        // stops its vCPUs; VPID and global PTEs are disabled.
+        let pte = match state {
+            jit::PageState::Uncommitted => 0,
+            jit::PageState::Data => addr as u64 | USER_PTE,
+            jit::PageState::Staging => addr as u64 | STAGING_PTE,
+            jit::PageState::Published => (addr + jit::BACKED) as u64 | USER_PTE,
+        };
+        self.word(JIT_PT + i * 8, pte);
+    }
+    pub fn code_fault(&self, physical: usize, access: u64) -> bool {
+        if !NODE || self.3.is_none() {
+            return false;
+        }
+        let page = physical & !(PAGE - 1);
+        let Some(offset) = page.checked_sub(jit::BASE) else {
+            return false;
+        };
+        if offset >= 2 * jit::BACKED {
+            return false;
+        }
+        let i = (offset % jit::BACKED) / PAGE;
+        let pte = self.code_pte(i);
+        // A sibling may have handled the same fault while this core was
+        // waiting for the VM-wide rendezvous. Retry its current mapping.
+        let writable = (jit::BASE + i * PAGE) as u64;
+        if (access & 7 == 4
+            && offset < jit::BACKED
+            && pte == (writable + jit::BACKED as u64 | USER_PTE))
+            || (matches!(access & 7, 2 | 3)
+                && offset >= jit::BACKED
+                && pte == (writable | STAGING_PTE))
+        {
+            return true;
+        }
+        let next = match access & 7 {
+            4 if offset < jit::BACKED && pte == (page as u64 | STAGING_PTE) => {
+                jit::PageState::Staging.publish()
+            }
+            2 | 3 if offset >= jit::BACKED && pte == (page as u64 | USER_PTE) => {
+                jit::PageState::Published.reopen()
+            }
+            _ => None,
+        };
+        if let Some(state) = next {
+            self.set_code_pte(i, state);
+            true
+        } else {
+            false
+        }
     }
     fn bytes(&self, addr: usize, len: usize) -> Option<&[AtomicU8]> {
         let (backing, start) = if addr < STACK_TOP {
@@ -157,6 +274,49 @@ impl Ram {
         }
         Err(12)
     }
+    // Linux MADV_DONTNEED on private anonymous pages discards their contents.
+    // Validate the whole range before zeroing even when it is currently PROT_NONE.
+    pub fn discard(&self, addr: usize, len: usize) -> Result<(), i32> {
+        if !addr.is_multiple_of(PAGE) {
+            return Err(22);
+        }
+        let end = addr
+            .checked_add(len)
+            .and_then(|n| n.checked_next_multiple_of(PAGE))
+            .ok_or(22)?;
+        if len == 0 {
+            return Ok(());
+        }
+        if let Some(high) = self.3.filter(|_| NODE && addr >= jit::BASE) {
+            let pages = jit::backed_pages(addr, len).ok_or(12)?;
+            if pages.end * PAGE > high.2.load(Relaxed) {
+                return Err(12);
+            }
+            // Published pages may only change through the staging transition.
+            if pages
+                .clone()
+                .any(|i| self.code_pte(i) & !(PAGE as u64 - 1) >= (jit::BASE + jit::BACKED) as u64)
+            {
+                return Err(13);
+            }
+            for byte in &high.1[pages.start * PAGE..pages.end * PAGE] {
+                byte.store(0, Relaxed);
+            }
+            return Ok(());
+        }
+        if addr < HIGH_BASE
+            || end > self.limit()
+            || !(addr..end)
+                .step_by(PAGE)
+                .all(|p| self.1[p / PAGE].load(Relaxed) & ANONYMOUS != 0)
+        {
+            return Err(12);
+        }
+        for byte in self.bytes(addr, end - addr).ok_or(12)? {
+            byte.store(0, Relaxed);
+        }
+        Ok(())
+    }
     pub fn change_anonymous(&self, addr: usize, len: usize, prot: Option<u8>) -> Result<(), i32> {
         if addr % PAGE != 0 || len == 0 {
             return Err(22);
@@ -242,10 +402,13 @@ impl Ram {
             && (addr / PAGE..=end / PAGE).all(|p| self.1[p].load(Relaxed) & perm as u8 != 0)
     }
     pub fn is_syscall(&self, rip: usize) -> bool {
+        self.code_pair(rip, [0x0f, 0x05])
+    }
+    pub fn code_pair(&self, rip: usize, bytes: [u8; 2]) -> bool {
         self.permitted(rip, 2, EXEC)
             && self
                 .bytes(rip, 2)
-                .is_some_and(|v| v[0].load(Relaxed) == 0x0f && v[1].load(Relaxed) == 0x05)
+                .is_some_and(|v| v[0].load(Relaxed) == bytes[0] && v[1].load(Relaxed) == bytes[1])
     }
     pub fn read(&self, addr: usize, dst: &mut [u8]) -> bool {
         let Some(range) = self.bytes(addr, dst.len()) else {
@@ -277,6 +440,7 @@ pub struct Ept {
     pointers: Table,
     low_directory: Table,
     ram: [Table; LINUX_END / STACK_TOP],
+    code: [Table; if NODE { 2 } else { 0 }],
 }
 const ANONYMOUS: u8 = 8; // Software ownership bit, never copied into an EPT entry.
 const READ: u64 = 1;
@@ -290,6 +454,7 @@ impl Ept {
             pointers: Table::empty(),
             low_directory: Table::empty(),
             ram: [const { Table::empty() }; LINUX_END / STACK_TOP],
+            code: [const { Table::empty() }; if NODE { 2 } else { 0 }],
         }
     }
     pub fn pointer(&self) -> u64 {
@@ -333,6 +498,20 @@ impl Ept {
             ram.word(0x6000 + addr / PAGE * 8, addr as u64 | access);
         }
         self.map(ram, 0x1000, 0x6000 + ram.limit() / STACK_TOP * PAGE, READ)?;
+        if NODE && role == Role::Linux {
+            let high = ram.3?;
+            self.map(ram, JIT_PT, JIT_PT + PAGE, READ)?;
+            ram.word(0x3000 + jit::BASE / STACK_TOP * 8, JIT_PT as u64 | 0x27);
+            for (alias, table) in self.code.iter_mut().enumerate() {
+                self.low_directory.0[jit::BASE / STACK_TOP + alias] = table.addr() | 7;
+                for (page, slot) in table.0.iter_mut().enumerate() {
+                    *slot = high.1[page * PAGE..].as_ptr() as u64
+                        | WB
+                        | READ
+                        | if alias == 0 { WRITE } else { EXEC };
+                }
+            }
+        }
         for (i, desc) in [
             0,
             0,
@@ -451,11 +630,24 @@ impl Ept {
             let args: &[&[u8]] = match option_env!("LINUX_EXECUTABLE") {
                 Some("node") => &[
                     b"/node",
-                    b"--jitless",
+                    if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
+                        b"--allow-natives-syntax"
+                    } else {
+                        b"--no-concurrent-recompilation"
+                    },
                     b"--v8-pool-size=1",
                     b"--max-old-space-size=12",
                     b"-e",
-                    include_bytes!("../linux/node/http.js"),
+                    if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
+                        concat!(
+                            include_str!("../linux/node/jit-check.js"),
+                            "\n",
+                            include_str!("../linux/node/http.js")
+                        )
+                        .as_bytes()
+                    } else {
+                        include_bytes!("../linux/node/http.js")
+                    },
                 ],
                 Some("python") => match option_env!("LINUX_MODE") {
                     Some("socket") => &[
@@ -593,6 +785,26 @@ fn u64_at(b: &[u8], i: usize) -> Option<u64> {
 impl Ept {
     pub fn root_pointer_present(&self, index: usize) -> bool {
         self.pointers.0[index] & 7 != 0
+    }
+    pub fn jit_translation(&self, ram: &Ram, virtual_addr: usize) -> Option<(u64, u64)> {
+        let read_word = |address| {
+            let mut bytes = [0; 8];
+            ram.read(address, &mut bytes)
+                .then(|| u64::from_le_bytes(bytes))
+        };
+        let directory = read_word(0x3000 + virtual_addr / STACK_TOP * 8)?;
+        if directory & 5 != 5 {
+            return None;
+        }
+        let pte =
+            read_word((directory as usize & !(PAGE - 1)) + virtual_addr % STACK_TOP / PAGE * 8)?;
+        if pte & 5 != 5 {
+            return None;
+        }
+        let gpa = (pte as usize) & !(PAGE - 1);
+        let index = gpa.checked_sub(jit::BASE)? / STACK_TOP;
+        let leaf = *self.code.get(index)?.0.get(gpa % STACK_TOP / PAGE)?;
+        Some((leaf & !(PAGE as u64 - 1), leaf & 7))
     }
     pub fn permissions(&self, gpa: usize) -> u64 {
         if gpa < LINUX_END {

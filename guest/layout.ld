@@ -10,7 +10,10 @@ SECTIONS {
     .library 0x20000 : { KEEP(*(.python_library)) } :library
     ASSERT(. <= 0x100000, "Python library overlaps guest entry")
     . = 0x100000;
-    .text : { KEEP(*(.entry)) *(.text .text.*) } :code
+    .text : { KEEP(*(.entry)) *(.text .text.*)
+        /* CPL3 virtual halt ABI: the monitor recognizes HLT followed by RET. */
+        park_until_request = .; BYTE(0xf4) BYTE(0xc3)
+    } :code
     . = ALIGN(4096);
     .rodata : { *(.rodata .rodata.*) } :ro
     . = ALIGN(4096);

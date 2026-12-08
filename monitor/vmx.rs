@@ -124,7 +124,7 @@ impl Hardware {
         const MD_CLEAR: u32 = 1 << 10;
         let required = IBRS_IBPB
             | STIBP
-            | if crate::smp::enabled() {
+            | if crate::smp::enabled() && option_env!("SMP") != Some("pool") {
                 0
             } else {
                 FLUSH_L1D | MD_CLEAR
@@ -186,7 +186,8 @@ impl Hardware {
 }
 pub struct Cpu {
     pub regs: Registers,
-    pub threads: super::threads::Threads,
+    pub generation: u32,
+    quantum: u32,
     vmcs: Table,
     launched: bool,
     pub alive: bool,
@@ -195,11 +196,26 @@ impl Cpu {
     pub const fn new() -> Self {
         Self {
             regs: Registers::new(),
-            threads: super::threads::Threads::new(),
+            generation: 0,
+            quantum: 0,
             vmcs: Table::empty(),
             launched: false,
             alive: false,
         }
+    }
+    // VMCLEAR writes cached guest state back and leaves the VMCS inactive.
+    // The current owner must complete this operation before another loads it.
+    pub fn detach(&mut self) -> Option<()> {
+        let addr = self.vmcs.addr();
+        let b: u8;
+        unsafe {
+            asm!("vmclear [{p}]","setna {b}",p=in(reg)&addr,b=out(reg_byte)b,options(nostack));
+        }
+        if b != 0 {
+            return None;
+        }
+        self.launched = false;
+        Some(())
     }
     pub fn select(&self) -> Option<()> {
         let addr = self.vmcs.addr();
@@ -209,13 +225,13 @@ impl Cpu {
         }
         (b == 0).then_some(())
     }
-    pub fn run(&mut self) -> Option<(u64, bool)> {
+    pub fn run(&mut self, changed_vm: bool) -> Option<(u64, bool)> {
         self.select()?;
-        vmcs::reload_timer()?;
+        vmcs::reload_timer(self.quantum)?;
         // SWAPGS accesses an MSR outside the VMCS. No guest inherits another
         // domain's alternate GS base. The monitor itself never uses SWAPGS.
         write_msr(MsrWrite::ClearKernelGs);
-        if !crate::smp::enabled() {
+        if changed_vm {
             write_msr(MsrWrite::PredictorBarrier); // IA32_PRED_CMD.IBPB
             write_msr(MsrWrite::FlushL1d); // IA32_FLUSH_CMD.L1D_FLUSH also clears MDS buffers
         }
@@ -240,19 +256,35 @@ mod vmcs {
         (bad == 0).then_some(())
     }
     impl Cpu {
-        pub fn init(&mut self, hw: &Hardware, ept: u64, start: (u64, u64)) -> Option<()> {
+        pub fn attach(&mut self, hw: &Hardware) -> Option<()> {
+            self.select()?;
+            for (field, value) in [
+                (HOST_CR0, cr0()),
+                (HOST_CR3, cr3()),
+                (HOST_CR4, cr4()),
+                (HOST_TR_BASE, hw.tr),
+                (HOST_GDTR_BASE, hw.gdt),
+                (HOST_IDTR_BASE, hw.idt),
+                (HOST_PAT, msr(MsrRead::Pat)),
+                (HOST_EFER, hw.efer),
+            ] {
+                write(field, value)?;
+            }
+            Some(())
+        }
+        pub fn init(
+            &mut self,
+            hw: &Hardware,
+            ept: u64,
+            start: (u64, u64),
+            quantum: u32,
+        ) -> Option<()> {
+            self.quantum = quantum;
             self.alive = true;
             self.regs.fx[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
             self.regs.fx[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
             self.vmcs.0[0] = hw.revision.into();
-            let addr = self.vmcs.addr();
-            let b: u8;
-            unsafe {
-                asm!("vmclear [{p}]","setna {b}",p=in(reg)&addr,b=out(reg_byte)b,options(nostack));
-            }
-            if b != 0 {
-                return None;
-            }
+            self.detach()?;
             self.select()?;
             write(HOST_RIP, vm_exit as *const () as u64)?;
             // External interrupts, NMIs, preemption timer. All port I/O, MSRs,
@@ -268,19 +300,26 @@ mod vmcs {
             const CR8: u32 = (1 << 19) | (1 << 20);
             const MOV_DR: u32 = 1 << 23;
             const IO: u32 = 1 << 24;
+            // Intel SDM vol. 3C: secondary PLE is ignored above CPL0.
+            // Our guests run at CPL3 and signal an idle poll with PAUSE.
+            const PAUSE_EXITING: u32 = 1 << 30;
             const SECONDARY: u32 = 1 << 31;
 
             write(
                 CPU_CONTROLS,
                 control(
                     MsrRead::TruePrimaryControls,
-                    HLT | RDPMC | RDTSC | CR3 | CR8 | MOV_DR | IO | SECONDARY,
+                    HLT | RDPMC | RDTSC | CR3 | CR8 | MOV_DR | IO | PAUSE_EXITING | SECONDARY,
                 )?,
             )?;
-            write(
-                SECONDARY_CONTROLS,
-                control(MsrRead::SecondaryControls, (1 << 1) | (1 << 6))?,
-            )?; // EPT and WBINVD exiting
+            let secondary = control(MsrRead::SecondaryControls, (1 << 1) | (1 << 6))?;
+            const ENABLE_VPID: u64 = 1 << 5;
+            // The Linux VM changes guest PTEs between entries and relies on the
+            // architectural VM-entry invalidation provided when VPID is off.
+            if secondary & ENABLE_VPID != 0 {
+                return None;
+            }
+            write(SECONDARY_CONTROLS, secondary)?; // EPT and WBINVD exiting
             write(
                 EXIT_CONTROLS,
                 control(
@@ -349,7 +388,7 @@ mod vmcs {
                 (GUEST_INTERRUPTIBILITY, 0),
                 (GUEST_ACTIVITY, 0),
                 (GUEST_SYSENTER_CS, 0),
-                (PREEMPTION_TIMER, QUANTUM),
+                (PREEMPTION_TIMER, u64::from(quantum)),
             ] {
                 write(f, v)?;
             }
@@ -368,9 +407,8 @@ mod vmcs {
             Some(())
         }
     }
-    const QUANTUM: u64 = 64000;
-    pub(super) fn reload_timer() -> Option<()> {
-        write(PREEMPTION_TIMER, QUANTUM)
+    pub(super) fn reload_timer(quantum: u32) -> Option<()> {
+        write(PREEMPTION_TIMER, u64::from(quantum))
     }
     #[derive(Clone, Copy)]
     pub struct UserState {

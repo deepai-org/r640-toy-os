@@ -53,6 +53,21 @@ pub fn run() -> ! {
                             continue;
                         }
                         #[cfg(linux_diagnostic)]
+                        if &frame[UDP_DATA..n] == b"vm-quies"
+                            || (n == UDP_DATA + 32
+                                && frame[UDP_DATA..n].starts_with(b"vm-cores-v2"))
+                        {
+                            let start = if n == UDP_DATA + 32 { 160 } else { 192 };
+                            for (dst, byte) in frame[UDP_DATA..n]
+                                .iter_mut()
+                                .zip(&crate::link::LINUX_REPORT[start..])
+                            {
+                                *dst = byte.load(core::sync::atomic::Ordering::Relaxed);
+                            }
+                            driver.send(&frame[..n]);
+                            continue;
+                        }
+                        #[cfg(linux_diagnostic)]
                         if sockets.console(&mut frame[UDP_DATA..n]) {
                             driver.send(&frame[..n]);
                             continue;
@@ -123,5 +138,6 @@ pub fn run() -> ! {
                 }
             }
         }
+        core::hint::spin_loop();
     }
 }

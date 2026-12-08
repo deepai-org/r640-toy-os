@@ -33,6 +33,8 @@ pub fn run() -> ! {
                 b"bare"
             });
             kernel.send(&reply);
+        } else {
+            crate::link::park_until_request();
         }
     }
 }

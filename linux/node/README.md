@@ -4,7 +4,7 @@ This demo embeds the published x86-64 static Node.js v22.23.5 executable
 from [yao-pkg/pkg-fetch v3.6](https://github.com/yao-pkg/pkg-fetch/releases/tag/v3.6).
 The payload Dockerfile checks the release asset's SHA-256. The monitor loads the
 static PIE into the Linux process VM, where musl applies its relocations.
-Node runs the script in `http.js` with V8's JIT disabled and reads
+Node runs the script in `http.js` and reads
 `/www/hello.txt` through the kernel sibling. The script listens on TCP 8080.
 
 Build from the repository root. Use an output directory outside the build
@@ -28,22 +28,39 @@ python3 linux/python/check-files.py 192.168.1.253 --overlap --node-version v22.2
 
 The kernel sibling owns the bounded epoll, notification pipe and eventfd
 tables. The monitor copies event records across the VM boundary. The Node
-configuration reserves 128 MiB of private high memory, uses one V8 pool
+configuration sets the private heap address limit to 128 MiB, uses one V8 pool
 worker and caps V8 old space at 12 MiB. This demo exercises the HTTP server
 and its startup path. General Node packages, asynchronous signal delivery,
-native addons and the optimizing JIT require separate compatibility work.
+and native addons require separate compatibility work.
 
 The file server exposes the executable name and size for the runtime’s self-open during bootstrap. Reading the ELF through that descriptor returns EOPNOTSUPP.
 
 For a quick payload test on the arm64 development VM, run
 `sudo linux/node/check-qemu.sh /tmp/r640-node/node`. It starts QEMU user
 mode as UID 65534 in a temporary filesystem and a private loopback network,
-checks the file, 404, runtime version and overlapping clients, then exits.
+forces V8 to optimize a function, verifies its result and optimization status,
+then checks the file, 404, runtime version and overlapping clients.
 This path uses the host Linux syscall implementation.
 
-On December 8, 2026, R640 DV768M2 booted the production image with diagnostics
+On December 8, 2026, R640 DV768M2 booted the earlier JIT-disabled production image with diagnostics
 disabled. Clients on the LAN and over WireGuard both passed the file, version,
 404 and overlapping-client checks. The production EFI SHA-256 was
 `6dc3e6f780499d4e049e848d77486c169605c7e8dc9d003596d6adabe0948166`.
 Normal PXE configuration was restored and compared byte-for-byte with its
 pre-test snapshot after the transfer.
+
+The Node image supports a sparse V8 code reservation at 256 MiB with 2 MiB
+of physical backing. V8's code permission request prepares writable,
+non-executable staging pages there. An instruction-fetch EPT exit invokes
+the monitor's publication operation. The monitor switches the sole guest PTE
+to a read/execute EPT mapping of that page. A later write faults and switches
+the PTE back to writable staging. No guest PTE exposes the other mapping.
+The monitor obtains exclusive control over the Linux VM’s translations and
+waits for peer vCPUs to exit before switching mappings. VPID is disabled and
+the PTEs are non-global, so re-entry discards stale guest translations. The monitor keeps
+ordinary heap, anonymous data, stacks and other guests outside this path.
+
+Diagnostic Node images run `jit-check.js` before starting the HTTP server.
+The optimization intrinsics are enabled only for that check. The diagnostic
+image on R640 DV768M2 reported `V8 optimized result: 42`; the HTTP checks
+then passed over WireGuard and the LAN.

@@ -33,6 +33,19 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         ):
             print(name, fd, hex(flags), path.rstrip(b"\0"), result)
     if args.threads:
+        client.send(b"vm-cores-v2".ljust(32,b"\0"))
+        try:
+            masks = struct.unpack("<8I", client.recv(33))
+            if len(masks) == 8:
+                print("cores seen by vCPU:", dict(zip(("app", "kernel", "nic", "web", "linux0", "linux1", "linux2", "linux3"), map(hex, masks))))
+        except socket.timeout:
+            pass
+        client.send(b"vm-quies")
+        try:
+            stops, mask = struct.unpack("<II", client.recv(9))
+            print(f"completed rendezvous with active peers: {stops}, peer core mask {mask:#x}")
+        except socket.timeout:
+            pass
         client.send(b"linux-threads-v1".ljust(64, b"\0"))
         sample = client.recv(65)
         for i, (number, result) in enumerate(struct.iter_unpack("<Qq", sample)):

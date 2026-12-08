@@ -69,6 +69,8 @@ pub fn run() -> ! {
                     core::hint::spin_loop();
                 }
             }
+        } else {
+            crate::link::park_until_request();
         }
     }
 }

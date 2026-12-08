@@ -54,47 +54,52 @@ impl Threads {
             actions: [[0; 32]; 64],
         }
     }
-    pub fn schedule(&mut self, regs: &mut Registers) -> Option<bool> {
-        let current = self.active;
-        if self.next_id == 2 && self.slots[current].wait.is_none() {
-            return Some(self.slots[current].id != 0);
+    pub fn live_mask(&self) -> usize {
+        self.slots
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (slot, t)| mask | (usize::from(t.id != 0) << slot))
+    }
+    pub fn retire_group(&mut self) {
+        for t in &mut self.slots {
+            t.id = 0;
         }
-        for distance in 1..=MAX_THREADS {
-            let i = (current + distance) % MAX_THREADS;
-            let t = &mut self.slots[i];
-            if t.id == 0 {
-                continue;
-            }
-            if let Some(w) = t.wait {
-                let Some((clock, end)) = w.deadline else {
-                    continue;
-                };
-                if millis(clock)? < end {
-                    continue;
-                }
-                t.wait = None;
-                if i == current {
-                    regs.gpr[0] = (-110i64) as u64;
-                } else {
-                    t.regs.gpr[0] = (-110i64) as u64;
-                }
-            }
-            if i != current {
-                self.slots[current].state = vmx::user_state()?;
-                self.slots[current].regs = regs.clone();
-                self.slots[i].state.restore()?;
-                *regs = self.slots[i].regs.clone();
-                self.active = i;
-            }
-            return Some(true);
+    }
+    pub fn select_live(&mut self, slot: usize, generation: u32) -> bool {
+        self.active = slot;
+        generation != 0 && self.slots[slot].id == generation
+    }
+    pub fn prepare(
+        &mut self,
+        slot: usize,
+        generation: &mut u32,
+        ram: &Ram,
+        regs: &mut Registers,
+    ) -> Option<bool> {
+        self.active = slot;
+        let t = &mut self.slots[slot];
+        if t.id == 0 {
+            return Some(false);
         }
-        Some(false)
+        if *generation != t.id {
+            t.state.restore()?;
+            *regs = t.regs.clone();
+            *generation = t.id;
+        }
+        if let Some(w) = t.wait {
+            let Some((clock, end)) = w.deadline else {
+                return Some(false);
+            };
+            if millis(clock)? < end {
+                return Some(false);
+            }
+            t.wait = None;
+            regs.gpr[0] = (-110i64) as u64;
+        }
+        Some(t.syscall.ready(ram, &mut regs.gpr[0]))
     }
     pub fn syscall(&mut self) -> &mut super::linux::Process {
         &mut self.slots[self.active].syscall
-    }
-    pub fn diagnostic_slot(&self) -> usize {
-        self.active
     }
     fn wake(&mut self, addr: usize, max: u32, bits: u32) -> u64 {
         let mut woke = 0;

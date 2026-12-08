@@ -2,12 +2,15 @@
 mod acpi;
 #[allow(dead_code)]
 mod channel;
+mod lock;
 #[allow(dead_code)]
 mod memory;
 #[path = "../src/mmio.rs"]
 #[allow(dead_code)]
 mod mmio;
 mod pcie;
+mod rendezvous;
+mod runqueue;
 #[allow(dead_code)]
 mod vtd;
 use memory::{Ept, Ram, DMA, ENTRY, PAGE, STACK_TOP};
@@ -97,6 +100,30 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert_ne!(ept.permissions(addr) & 6, 6, "writable executable page");
         }
         if role == channel::Role::Linux {
+            if memory::NODE {
+                let ram = &RAM[i];
+                let addr = jit::BASE;
+                let size = 512 << 20;
+                assert_eq!(ram.prepare_code(addr, PAGE, 7), Err(12));
+                assert_eq!(ram.reserve_code_range(size), Ok(addr));
+                assert_eq!(ram.reserve_code_range(size), Err(12));
+                assert!(ram.prepare_code(addr, PAGE, 3).is_ok());
+                assert!(!ram.code_fault(addr, 4));
+                assert!(ram.prepare_code(addr, PAGE, 7).is_ok());
+                let (backing, perms) = ept.jit_translation(ram, addr).unwrap();
+                assert_eq!(perms, 3);
+                assert_eq!(ept.jit_translation(ram, addr + jit::BACKED), None);
+                assert!(ram.code_fault(addr + jit::BACKED, 2)); // stale write exit
+                assert!(ram.code_fault(addr, 4));
+                assert!(ram.code_fault(addr, 4)); // stale fetch exit
+                assert_eq!(ept.jit_translation(ram, addr), Some((backing, 5)));
+                assert_eq!(ram.discard(addr, PAGE), Err(13));
+                assert!(ram.code_fault(addr + jit::BACKED, 2));
+                assert_eq!(ept.jit_translation(ram, addr), Some((backing, 3)));
+                assert!(ram.release_code_range(addr, size).is_ok());
+                assert_eq!(ept.jit_translation(ram, addr), None);
+                assert!(!ram.code_fault(addr, 4));
+            }
             let base = if RAM[i].start(role).0 >= 4 << 20 {
                 4 << 20
             } else {
@@ -145,6 +172,25 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 .change_anonymous(mapping + PAGE, PAGE, Some(3))
                 .unwrap();
             assert!(RAM[i].user_range(mapping + PAGE, 1, true));
+            for prot in [4, 5, 7] {
+                let mut regs = [0; 15];
+                regs[0] = 10;
+                regs[5] = (mapping + PAGE) as u64;
+                regs[4] = PAGE as u64;
+                regs[3] = prot;
+                assert_eq!(linux::Process::new(0).call(&RAM[i], &mut regs), Some(true));
+                assert_eq!(regs[0] as i64, -22);
+                assert_eq!(ept.permissions(mapping + PAGE), 3);
+                assert!(!RAM[i].code_fault(mapping + PAGE, 4));
+            }
+            RAM[i].write(mapping + PAGE, &[99]);
+            assert_eq!(RAM[i].discard(mapping + PAGE, 2 * PAGE), Err(12));
+            let mut value = [0];
+            RAM[i].read(mapping + PAGE, &mut value);
+            assert_eq!(value, [99]);
+            assert_eq!(RAM[i].discard(mapping, PAGE * 2), Ok(()));
+            RAM[i].read(mapping + PAGE, &mut value);
+            assert_eq!(value, [0]);
             assert_eq!(RAM[i].program_break(mapping + PAGE), floor + PAGE);
             assert!(RAM[i].change_anonymous(base, PAGE, Some(3)).is_err());
             RAM[i].change_anonymous(mapping, 2 * PAGE, None).unwrap();
@@ -331,15 +377,30 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
     assert_eq!(pool.call(&RAM, &mut regs), Some((-22i64) as u64));
     regs.gpr[7] = sp - 128;
     assert_eq!(pool.call(&RAM, &mut regs), Some(2));
-    assert_eq!(pool.schedule(&mut regs), Some(true));
-    assert_eq!(regs.gpr[0], 0);
-    regs.gpr[0] = 202;
-    regs.gpr[5] = sp - 16;
-    regs.gpr[4] = 128;
-    regs.gpr[3] = 2;
-    regs.gpr[9] = 0;
-    assert_eq!(pool.call(&RAM, &mut regs), Some(0));
-    pool.schedule(&mut regs).unwrap();
+    assert_eq!(pool.live_mask(), 0b11);
+    let mut parent_generation = 1;
+    let mut child_generation = 0;
+    let mut child = vmx::Registers::new();
+    assert_eq!(
+        pool.prepare(1, &mut child_generation, &RAM, &mut child),
+        Some(true)
+    );
+    assert_eq!(child_generation, 2);
+    assert_eq!(child.gpr[0], 0);
+    child.gpr[0] = 202;
+    child.gpr[5] = sp - 16;
+    child.gpr[4] = 128;
+    child.gpr[3] = 2;
+    child.gpr[9] = 0;
+    assert_eq!(pool.call(&RAM, &mut child), Some(0));
+    assert_eq!(
+        pool.prepare(1, &mut child_generation, &RAM, &mut child),
+        Some(false)
+    );
+    assert_eq!(
+        pool.prepare(0, &mut parent_generation, &RAM, &mut regs),
+        Some(true)
+    );
     regs.gpr[0] = 186;
     assert_eq!(pool.call(&RAM, &mut regs), Some(1));
     regs.gpr[0] = 202;
@@ -347,9 +408,13 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
     regs.gpr[4] = 129;
     regs.gpr[3] = 1;
     assert_eq!(pool.call(&RAM, &mut regs), Some(1));
-    pool.schedule(&mut regs).unwrap();
-    regs.gpr[0] = 60;
-    assert_eq!(pool.call(&RAM, &mut regs), Some(0));
+    assert_eq!(
+        pool.prepare(1, &mut child_generation, &RAM, &mut child),
+        Some(true)
+    );
+    child.gpr[0] = 60;
+    assert_eq!(pool.call(&RAM, &mut child), Some(0));
+    assert_eq!(pool.live_mask(), 1);
     let mut tid = [255; 4];
     RAM.read(sp as usize - 16, &mut tid);
     assert_eq!(tid, [0; 4]);
@@ -448,5 +513,6 @@ fn epoll_preserves_the_token_and_drops_watches_when_descriptors_are_reused() {
     assert_eq!(events.write(writer, b"x"), -32);
 }
 
+mod jit;
 #[path = "syscall_fuzz.rs"]
 mod syscall_fuzz;

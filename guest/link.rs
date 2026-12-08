@@ -41,8 +41,14 @@ pub static FAULT_REPORT: core::sync::atomic::AtomicU8 = core::sync::atomic::Atom
 #[cfg(all(role = "kernel", linux_diagnostic))]
 #[link_section = ".ipc.report"]
 #[no_mangle]
-pub static LINUX_REPORT: [core::sync::atomic::AtomicU8; 160] =
-    [const { core::sync::atomic::AtomicU8::new(0) }; 160];
+pub static LINUX_REPORT: [core::sync::atomic::AtomicU8; 200] =
+    [const { core::sync::atomic::AtomicU8::new(0) }; 200];
+
+#[cfg(any(role = "app", role = "web"))]
+unsafe extern "C" {
+    // Linked HLT/RET stub, which parks only the calling service.
+    pub safe fn park_until_request();
+}
 
 pub struct Link {
     endpoint: Endpoint<'static>,
@@ -97,7 +103,23 @@ impl Link {
         Self::open(Direction::Request)
     }
     pub fn send(&self, bytes: &[u8]) -> bool {
-        self.endpoint.send(bytes)
+        let sent = self.endpoint.send(bytes);
+        #[cfg(role = "kernel")]
+        if sent {
+            let target = match self.endpoint.outbound {
+                Direction::Request => Some(0),
+                Direction::WebRequest => Some(3),
+                _ => None,
+            };
+            if let Some(target) = target {
+                core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                core::hint::black_box(core::arch::x86_64::__cpuid_count(
+                    channel::DOORBELL_LEAF,
+                    target,
+                ));
+            }
+        }
+        sent
     }
     pub fn receive(&mut self) -> Option<&[u8]> {
         let channel::Received::Message(size) = self.endpoint.receive(&mut self.scratch) else {

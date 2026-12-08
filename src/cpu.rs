@@ -38,7 +38,8 @@ const fn initial_gdt() -> [AtomicU64; 5] {
 }
 pub(crate) static GDT: [AtomicU64; 5] = initial_gdt();
 // GDTR retains a pointer after LGDT returns. Each AP owns a permanent table.
-pub(crate) static AP_GDTS: [[AtomicU64; 5]; 4] = [const { initial_gdt() }; 4];
+pub(crate) static AP_GDTS: [[AtomicU64; 5]; crate::monitor::CORES - 1] =
+    [const { initial_gdt() }; crate::monitor::CORES - 1];
 /// # Safety
 /// Boot services must have exited, TABLES must be initialized, and the
 /// firmware memory map must be retired so the BSP can reuse it as its stack.
@@ -145,6 +146,7 @@ pub(crate) fn msr(register: MsrRead) -> u64 {
 }
 #[derive(Clone, Copy)]
 pub(crate) enum Ipi {
+    Nmi,
     InitAssert,
     InitDeassert,
     Startup(u8),
@@ -152,6 +154,7 @@ pub(crate) enum Ipi {
 impl Ipi {
     pub fn bits(self) -> u32 {
         match self {
+            Self::Nmi => 0x4400, // physical destination, assert, NMI delivery
             Self::InitAssert => 0xc500,
             Self::InitDeassert => 0x8500,
             Self::Startup(vector) => 0x600 | u32::from(vector),

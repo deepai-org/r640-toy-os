@@ -206,6 +206,40 @@ impl Process {
         let mut size = HEADER;
         let mut expected = Reply::Scalar;
         let error = match nr {
+            28 if c == 4 => {
+                gpr[0] = ram
+                    .discard(a as usize, b as usize)
+                    .err()
+                    .map_or(0, |e| (-i64::from(e)) as u64);
+                return Some(true);
+            }
+            // V8 reserves a sparse virtual code range separately from its heap.
+            9 if super::memory::NODE
+                && c == 0
+                && gpr[9] == 0x4022
+                && gpr[7] as i32 == -1
+                && gpr[8] == 0
+                && b >= 512 << 20 =>
+            {
+                gpr[0] = ram
+                    .reserve_code_range(b as usize)
+                    .map_or_else(|e| (-i64::from(e)) as u64, |p| p as u64);
+                return Some(true);
+            }
+            10 | 11
+                if super::memory::NODE
+                    && (super::jit::BASE..super::jit::BASE + super::jit::MAX_RESERVATION)
+                        .contains(&(a as usize)) =>
+            {
+                // A request with PROT_EXEC only stages code. No syscall can publish it.
+                let result = if nr == 11 {
+                    ram.release_code_range(a as usize, b as usize)
+                } else {
+                    ram.prepare_code(a as usize, b as usize, c)
+                };
+                gpr[0] = result.err().map_or(0, |e| (-i64::from(e)) as u64);
+                return Some(true);
+            }
             9 if !matches!(c, 0 | 1 | 3)
                 || gpr[9] & !0x24000 != 0x22
                 || gpr[7] as i32 != -1

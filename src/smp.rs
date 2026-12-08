@@ -30,16 +30,18 @@ unsafe extern "C" {
     safe static ap_blob: [u8; TRAMPOLINE_BYTES];
 }
 pub fn enabled() -> bool {
-    matches!(option_env!("SMP"), Some("1" | "cross"))
+    matches!(option_env!("SMP"), Some("1" | "cross" | "pool"))
 }
 static LAUNCH_STACK: AtomicU64 = AtomicU64::new(0);
 static LAUNCH_INDEX: AtomicU64 = AtomicU64::new(0);
 static LOW: AtomicU64 = AtomicU64::new(0);
-static IDS: [AtomicU32; 5] = [const { AtomicU32::new(u32::MAX) }; 5];
+use crate::monitor::CORES;
+static IDS: [AtomicU32; CORES] = [const { AtomicU32::new(u32::MAX) }; CORES];
 static ARRIVED: AtomicU32 = AtomicU32::new(0);
 #[repr(align(4096))]
 struct Stack([AtomicU8; 256 * 1024]);
-static STACKS: [Stack; 4] = [const { Stack([const { AtomicU8::new(0) }; 256 * 1024]) }; 4];
+static STACKS: [Stack; CORES - 1] =
+    [const { Stack([const { AtomicU8::new(0) }; 256 * 1024]) }; CORES - 1];
 
 pub fn choose(madt: &[u8]) -> Option<()> {
     let smt = __cpuid_count(0xb, 0);
@@ -48,7 +50,7 @@ pub fn choose(madt: &[u8]) -> Option<()> {
         return None;
     }
     let bsp = smt.edx;
-    let mut ids = [bsp; 5];
+    let mut ids = [bsp; CORES];
     for n in 1..ids.len() {
         let cross = n == 2 && option_env!("SMP") == Some("cross");
         let mut entries = madt.get(44..)?;
@@ -66,7 +68,8 @@ pub fn choose(madt: &[u8]) -> Option<()> {
                 _ => continue,
             };
             if flags & 1 != 0
-                && ((id >> package.eax != bsp >> package.eax) == cross)
+                && (option_env!("SMP") == Some("pool")
+                    || (id >> package.eax != bsp >> package.eax) == cross)
                 && !ids[..n]
                     .iter()
                     .any(|other| other >> smt.eax == id >> smt.eax)
@@ -141,6 +144,15 @@ fn apic() -> Option<Apic> {
     // SAFETY: the enabled CPU-local APIC reports the architectural MMIO
     // base, and the host identity maps this page uncached.
     Some(Apic::Local(unsafe { crate::mmio::Mmio::new(base, PAGE) }?))
+}
+// Request a VM exit from the selected online cores. The VMX preemption
+// timer also guarantees an exit if an IPI arrives just before guest entry.
+pub fn kick(mask: usize) {
+    for (core, id) in IDS.iter().enumerate() {
+        if mask & (1 << core) != 0 {
+            let _ = ipi(id.load(Relaxed), crate::cpu::Ipi::Nmi);
+        }
+    }
 }
 fn ipi(id: u32, signal: crate::cpu::Ipi) -> Option<()> {
     match apic()? {

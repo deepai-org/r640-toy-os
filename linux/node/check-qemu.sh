@@ -14,8 +14,8 @@ unshare -n sh -se -- "$root" "$here" <<'SH'
 ip link set lo up
 ulimit -c 0
 PKG_EXECPATH=PKG_INVOKE_NODEJS chroot --userspec=65534:65534 "$1" /qemu \
-    -cpu max,vendor=GenuineIntel /node --jitless --v8-pool-size=1 \
-    --max-old-space-size=12 -e "$(cat "$2/http.js")" &
+    -cpu max,vendor=GenuineIntel /node --allow-natives-syntax --v8-pool-size=1 \
+    --max-old-space-size=12 -e "$(cat "$2/jit-check.js" "$2/http.js")" &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
 for i in $(seq 1 100); do

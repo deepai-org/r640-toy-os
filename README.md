@@ -4,13 +4,38 @@ A freestanding Rust hypervisor for a diskless Dell PowerEdge R640. UEFI PXE
 loads one executable containing the monitor and five independently linked
 x86-64 guests. After exiting boot services, the monitor takes control of the
 boot CPU, enters Intel VMX root mode, and starts all five guests in VMX
-non-root mode at CPL3. Only the monitor runs at ring 0. By default the NIC, kernel, UDP app and both HTTP tasks each run
-on a dedicated physical core on the boot socket. Use `--build-arg SMP=0`
-to time-share one core or `--build-arg SMP=cross` to place the UDP app across a socket boundary
-from the kernel. The monitor selects enabled ACPI processors using CPUID
-topology, excludes SMT siblings, and starts four secondary cores after
-firmware exit. Each core owns its VMXON region, host stack, GDT, TSS and
-active VMCS. Unsupported placement fails during startup.
+non-root mode at CPL3. Only the monitor runs at ring 0. By default one global run queue dispatches vCPUs on five physical cores
+(`SMP=pool`). The NIC stays on the core that owns its MMIO handle. The other
+VMs can run on all five cores. Each Linux thread has its own VMCS, registers
+and mailbox and shares its process's EPT. `SMP=1` pins each VM, `SMP=cross`
+pins the UDP app on the other socket, and `SMP=0` time-shares the boot core.
+`SMP_CORES` sizes the pool at build time (1–32 physical cores, default 5).
+Pool mode selects enabled physical cores from the ACPI table across sockets.
+`VM_CPU_MASKS` sets five comma-separated decimal core masks in pool mode
+(app, kernel, NIC, web, Linux). With five cores the default is `31,31,1,31,31`; the NIC
+requires mask 1. `VM_QUANTA` sets five positive VMX timer counts in
+the same order, defaulting to 64000 each. The monitor excludes SMT siblings. Each core owns its VMXON region, host
+stack, GDT and TSS.
+
+A queue claim reserves a vCPU until it yields or retires. Each vCPU's
+registers and VMCS have an independent ownership lock. Migration clears the
+VMCS on the old core before publishing the vCPU, loads it on the new core,
+and installs the new host state. Domain-switch speculation barriers run when
+successive VM entries on a core belong to different VMs. The timer bounds a
+turn. Guests yield a polling turn with PAUSE. The primary PAUSE-exiting
+control works at CPL3. Intel's secondary PAUSE-loop threshold applies at CPL0.
+The UDP app and native web service park on a CPL3 HLT/RET stub when their
+mailbox is empty. A kernel doorbell after message publication makes the
+receiver runnable. A pending bit preserves a notification arriving just before
+HLT. The NIC continues polling for external input.
+
+Linux clone, futex queues and mailbox state share a per-VM lock. For page
+permission changes the monitor closes Linux VM-entry admission, sends an NMI
+IPI to cores holding an entry permit, and waits for them to exit. A preemption
+timer also bounds a guest run if the IPI arrives just before entry. VPID is
+disabled. Re-entry therefore uses current guest page tables, including the
+selected write or execute mapping for V8 code. Other VMs retain their EPTs
+and devices throughout.
 
 | VM | Responsibility | Authority |
 |---|---|---|
@@ -268,8 +293,8 @@ use a dedicated core while polling. When guests time-share a core, a
 hypercall gives the scheduler an immediate chance to run the peer. A shared
 word alone leaves the peer waiting for timer-driven scheduling.
 
-These results describe warm, synchronous kernel/application exchanges with
-one outstanding request, under this VMM's scheduling policy. They do not
+These results were measured before the global run queue and doorbells, using
+warm synchronous kernel/application exchanges with one outstanding request. They do not
 measure streaming throughput, idle-to-active wakeup, or packet-sized shared
 buffers. [Per-batch results](benchmarks/r640-ipc.csv)
 
@@ -288,7 +313,7 @@ in the monitor. The current device assignment is static at boot.
 
 ### Unsafe Rust audit
 
-At this revision the repository has 48 explicit Rust `unsafe` blocks by source
+At this revision the repository has 49 explicit Rust `unsafe` blocks by source
 location. One is exclusive to the privileged-instruction fault diagnostic. Five belong
 to the sample musl executable and are absent when an upstream binary replaces it. There are no mutable statics.
 This inventory excludes assembly files, linker scripts and
@@ -303,6 +328,7 @@ dependencies.
 | Monitor CPU support | 7 | Hardware entropy, Descriptor tables, control register, MSRs, entry and halt |
 | Secondary CPU startup and APIC | 3 | Allocate and initialize trampoline pages from the linked assembly, construct the local APIC window |
 | VMX | 11 | VMCS, VMX entry/exit, host control registers and descriptor state |
+| Scheduler storage lock | 1 | Exclusive access after acquiring the atomic lock. Its separate Send-bound Sync implementation permits cross-core transfer. |
 | Checked MMIO | 2 | Volatile integer read and write after checking the entire access and alignment |
 | Clock and guest instructions | 3 | Monitor timestamp reader, guest panic trap, diagnostic privileged instruction |
 

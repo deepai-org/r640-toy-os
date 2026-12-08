@@ -11,8 +11,12 @@ const IMAGES: [&[u8]; 5] = [
     include_bytes!(concat!(env!("GUEST_DIR"), "/web.elf")),
     include_bytes!(env!("LINUX_HTTPD")),
 ];
-static EPTS: [core::sync::atomic::AtomicU64; 5] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 5];
+const LINUX_ID: usize = 4;
+const VCPUS: usize = LINUX_ID + channel::THREAD_SLOTS;
+static LIVE_THREADS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+static THREADS: super::lock::Lock<super::threads::Threads> =
+    super::lock::Lock::new(super::threads::Threads::new());
+static LINUX_TRANSLATIONS: super::rendezvous::Rendezvous = super::rendezvous::Rendezvous::new();
 static LINUX_PAGES: super::memory::LinuxPages = super::memory::LinuxPages::new();
 static RAM: [Ram; 5] = [
     Ram::new(),
@@ -21,10 +25,89 @@ static RAM: [Ram; 5] = [
     Ram::new(),
     Ram::with_linux_pages(&LINUX_PAGES),
 ];
+// VM memory and device ownership are initialized before a core enters this loop.
+static APP_BELL: super::runqueue::Doorbell = super::runqueue::Doorbell::new();
+static WEB_BELL: super::runqueue::Doorbell = super::runqueue::Doorbell::new();
+fn bell(id: usize) -> Option<&'static super::runqueue::Doorbell> {
+    match id {
+        0 => Some(&APP_BELL),
+        3 => Some(&WEB_BELL),
+        _ => None,
+    }
+}
+static RUN_QUEUE: super::runqueue::RunQueue = super::runqueue::RunQueue::new((1 << VCPUS) - 1);
+
+fn run_core(
+    eligible: usize,
+    mut run: impl FnMut(usize, &mut Option<Role>) -> Option<bool>,
+) -> Option<()> {
+    let mut cursor = 0;
+    let mut previous = None;
+    loop {
+        let live = ((1 << LINUX_ID) - 1)
+            | (LIVE_THREADS.load(core::sync::atomic::Ordering::Acquire) << LINUX_ID);
+        let sleeping = usize::from(APP_BELL.parked()) | (usize::from(WEB_BELL.parked()) << 3);
+        if let Some(turn) = RUN_QUEUE.claim(eligible & live & !sleeping, cursor) {
+            let id = turn.id();
+            cursor = id + 1;
+            match run(id, &mut previous) {
+                Some(true) => turn.yield_now(),
+                Some(false) => (),
+                None => {
+                    // Keep failed VMCS storage permanently pinned and retire
+                    // only this claim. Re-establish a clean domain on next entry.
+                    previous = None;
+                    if ROLES[id.min(LINUX_ID)] == Role::Nic {
+                        platform::command(false);
+                    }
+                }
+            }
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
+static CPUS: [super::lock::Lock<vmx::Cpu>; VCPUS] =
+    [const { super::lock::Lock::new(vmx::Cpu::new()) }; VCPUS];
+// Bit N permits execution on logical monitor core N. The NIC is served
+// by a core-local MMIO handle on the boot core.
+fn affinity(id: usize) -> usize {
+    let id = id.min(LINUX_ID);
+    if !crate::smp::enabled() {
+        return 1;
+    }
+    if option_env!("SMP") == Some("pool") {
+        return super::policy::MASKS[id] as usize;
+    }
+    [1 << 2, 1 << 1, 1, 1 << 3, 1 << 4][id]
+}
+fn serve_core(core: usize, hw: &vmx::Hardware, mut device: Option<&mut nic::Device>) -> Option<()> {
+    let eligible = (0..VCPUS)
+        .filter(|&id| affinity(id) & (1 << core) != 0)
+        .fold(0, |mask, id| mask | (1 << id));
+    run_core(eligible, |id, previous| {
+        CPUS[id].with(|cpu| {
+            // A queue claim grants execution time. The storage lock independently
+            // protects the VMCS and its registers from concurrent mutable access.
+            if !cpu.alive {
+                return Some(false);
+            }
+            let migrates = affinity(id).count_ones() > 1;
+            if migrates {
+                cpu.attach(hw)?;
+            }
+            let result = step(cpu, id, device.as_deref_mut(), previous, core);
+            if migrates {
+                cpu.detach()?;
+            }
+            result?;
+            Some(cpu.alive)
+        })?
+    })
+}
 struct Monitor {
     vmxon: Table,
     tss: vmx::HostTss,
-    cpus: [vmx::Cpu; 5],
     epts: [Ept; 5],
     domain: vtd::Domain,
 }
@@ -36,7 +119,6 @@ pub fn run() -> ! {
     let mut monitor = Monitor {
         vmxon: Table::empty(),
         tss: vmx::HostTss::new(),
-        cpus: [const { vmx::Cpu::new() }; 5],
         epts: [const { Ept::new() }; 5],
         domain: vtd::Domain::new(),
     };
@@ -65,12 +147,20 @@ impl Monitor {
             if role == Role::Nic {
                 dma_size = size;
             }
-            EPTS[i].store(
-                self.epts[i].pointer(),
-                core::sync::atomic::Ordering::Release,
-            );
-            if !crate::smp::enabled() || role == Role::Nic {
-                self.cpus[i].init(&hw, self.epts[i].pointer(), RAM[i].start(role))?;
+            for id in i..if i == LINUX_ID { VCPUS } else { i + 1 } {
+                CPUS[id].with(|cpu| {
+                    cpu.init(
+                        &hw,
+                        self.epts[i].pointer(),
+                        RAM[i].start(role),
+                        super::policy::QUANTA[i],
+                    )?;
+                    cpu.generation = if id == LINUX_ID { 1 } else { 0 };
+                    if affinity(id) != 1 {
+                        cpu.detach()?;
+                    }
+                    Some(())
+                })??;
             }
         }
         self.domain.install(
@@ -80,39 +170,76 @@ impl Monitor {
             dma_size,
         )?;
         if crate::smp::enabled() {
-            crate::smp::launch(1)?;
-            crate::smp::launch(2)?;
-            crate::smp::launch(3)?;
-            crate::smp::launch(4)?;
+            for index in 1..super::policy::CORES {
+                crate::smp::launch(index)?;
+            }
         }
         platform::command(true);
         let mut device = nic::Device::open(bar)?;
-        loop {
-            for (i, role) in ROLES.into_iter().enumerate() {
-                if crate::smp::enabled() && role != Role::Nic {
-                    continue;
-                }
-                let cpu = &mut self.cpus[i];
-                if !cpu.alive {
-                    continue;
-                }
-                step(cpu, role, Some(&mut device))?;
-            }
-        }
+        serve_core(0, &hw, Some(&mut device))
     }
 }
 
-fn step(cpu: &mut vmx::Cpu, role: Role, device: Option<&mut nic::Device>) -> Option<()> {
-    let ram = &RAM[4];
-    if role == Role::Linux {
+fn step(
+    cpu: &mut vmx::Cpu,
+    id: usize,
+    device: Option<&mut nic::Device>,
+    previous: &mut Option<Role>,
+    core: usize,
+) -> Option<()> {
+    let role = ROLES[id.min(LINUX_ID)];
+    let ram = &RAM[LINUX_ID];
+    let shares_core = !crate::smp::enabled() || option_env!("SMP") == Some("pool");
+    let changed_vm = shares_core && *previous != Some(role);
+    let (reason, ring3) = if role == Role::Linux {
+        let Some(_guest) = LINUX_TRANSLATIONS.enter(core) else {
+            return Some(());
+        };
         cpu.select()?;
-        if !cpu.threads.schedule(&mut cpu.regs)?
-            || !cpu.threads.syscall().ready(ram, &mut cpu.regs.gpr[0])
-        {
+        if !THREADS.wait(|g| g.prepare(id - LINUX_ID, &mut cpu.generation, ram, &mut cpu.regs))? {
             return Some(());
         }
+        cpu.run(changed_vm)?
+    } else {
+        cpu.run(changed_vm)?
+    };
+    let syscall_exit = role == Role::Linux
+        && reason == 0
+        && vmx::read(fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0306;
+    // Serialize monitor memory mutations after every core has acknowledged
+    // exit. VPID is disabled; re-entry starts from the updated page tables.
+    let mut peers = 0;
+    let _exclusive = (role == Role::Linux && (syscall_exit || reason == 48)).then(|| {
+        LINUX_TRANSLATIONS.stop(|mask| {
+            peers = mask;
+            crate::smp::kick(mask);
+        })
+    });
+    if option_env!("LINUX_DIAGNOSTIC") == Some("1") && peers != 0 {
+        let addr = channel::TEST_REPORT + 192;
+        let mut bytes = [0; 4];
+        RAM[1].read(addr, &mut bytes);
+        RAM[1].write(
+            addr,
+            &u32::from_le_bytes(bytes).saturating_add(1).to_le_bytes(),
+        );
+        RAM[1].read(addr + 4, &mut bytes);
+        RAM[1].write(
+            addr + 4,
+            &(u32::from_le_bytes(bytes) | peers as u32).to_le_bytes(),
+        );
     }
-    let (reason, ring3) = cpu.run()?;
+    *previous = Some(role);
+    if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
+        // CPU lock covers this vCPU’s mask. Record an actual VM run, after exit.
+        let addr = channel::TEST_REPORT + 160 + id * 4;
+        let mut bytes = [0; 4];
+        RAM[1].read(addr, &mut bytes);
+        let seen = u32::from_le_bytes(bytes);
+        if seen & (1 << core) == 0 {
+            RAM[1].write(addr, &(seen | (1 << core)).to_le_bytes());
+        }
+    }
     if role == Role::Linux
         && ring3
         && reason == 0
@@ -126,14 +253,28 @@ fn step(cpu: &mut vmx::Cpu, role: Role, device: Option<&mut nic::Device>) -> Opt
             vmx::resume_syscall(next)?;
             let nr = cpu.regs.gpr[0];
             let arg = cpu.regs.gpr[5];
-            if let Some(result) = cpu.threads.call(ram, &mut cpu.regs) {
-                cpu.regs.gpr[0] = result;
-            } else {
-                cpu.alive = cpu.threads.syscall().call(ram, &mut cpu.regs.gpr)?;
-            }
+            let alive = THREADS.wait(|group| {
+                if !group.select_live(id - LINUX_ID, cpu.generation) {
+                    return Some(false);
+                }
+                if let Some(ret) = group.call(ram, &mut cpu.regs) {
+                    cpu.regs.gpr[0] = ret;
+                    if matches!(nr, 56 | 60) {
+                        LIVE_THREADS
+                            .store(group.live_mask(), core::sync::atomic::Ordering::Release);
+                    }
+                    return Some(true);
+                }
+                let alive = group.syscall().call(ram, &mut cpu.regs.gpr)?;
+                if !alive {
+                    group.retire_group();
+                    LIVE_THREADS.store(0, core::sync::atomic::Ordering::Release);
+                }
+                Some(alive)
+            })?;
             if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
                 let report = channel::TEST_REPORT;
-                let trace = report + 96 + cpu.threads.diagnostic_slot() * 16;
+                let trace = report + 96 + (id - LINUX_ID) * 16;
                 RAM[1].write(trace, &nr.to_le_bytes());
                 RAM[1].write(trace + 8, &cpu.regs.gpr[0].to_le_bytes());
                 if cpu.regs.gpr[0] == (-38i64) as u64 {
@@ -145,7 +286,7 @@ fn step(cpu: &mut vmx::Cpu, role: Role, device: Option<&mut nic::Device>) -> Opt
                         RAM[1].write(report, &[1]);
                     }
                 }
-                if !cpu.alive {
+                if !alive {
                     RAM[1].write(report + 10, &(arg as u32).to_le_bytes());
                     RAM[1].write(report + 9, &[1]);
                 }
@@ -153,7 +294,40 @@ fn step(cpu: &mut vmx::Cpu, role: Role, device: Option<&mut nic::Device>) -> Opt
             return Some(());
         }
     }
+    if ring3
+        && role == Role::Linux
+        && reason == 48
+        && ram.code_fault(
+            vmx::read(fields::GUEST_PHYSICAL_ADDRESS)? as usize,
+            vmx::read(fields::EXIT_QUALIFICATION)?,
+        )
+    {
+        return Some(());
+    }
     const CPUID_EXIT: u64 = 10;
+    if ring3
+        && role == Role::Kernel
+        && reason == CPUID_EXIT
+        && cpu.regs.gpr[0] as u32 == channel::DOORBELL_LEAF
+    {
+        if let Some(bell) = bell(cpu.regs.gpr[2] as usize) {
+            bell.ring();
+        }
+        return vmx::advance();
+    }
+    if ring3
+        && (reason == 12
+            || (reason == 0 && vmx::read(fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0b0d))
+    {
+        if let Some(bell) = bell(id) {
+            let rip = vmx::read(fields::GUEST_RIP)? as usize;
+            if RAM[id].code_pair(rip, [0xf4, 0xc3]) {
+                vmx::resume_syscall(rip.checked_add(1)? as u64)?;
+                bell.wait();
+                return Some(());
+            }
+        }
+    }
     if ring3 && reason == CPUID_EXIT && role == Role::Linux {
         let [eax, ebx, ecx, edx] = super::linux::cpuid(cpu.regs.gpr[0] as u32);
         cpu.regs.gpr[..4].copy_from_slice(&[eax, ebx, ecx, edx].map(u64::from));
@@ -180,7 +354,12 @@ fn step(cpu: &mut vmx::Cpu, role: Role, device: Option<&mut nic::Device>) -> Opt
             _ => {}
         }
     }
-    if reason != 52 || !ring3 {
+    const PAUSE_EXIT: u64 = 40;
+    const TIMER_EXIT: u64 = 52;
+    if ring3 && reason == PAUSE_EXIT {
+        return vmx::advance();
+    }
+    if reason != TIMER_EXIT || !ring3 {
         if option_env!("LINUX_DIAGNOSTIC") == Some("1") && role == Role::Linux {
             let rsp = vmx::read(fields::GUEST_RSP)?;
             for (i, value) in [
@@ -229,24 +408,21 @@ fn step(cpu: &mut vmx::Cpu, role: Role, device: Option<&mut nic::Device>) -> Opt
     Some(())
 }
 pub fn ap(index: usize) -> ! {
-    let i = [1, 0, 3, 4][index - 1]; // APs run the kernel, UDP app, native HTTP task, and Linux process.
     let gdt = &crate::cpu::AP_GDTS[index - 1];
     crate::cpu::load_gdt(gdt);
     let mut vmxon = Table::empty();
     let mut tss = vmx::HostTss::new();
-    let mut cpu = vmx::Cpu::new();
     if let Some(hw) = vmx::Hardware::enable(&mut vmxon, &mut tss, gdt) {
-        if cpu
-            .init(
-                &hw,
-                EPTS[i].load(core::sync::atomic::Ordering::Acquire),
-                RAM[i].start(ROLES[i]),
-            )
-            .is_some()
-        {
-            crate::smp::ready(index);
-            while cpu.alive && step(&mut cpu, ROLES[i], None).is_some() {}
+        // Pinned APs load their VMCS once. Pooled vCPUs attach on each claim.
+        for id in 0..VCPUS {
+            if affinity(id) == 1 << index
+                && CPUS[id].with(|cpu| cpu.attach(&hw)).flatten().is_none()
+            {
+                crate::cpu::halt(&(&vmxon, &tss));
+            }
         }
+        crate::smp::ready(index);
+        let _ = serve_core(index, &hw, None);
     }
-    crate::cpu::halt(&(&vmxon, &tss, &cpu))
+    crate::cpu::halt(&(&vmxon, &tss))
 }

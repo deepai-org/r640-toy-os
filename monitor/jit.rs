@@ -1,0 +1,78 @@
+#![forbid(unsafe_code)]
+// One V8 code-range reservation. Only its first two MiB have physical backing.
+// Remaining addresses stay non-present, including the alignment tail that
+// V8 releases immediately after reserving the range.
+pub const BASE: usize = 256 << 20;
+pub const BACKED: usize = 2 << 20;
+pub const MAX_RESERVATION: usize = 513 << 20;
+pub const PAGE: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageState {
+    Uncommitted,
+    Data,
+    Staging,
+    Published,
+}
+
+impl PageState {
+    // Permission requests from the runtime can prepare storage for code.
+    // Publication requires a separate instruction-fetch transition.
+    pub fn prepare(protection: u64) -> Option<Self> {
+        match protection {
+            0 => Some(Self::Uncommitted),
+            3 => Some(Self::Data),
+            7 => Some(Self::Staging),
+            _ => None,
+        }
+    }
+
+    pub fn publish(self) -> Option<Self> {
+        (self == Self::Staging).then_some(Self::Published)
+    }
+
+    pub fn reopen(self) -> Option<Self> {
+        (self == Self::Published).then_some(Self::Staging)
+    }
+}
+
+pub fn backed_pages(address: usize, len: usize) -> Option<core::ops::Range<usize>> {
+    let offset = address.checked_sub(BASE)?;
+    if offset % PAGE != 0 || len == 0 {
+        return None;
+    }
+    let end = offset.checked_add(len.checked_next_multiple_of(PAGE)?)?;
+    (end <= BACKED).then_some(offset / PAGE..end / PAGE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_staging_can_be_published() {
+        for state in [
+            PageState::Uncommitted,
+            PageState::Data,
+            PageState::Published,
+        ] {
+            assert_eq!(state.publish(), None);
+        }
+        assert_eq!(PageState::prepare(7), Some(PageState::Staging));
+        assert_eq!(PageState::Staging.publish(), Some(PageState::Published));
+        assert_eq!(PageState::Published.reopen(), Some(PageState::Staging));
+    }
+    #[test]
+    fn ranges_stay_in_the_backed_prefix() {
+        assert_eq!(backed_pages(BASE, 1), Some(0..1));
+        assert_eq!(backed_pages(BASE + BACKED - PAGE, PAGE), Some(511..512));
+        for (addr, len) in [
+            (BASE - 1, PAGE),
+            (BASE + 1, PAGE),
+            (BASE + BACKED, 1),
+            (BASE, usize::MAX),
+            (BASE, 0),
+        ] {
+            assert_eq!(backed_pages(addr, len), None);
+        }
+    }
+}

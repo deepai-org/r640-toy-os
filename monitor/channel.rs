@@ -12,6 +12,7 @@ pub const BASE: usize = 0x160000;
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const THREAD_SLOTS: usize = 4;
 pub const MAILBOX_COUNT: usize = 6 + 2 * THREAD_SLOTS;
+pub const DOORBELL_LEAF: u32 = 0x40006402;
 pub const TEST_REPORT: usize = BASE + MAILBOX_COUNT * 4096;
 pub const MAC_BYTES: usize = 6;
 const ETHERNET_HEADER: usize = 2 * MAC_BYTES + 2;
