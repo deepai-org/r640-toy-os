@@ -62,6 +62,7 @@ pub struct Server {
     in_flight: usize,
     peer_window: usize,
     retry_at: u64,
+    unanswered_retries: u8,
 }
 impl Server {
     pub fn new(local_port: u16) -> Self {
@@ -83,6 +84,7 @@ impl Server {
             in_flight: 0,
             peer_window: 0,
             retry_at: 0,
+            unanswered_retries: 0,
         }
     }
     pub fn dial(&mut self, ip: [u8; 4], port: u16, entropy: u64) {
@@ -265,6 +267,7 @@ impl Server {
         if sequence != self.rx {
             return self.emit(out, self.tx, ACK, &[]);
         }
+        self.unanswered_retries = 0;
         self.peer_window = word(t, 14) as usize;
         if self.phase == Phase::Handshake {
             self.phase = Phase::Reading;
@@ -337,6 +340,12 @@ impl Server {
     pub fn readable(&self) -> bool {
         (self.phase == Phase::Reading && self.used != 0) || self.eof || self.phase == Phase::Idle
     }
+    pub fn readiness(&self) -> u32 {
+        if self.phase == Phase::Idle {
+            return 1 | 8 | 16; // EOF, POLLERR and POLLHUP also wake writers after reset.
+        }
+        u32::from(self.readable()) | (u32::from(self.writable() != 0) * 4)
+    }
     pub fn stream_read(&mut self, out: &mut [u8]) -> Option<usize> {
         if self.used == 0 && !self.eof && !out.is_empty() {
             return None;
@@ -377,6 +386,13 @@ impl Server {
         if self.phase != Phase::Reading || now < self.retry_at || (self.in_flight == 0 && self.peer_window != 0) {
             return None;
         }
+        // At a 250 ms retry interval, give a silent peer 30 seconds. Replies
+        // that continue to advertise a closed window keep the connection alive.
+        if self.unanswered_retries == 120 {
+            self.phase = Phase::Idle;
+            return Some(0);
+        }
+        self.unanswered_retries += 1;
         self.retry_at = now.saturating_add(250);
         if self.in_flight == 0 {
             // Recover a lost window update. An out-of-window sequence prompts

@@ -206,6 +206,10 @@ impl Sockets {
             .iter_mut()
             .find_map(|s| s.tcp.retransmit(now, out))
         {
+            if n == 0 {
+                self.notified.fill(true);
+                return None;
+            }
             return Some(n);
         }
         if self.reply_len != 0 {
@@ -370,7 +374,7 @@ impl Sockets {
                         let tcp = &self.streams[DIAL_SLOT].tcp;
                         u32::from(tcp.readable()) | (u32::from(tcp.writable() != 0) * 4)
                     } else if let Some(stream) = self.streams.get(i.wrapping_sub(CLIENT) as usize).filter(|s| s.client.is_some()) {
-                        u32::from(stream.tcp.readable()) | (u32::from(stream.tcp.writable() != 0) * 4)
+                        stream.tcp.readiness()
                     } else if SSH && i <= 1 {
                         let tcp = &self.streams[0].tcp;
                         u32::from(tcp.readable()) | (u32::from(tcp.writable() != 0) * 4)
@@ -563,7 +567,7 @@ impl Sockets {
                             .get(target.wrapping_sub(CLIENT) as usize)
                             .filter(|s| s.client.is_some())
                             .map_or(0, |s| {
-                                (u32::from(s.tcp.writable() != 0) * 4) | u32::from(s.tcp.readable())
+                                s.tcp.readiness()
                             })
                     },
                 );
