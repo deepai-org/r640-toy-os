@@ -1,0 +1,24 @@
+FROM debian:bookworm-slim AS build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential gcc-x86-64-linux-gnu libc6-dev-amd64-cross \
+    ca-certificates curl xz-utils python3 && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+RUN curl -fsSLo python.tar.xz https://www.python.org/ftp/python/3.12.8/Python-3.12.8.tar.xz && \
+    echo 'c909157bb25ec114e5869124cc2a9c4a4d4c1e957ca4ff553f1edc692101154e  python.tar.xz' | sha256sum -c - && \
+    tar -xf python.tar.xz --strip-components=1 && rm python.tar.xz
+# Regenerate the stock frozen-module tables with the startup codecs included.
+RUN sed -i "s/#'<encodings\.\*>',/'<encodings>', 'encodings.aliases', 'encodings.utf_8', 'encodings.ascii',/" Tools/build/freeze_modules.py && \
+    python3 Tools/build/freeze_modules.py
+RUN mkdir /native && cd /native && /src/configure --without-ensurepip && make -j6 python
+WORKDIR /target
+RUN mkdir -p Modules && printf '%s\n' '*static*' '_socket socketmodule.c' 'select selectmodule.c' > Modules/Setup.local
+RUN sed -i s@/usr/lib/x86_64-linux-gnu/@/usr/x86_64-linux-gnu/lib/@g /usr/x86_64-linux-gnu/lib/libm.a
+COPY probe-brk.S /tmp/
+RUN x86_64-linux-gnu-gcc -nostdlib -static -Wl,-Ttext-segment=0x100000 /tmp/probe-brk.S -o probe-brk
+RUN CC=x86_64-linux-gnu-gcc ac_cv_file__dev_ptmx=no ac_cv_file__dev_ptc=no \
+    /src/configure --build="$(gcc -dumpmachine)" --host=x86_64-linux-gnu \
+    --disable-ipv6 --with-build-python=/native/python --disable-shared --without-ensurepip --without-pymalloc && \
+    make -j6 LINKFORSHARED=-static python && x86_64-linux-gnu-strip python && ! readelf -lW python | grep -q INTERP
+FROM scratch
+COPY --from=build /target/python /python
+COPY --from=build /target/probe-brk /probe-brk
