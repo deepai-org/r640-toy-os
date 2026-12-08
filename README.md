@@ -40,6 +40,13 @@ The legacy Linux syscall implementation still ties runnable threads to its
 allocated vCPU slots. The monitor excludes SMT siblings. Each core owns its VMXON region, host
 stack, GDT and TSS.
 
+On December 8, DV768M2 booted the runtime-manager build with four Linux vCPUs.
+Ubuntu mawk printed `20000 4332280` and exited zero in 2.144 seconds. After
+retirement the diagnostic query `linux/python/status.py ADDRESS --vcpus`
+reported all three manager operations: wait, read remaining counts, and
+update a quantum. These flags record accepted calls; they do not measure
+the CPU time subsequently consumed by a vCPU.
+
 A queue claim reserves a vCPU until it yields or retires. Each vCPU's
 registers and VMCS have an independent ownership lock. Migration clears the
 VMCS on the old core before publishing the vCPU, loads it on the new core,
