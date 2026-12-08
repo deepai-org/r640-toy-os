@@ -276,15 +276,12 @@ impl Cpu {
         ] {
             write(f, v)?;
         }
-        let user = role == Role::App;
         for idx in 0..8 {
             let (sel, attr, base, limit) = match idx {
-                1 if user => (35, 0xa0fb, 0, 0xffffffff),
-                1 => (8, 0xa09b, 0, 0xffffffff),
+                1 => (35, 0xa0fb, 0, 0xffffffff),
                 6 => (0, 1 << 16, 0, 0),
                 7 => (40, 0x8b, TSS as u64, 103),
-                _ if user => (27, 0xc0f3, 0, 0xffffffff),
-                _ => (16, 0xc093, 0, 0xffffffff),
+                _ => (27, 0xc0f3, 0, 0xffffffff),
             };
             write(GUEST_ES_SELECTOR + 2 * idx, sel)?;
             write(GUEST_ES_LIMIT + 2 * idx, limit)?;
@@ -293,7 +290,7 @@ impl Cpu {
         }
         Some(())
     }
-    pub fn run(&mut self, role: Role) -> Option<u64> {
+    pub fn run(&mut self) -> Option<u64> {
         self.select()?;
         write(PREEMPTION_TIMER, 64000)?;
         // SWAPGS accesses an MSR outside the VMCS. No guest inherits another
@@ -302,8 +299,8 @@ impl Cpu {
         if unsafe { run_vcpu(&mut self.regs, u32::from(self.launched)) } != 0 {
             return None;
         }
-        // On the first exit, verify the application's actual hardware privilege.
-        if !self.launched && role == Role::App && read(GUEST_CS_SELECTOR)? & 3 != 3 {
+        // Verify the hardware-saved privilege before accepting work from any guest.
+        if read(GUEST_CS_SELECTOR)? & 3 != 3 {
             return None;
         }
         self.launched = true;

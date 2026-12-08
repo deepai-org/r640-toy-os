@@ -73,7 +73,7 @@ impl Monitor {
                 if !cpu.alive {
                     continue;
                 }
-                let reason = cpu.run(role)?;
+                let reason = cpu.run()?;
                 if reason == 52 {
                     continue;
                 } // VMX preemption timer

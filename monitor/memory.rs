@@ -98,24 +98,20 @@ impl Ept {
         self.low_directory.0[0] = self.ram.addr() | 7;
         // Guest CR3, PDPT and PD. Pre-set accessed/dirty bits so the processor
         // need not write the read-only stage-one tables. EPT sets final rights.
-        let user = if role == Role::App { 4 } else { 0 };
-        ram.word(0x1000, 0x2000 | 0x23 | user);
-        ram.word(0x2000, 0x3000 | 0x23 | user);
-        ram.word(0x3000, 0xe3 | user);
-        // App cannot read supervisor metadata through its ordinary mapping:
-        // use a 4 KiB first-level PT with user bits only on payload pages.
-        if role == Role::App {
-            ram.word(0x3000, 0x6000 | 0x27);
-            for addr in (0..STACK_TOP).step_by(PAGE) {
-                let access = if addr >= ENTRY { 0x67 } else { 0x63 };
-                ram.word(0x6000 + addr / PAGE * 8, addr as u64 | access);
-            }
+        ram.word(0x1000, 0x2000 | 0x27);
+        ram.word(0x2000, 0x3000 | 0x27);
+        ram.word(0x3000, 0x6000 | 0x27);
+        // Only payload pages are user-accessible. Paging and descriptor tables
+        // remain supervisor-only, including in the kernel and driver guests.
+        for addr in (0..STACK_TOP).step_by(PAGE) {
+            let access = if addr >= ENTRY { 0x67 } else { 0x63 };
+            ram.word(0x6000 + addr / PAGE * 8, addr as u64 | access);
         }
         self.map(ram, 0x1000, 0x7000, READ)?;
         for (i, desc) in [
             0,
-            0x00af9b000000ffff,
-            0x00cf93000000ffff,
+            0,
+            0,
             0x00cff3000000ffff,
             0x00affb000000ffff,
             0x00008b0050000067,
@@ -128,7 +124,7 @@ impl Ept {
         }
         ram.write(TSS + 102, &104u16.to_le_bytes());
         if role == Role::Nic {
-            ram.word(0x2000 + 2 * 8, 0x7000 | 0x23);
+            ram.word(0x2000 + 2 * 8, 0x7000 | 0x27);
             self.map(ram, 0x7000, 0x8000, READ)?;
             self.pointers.0[2] = self.io_directory.addr() | 7;
             for (function, &(base, size)) in bars?.iter().enumerate() {
@@ -139,7 +135,7 @@ impl Ept {
                 self.io_directory.0[function] = table.addr() | 7;
                 ram.word(
                     0x7000 + 8 * function,
-                    (MMIO + function * STACK_TOP) as u64 | 0xe3,
+                    (MMIO + function * STACK_TOP) as u64 | 0xe7,
                 );
                 for (i, entry) in table.0.get_mut(..size / PAGE)?.iter_mut().enumerate() {
                     *entry = (base + (i * PAGE) as u64) | READ | WRITE;

@@ -4,12 +4,12 @@ A freestanding Rust hypervisor for a diskless Dell PowerEdge R640. UEFI PXE
 loads one executable containing the monitor and three independently linked
 x86-64 guests. After exiting boot services, the monitor takes control of the
 boot CPU, enters Intel VMX root mode, and starts all three guests in VMX
-non-root mode. One physical core schedules them round-robin using VM exits
+non-root mode at CPL3. Only the monitor runs at ring 0. One physical core schedules them round-robin using VM exits
 and the VMX preemption timer.
 
 | VM | Responsibility | Authority |
 |---|---|---|
-| Application | Decide how to answer UDP port 6400 | Runs at CPL3. Receives an opaque request ID, payload length, and four-byte prefix. Returns the ID and four replacement bytes. |
+| Application | Decide how to answer UDP port 6400 | Receives an opaque request ID, payload length, and four-byte prefix. Returns the ID and four replacement bytes. |
 | Kernel | Ethernet, ARP, IPv4, ICMP, and UDP | Exchanges Ethernet frames with the driver and application messages with the app. Keeps addresses and the payload suffix private. |
 | NIC driver | Reset and poll the I350, manage DMA descriptors and packet buffers | Owns the I350 controller, including shared resets. Has read/write access to each present function’s BAR0 and one kernel endpoint. |
 

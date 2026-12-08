@@ -69,6 +69,24 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         ];
         let bar = (role == channel::Role::Nic).then_some(&bars);
         let dma = ept.init(&RAM[i], role, images[i], bar).unwrap();
+        let entry = |address| {
+            let mut bytes = [0; 8];
+            RAM[i].read(address, &mut bytes);
+            u64::from_le_bytes(bytes)
+        };
+        for pointer in [0x1000, 0x2000, 0x3000] {
+            assert_eq!(entry(pointer) & 5, 5);
+        }
+        for addr in (0..STACK_TOP).step_by(PAGE) {
+            assert_eq!(entry(0x6000 + addr / PAGE * 8) & 4 != 0, addr >= ENTRY);
+        }
+        assert_eq!(entry(0x2010) & 5, if i == 2 { 5 } else { 0 });
+        for (f, &(_, size)) in bars.iter().enumerate() {
+            assert_eq!(
+                entry(0x7000 + 8 * f) & 0x85,
+                if i == 2 && size != 0 { 0x85 } else { 0 }
+            );
+        }
         assert_eq!(ept.permissions(ENTRY), 5);
         assert_eq!(ept.permissions(TRANSFER), 3);
         assert_eq!(ept.permissions(STACK_TOP - PAGE), 3);
