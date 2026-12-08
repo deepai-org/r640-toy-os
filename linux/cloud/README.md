@@ -24,3 +24,8 @@ On the same R640, the pinned nginx 1.31.6 binary served an HTTP 200 with
 the body `nginx on toy OS` over the LAN address on port 8080. The Bash image
 ran a loop in Bash 5.3.9, printed `bash 5.3.9(1)-release sum=13`, and
 exited with status 0. This Bash check exercises the standalone interpreter.
+
+The static curl binary on DV768M2 made consecutive HTTP/1.0 HEAD requests to
+`http://1.1.1.1/` and `http://1.0.0.1/`. It printed the remote IPv4 address
+and HTTP 301 for each and exited with status 0. This test uses the guest's
+IPv4 gateway. DNS and TLS require separate checks.

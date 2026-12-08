@@ -11,6 +11,8 @@ mod events;
 #[cfg(role = "kernel")]
 mod sockets;
 #[cfg(role = "kernel")]
+mod shell_io;
+#[cfg(role = "kernel")]
 mod tcp;
 #[cfg(role = "web")]
 mod web;

@@ -18,6 +18,9 @@ pub struct Sockets {
     files: crate::files::Files,
     events: crate::events::Events,
     stdio_flags: [u64; 3],
+    shell_stdio_flags: [u64; 3],
+    shell_io: crate::shell_io::ShellIo,
+    shell_fd: bool,
     local_mac: Option<[u8; 6]>,
     listener: Listener,
     listener_cloexec: bool,
@@ -49,6 +52,7 @@ enum Listener {
 const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti");
 const LISTENER: u64 = 3;
 const CLIENT: u64 = 4;
+const SHELL_FD: u64 = 7;
 impl Sockets {
     pub fn new() -> Self {
         Self {
@@ -61,6 +65,9 @@ impl Sockets {
             files: crate::files::Files::new(),
             events: crate::events::Events::new(),
             stdio_flags: [0; 3],
+            shell_stdio_flags: [0; 3],
+            shell_io: crate::shell_io::ShellIo::new(),
+            shell_fd: false,
             local_mac: None,
             listener: if SSH {
                 Listener::Listening
@@ -150,6 +157,10 @@ impl Sockets {
         None
     }
     pub fn poll(&mut self, out: &mut [u8]) -> Option<usize> {
+        if SSH && !self.shell_io.output_closed() && Link::socket_endpoint(THREAD_SLOTS - 1).peer.writer_closed.load(core::sync::atomic::Ordering::Acquire) != 0 {
+            self.shell_io.half_close(true);
+            self.notified.fill(true);
+        }
         let now = (0..THREAD_SLOTS)
             .map(|i| Link::socket_endpoint(i).peer.monotonic_ms.load(Relaxed))
             .max()
@@ -227,9 +238,69 @@ impl Sockets {
             GETPEERNAME | GETSOCKNAME if inetd_fd && self.streams[0].client.is_none() => {
                 return self.wait_or_again(false)
             }
-            READ if shell && fd == 0 => return self.wait_or_again(false),
-            WRITE if shell && matches!(fd, 1 | 2) => body.len() as i64,
-            _ if shell && !matches!(nr, UNAME | GETCWD | PRLIMIT64) => -9,
+            READ if (shell && fd == 0) || (!shell && self.shell_fd && fd == SHELL_FD) => {
+                let n = self
+                    .shell_io
+                    .read(shell, &mut self.reply[8..8 + (c as usize).min(LIMIT)]);
+                if n == -11 && shell {
+                    return self.wait_or_again(false);
+                }
+                if n >= 0 {
+                    copied = n as usize;
+                    self.notified.fill(true);
+                }
+                n
+            }
+            WRITE
+                if (shell && matches!(fd, 1 | 2))
+                    || (!shell && self.shell_fd && fd == SHELL_FD) =>
+            {
+                let n = self.shell_io.write(shell, body);
+                if n == -11 && shell {
+                    self.blocked_writes[self.slot][..body.len()].copy_from_slice(body);
+                    return self.wait_or_again(false);
+                }
+                self.notified.fill(true);
+                n
+            }
+            CLOSE | SHUTDOWN if !shell && self.shell_fd && fd == SHELL_FD => {
+                self.shell_io.half_close(false);
+                self.notified.fill(true);
+                0
+            }
+            LSEEK if shell && fd < 3 => -29, // ESPIPE
+            _ if shell && !(matches!(nr, UNAME | GETCWD | PRLIMIT64)
+                || fd < 3 && (nr == FCNTL || nr == NEWFSTATAT && body.is_empty() && c == 0x1000)) => -9,
+            SOCKET
+                if SSH
+                    && fd == 2
+                    && b & !(SOCK_CLOEXEC | SOCK_NONBLOCK) == 1
+                    && matches!(c, 0 | 6)
+                    && !self.shell_fd =>
+            {
+                self.shell_fd = true;
+                SHELL_FD as i64
+            }
+            SOCKET if SSH => -24,
+            CONNECT
+                if SSH
+                    && self.shell_fd
+                    && fd == SHELL_FD
+                    && body.get(..8) == Some(&[2, 0, 0x1f, 0x91, 127, 0, 0, 1]) =>
+            {
+                self.shell_io.attach()
+            }
+            CONNECT if SSH => -13,
+            FCNTL if self.shell_fd && fd == SHELL_FD => match b {
+                1 | 2 | 4 => 0,
+                3 => (2 | SOCK_NONBLOCK) as i64,
+                _ => -22,
+            },
+            GETSOCKOPT if self.shell_fd && fd == SHELL_FD => {
+                self.reply[8..12].fill(0);
+                copied = 4;
+                0
+            }
             SELECT => {
                 let mut ready = [0u64; 2];
                 let mut watched = fd | b;
@@ -241,6 +312,8 @@ impl Sockets {
                     let state = if SSH && i <= 1 {
                         let tcp = &self.streams[0].tcp;
                         u32::from(tcp.readable()) | (u32::from(tcp.writable() != 0) * 4)
+                    } else if self.shell_fd && i == SHELL_FD {
+                        self.shell_io.ready()
                     } else if let Some(state) = self.events.readiness(i) {
                         state
                     } else {
@@ -348,7 +421,8 @@ impl Sockets {
                 }
             }
             FCNTL if fd <= 2 => {
-                let flags = &mut self.stdio_flags[fd as usize];
+                let flags = if shell { &mut self.shell_stdio_flags } else { &mut self.stdio_flags };
+                let flags = &mut flags[fd as usize];
                 match b {
                     1 => i64::from(*flags & SOCK_CLOEXEC != 0),
                     2 => {
@@ -440,7 +514,7 @@ impl Sockets {
                 };
                 match (mode, b) {
                     (Some(flag), 3) => (2 | if *flag { SOCK_NONBLOCK } else { 0 }) as i64,
-                    (Some(flag), 4) if c & !(SOCK_NONBLOCK | 3) == 0 => {
+                    (Some(flag), 4) if c & !(SOCK_NONBLOCK | 0x8000 | 3) == 0 => {
                         *flag = c & SOCK_NONBLOCK != 0;
                         0
                     }
@@ -517,10 +591,9 @@ impl Sockets {
                 .files
                 .pwrite(fd, b, body)
                 .map_or_else(|e| e, |n| n as i64),
-            WRITE if fd >= crate::files::FILE_FD && c == body.len() as u64 => self
-                .files
-                .write_key(fd, body)
-                .map_or_else(|e| e, |n| n as i64),
+            WRITE if fd >= crate::files::FILE_FD && c == body.len() as u64 => {
+                self.files.write(fd, body).map_or_else(|e| e, |n| n as i64)
+            }
             READLINK => crate::files::Files::readlink(body),
             LSEEK => self.files.seek(fd, b as i64, c),
             OPENAT => self.files.open(fd, body, c),
@@ -682,6 +755,9 @@ impl Sockets {
                     return self
                         .wait_or_again(self.streams[index].nonblocking || b == MSG_DONTWAIT);
                 };
+                if n != 0 {
+                    frame = self.streams[index].tcp.window_update(out);
+                }
                 if !self.streams[index].tcp.readable() {
                     self.events.drained(fd, 1);
                 }

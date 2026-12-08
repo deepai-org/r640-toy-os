@@ -17,10 +17,8 @@ pub const TSS: usize = 0x5000;
 const HIGH_BASE: usize = 4 << 20;
 const LIBRARY_BYTES: usize = include_bytes!(env!("PYTHON_ZIP")).len();
 pub const NODE: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node");
-pub const LINUX_END: usize = if NODE {
+pub const LINUX_END: usize = if NODE || matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server") {
     128 << 20
-} else if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server") {
-    64 << 20
 } else if LIBRARY_BYTES == 0 {
     32 << 20
 } else {
@@ -631,8 +629,10 @@ impl Ept {
             // Linux process entry: argc, argv, envp, then (tag,value) auxv pairs.
             let args: &[&[u8]] = match option_env!("LINUX_EXECUTABLE") {
                 Some("dropbearmulti") if role == Role::Shell => &[b"/bin/bash", b"--noprofile", b"--norc", b"-s"],
-                Some("dropbearmulti") => &[b"dropbear", b"-i", b"-E", b"-m", b"-s", b"-w", b"-j", b"-k", b"-z", b"-R", b"-D", b"/auth"],
-                Some("curl") => &[b"/curl", b"-q", b"-4", b"--noproxy", b"*", b"--max-time", b"15", b"-sSI", b"http://1.1.1.1/", b"http://1.0.0.1/"],
+                Some("dropbearmulti") => &[b"dropbear", b"-i", b"-E", b"-m", b"-s", b"-w", b"-k", b"-z", b"-R", b"-D", b"/auth"],
+                Some("curl") => &[b"/curl", b"-q", b"-4", b"--noproxy", b"*", b"--max-time", b"15",
+                    b"--http1.0", b"--fail-early", b"-sSI", b"-w", b"%{remote_ip} %{http_code}\n",
+                    b"-o", b"/dev/null", b"http://1.1.1.1/", b"-o", b"/dev/null", b"http://1.0.0.1/"],
                 Some("nginx") => &[b"/nginx", b"-p", b"/", b"-e", b"stderr", b"-c", b"/nginx.conf"],
                 Some("redis-server") => &[
                     b"/redis-server", b"--port", b"8080", b"--bind", env!("LINUX_BIND").as_bytes(),

@@ -12,6 +12,7 @@ const AT_EMPTY_PATH: u64 = 0x1000;
 #[derive(Clone, Copy, PartialEq)]
 enum Node {
     Root,
+    Null,
     Www,
     Hello,
     Library,
@@ -44,6 +45,7 @@ impl Node {
             }
         }
         match path {
+            b"/dev/null" => Some(Self::Null),
             b"/" => Some(Self::Root),
             b"/www" | b"/www/" => Some(Self::Www),
             b"/lib" | b"/lib/" if !LIBRARY.is_empty() => Some(Self::Lib),
@@ -69,6 +71,7 @@ impl Node {
             Self::Host => 17,
             Self::TempHost => 18,
             Self::Root => 1,
+            Self::Null => 19,
             Self::Www => 2,
             Self::Hello => 3,
             Self::Library => 8,
@@ -80,6 +83,7 @@ impl Node {
             Self::Authorized => Some(include_bytes!(env!("AUTHORIZED_KEYS"))),
             Self::Shells => Some(b"/bin/bash\n"),
             Self::Passwd => Some(b"toy:x:65534:65534:Toy user:/auth:/bin/bash\n"),
+            Self::Null => Some(b""),
             Self::Hello => Some(HELLO),
             Self::NginxConfig => Some(include_bytes!("../linux/cloud/nginx.conf")),
             Self::Library => Some(&LIBRARY),
@@ -87,7 +91,9 @@ impl Node {
         }
     }
     fn mode(self) -> u32 {
-        if matches!(self, Self::Pid | Self::Host | Self::TempHost) {
+        if self == Self::Null {
+            0o20666
+        } else if matches!(self, Self::Pid | Self::Host | Self::TempHost) {
             0o100600
         } else if self == Self::Executable {
             0o100555
@@ -145,7 +151,9 @@ impl Files {
                 _ => (),
             }
         }
-        let writable = if key.is_some() {
+        let writable = if node == Node::Null {
+            3 | 0x40 | 0x200
+        } else if key.is_some() {
             2 | 0xc0
         } else if node == Node::Pid {
             2 | 0x40 | 0x200
@@ -170,7 +178,7 @@ impl Files {
         }
         self.handles[i] = Some(Open {
             node,
-            writable: flags & 3 == 2,
+            writable: matches!(flags & 3, 1 | 2),
             pos: 0,
             cloexec: flags & 0x80000 != 0,
         });
@@ -203,8 +211,14 @@ impl Files {
         self.handle(fd)?.pos += n;
         Ok(n)
     }
-    pub fn write_key(&mut self, fd: u64, bytes: &[u8]) -> Result<usize, i64> {
+    pub fn write(&mut self, fd: u64, bytes: &[u8]) -> Result<usize, i64> {
         let h = *self.handle(fd)?;
+        if !h.writable {
+            return Err(-9);
+        }
+        if h.node == Node::Null {
+            return Ok(bytes.len());
+        }
         let k = match h.node {
             Node::Host => 0,
             Node::TempHost => 1,
@@ -317,7 +331,8 @@ impl Files {
                 (Node::Root, b".."),
                 (Node::Hello, b"hello.txt"),
             ],
-            Node::AuthDir
+            Node::Null
+            | Node::AuthDir
             | Node::Authorized
             | Node::Passwd
             | Node::Shells

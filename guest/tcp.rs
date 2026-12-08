@@ -129,7 +129,12 @@ impl Server {
         t[8..12].copy_from_slice(&self.rx.to_be_bytes());
         t[12] = 5 << 4;
         t[13] = flags;
-        t[14..16].copy_from_slice(&(WEB_LIMIT as u16).to_be_bytes());
+        let window = if self.phase == Phase::Reading && self.local_port != 80 {
+            WEB_LIMIT - self.used
+        } else {
+            WEB_LIMIT
+        };
+        t[14..16].copy_from_slice(&(window as u16).to_be_bytes());
         t[20..].copy_from_slice(body);
         let sum = tcp_sum(&ADDRESS, &self.peer_ip, t);
         t[16..18].copy_from_slice(&sum.to_be_bytes());
@@ -267,6 +272,9 @@ impl Server {
             return Some(0);
         }
         if self.used + bytes.len() > WEB_LIMIT {
+            if self.local_port != 80 {
+                return self.emit(out, self.tx.wrapping_add(self.in_flight as u32), ACK, &[]);
+            }
             self.phase = Phase::Idle;
             return self.emit(out, self.tx, RST | ACK, &[]);
         }
@@ -335,6 +343,9 @@ impl Server {
             .copy_within(TOKEN_BYTES + n..TOKEN_BYTES + self.used, TOKEN_BYTES);
         self.used -= n;
         Some(n)
+    }
+    pub fn window_update(&self, out: &mut [u8]) -> Option<usize> {
+        self.emit(out, self.tx.wrapping_add(self.in_flight as u32), ACK, &[])
     }
     pub fn writable(&self) -> usize {
         WEB_LIMIT - self.in_flight

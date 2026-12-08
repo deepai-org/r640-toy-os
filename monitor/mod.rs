@@ -308,6 +308,7 @@ fn step(
                 Some(alive)
             })?;
             if !alive && shell {
+                memory::socket_endpoint(channel::THREAD_SLOTS - 1)?.own.writer_closed.store(1, core::sync::atomic::Ordering::Release);
                 cpu.alive = false;
             }
             if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
