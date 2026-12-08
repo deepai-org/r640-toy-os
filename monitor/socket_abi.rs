@@ -61,3 +61,4 @@ pub const FLOCK_BYTES: usize = 32; // x86-64 struct flock
 pub const CHDIR: u64 = 80;
 pub const SENDMSG: u64 = 46;
 pub const RECVMSG: u64 = 47;
+pub const READV: u64 = 19;

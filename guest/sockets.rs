@@ -10,6 +10,8 @@ use core::sync::atomic::Ordering::Relaxed;
 // belong to the kernel VM; the Linux binary receives only syscall results.
 pub struct Sockets {
     #[cfg(linux_diagnostic)]
+    trace: [(u32, u32, i64); 12],
+    #[cfg(linux_diagnostic)]
     console: [[u8; 256]; 2],
     #[cfg(linux_diagnostic)]
     console_len: [usize; 2],
@@ -61,6 +63,8 @@ impl Sockets {
             #[cfg(linux_diagnostic)]
             console: [[0; 256]; 2],
             #[cfg(linux_diagnostic)]
+            trace: [(0, 0, 0); 12],
+            #[cfg(linux_diagnostic)]
             console_len: [0; 2],
             #[cfg(linux_diagnostic)]
             last_file: [0; 128],
@@ -96,6 +100,14 @@ impl Sockets {
     }
     #[cfg(linux_diagnostic)]
     pub fn console(&self, request: &mut [u8]) -> bool {
+        if request.len() == 192 && request.starts_with(b"socket-counts") {
+            for (record, &(calls, fd, result)) in request.chunks_exact_mut(16).zip(&self.trace) {
+                record[..4].copy_from_slice(&calls.to_ne_bytes());
+                record[4..8].copy_from_slice(&fd.to_ne_bytes());
+                record[8..].copy_from_slice(&result.to_ne_bytes());
+            }
+            return true;
+        }
         if request.len() == 128 && request.starts_with(b"last-file") {
             request.copy_from_slice(&self.last_file);
             return true;
@@ -407,6 +419,10 @@ impl Sockets {
             {
                 0
             } // SO_REUSEADDR on the sole listener
+            // Each successful stream write emits a segment immediately.
+            SETSOCKOPT if b == 6 && c == 1 && body.len() == 4
+                && (fd == LISTENER && self.listener != Listener::Closed ||
+                    self.streams.get(index).is_some_and(|s| s.client.is_some())) => 0,
             SETSOCKOPT => -9,
             GETDENTS64 => {
                 match self
@@ -821,6 +837,10 @@ impl Sockets {
             }
             _ => -38,
         };
+        #[cfg(linux_diagnostic)]
+        if let Some(i) = [SOCKET, BIND, LISTEN, ACCEPT, CONNECT, GETSOCKOPT, READ, WRITE, CLOSE, EPOLL_CTL, EPOLL_PWAIT, SHUTDOWN].iter().position(|&call| call == nr) {
+            self.trace[i] = (self.trace[i].0.saturating_add(1), fd as u32, result);
+        }
         #[cfg(linux_diagnostic)]
         if matches!(nr, OPENAT | NEWFSTATAT) {
             let base = if nr == OPENAT { 0 } else { 64 };

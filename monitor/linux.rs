@@ -606,7 +606,7 @@ impl Process {
                     None
                 }
             }
-            SETSOCKOPT if b == 1 && c == 2 && gpr[7] == 4 => {
+            SETSOCKOPT if matches!((b, c), (1, 2) | (6, 1)) && gpr[7] == 4 => {
                 let ptr = gpr[9] as usize;
                 if !ram.user_range(ptr, 4, false) {
                     Some(14)
@@ -654,6 +654,26 @@ impl Process {
                             else { Reply::Write { capacity } };
                         error
                     }
+                }
+            }
+            READV if c > 16 || !ram.user_range(b as usize, c as usize * 16, false) => Some(14),
+            READV => {
+                let mut dst = 0;
+                let mut capacity = 0;
+                for i in 0..c as usize {
+                    let mut vector = [0; 16];
+                    ram.read(b as usize + 16 * i, &mut vector);
+                    capacity = (word(&vector, 1)? as usize).min(LIMIT);
+                    if capacity != 0 {
+                        dst = word(&vector, 0)? as usize;
+                        break;
+                    }
+                }
+                if !ram.user_range(dst, capacity, true) { Some(14) }
+                else {
+                    args = [READ, a, 0, capacity as u64];
+                    expected = Reply::Read { dst, capacity };
+                    None
                 }
             }
             WRITEV => {
@@ -907,6 +927,32 @@ mod tests {
             own: endpoint.peer,
             peer: endpoint.own,
         };
+        // musl fread supplies a direct buffer followed by its stdio buffer.
+        // A short first vector is a valid stream read. A zero-length leading
+        // vector must be skipped without dereferencing its address.
+        let vector = dst + 64;
+        MAPPED.write(vector, &u64::MAX.to_ne_bytes());
+        MAPPED.write(vector + 8, &0u64.to_ne_bytes());
+        MAPPED.write(vector + 16, &(dst as u64).to_ne_bytes());
+        MAPPED.write(vector + 24, &4u64.to_ne_bytes());
+        let mut process = Process::new(0);
+        let mut regs = [0; 15];
+        regs[0] = READV;
+        regs[4] = vector as u64;
+        regs[3] = 2;
+        assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+        let mut call = [0; HEADER];
+        assert_eq!(kernel.receive(&mut call), Received::Message(HEADER));
+        assert_eq!((word(&call, 0), word(&call, 3)), (Some(READ), Some(4)));
+        let mut reply = [0; 12];
+        reply[..8].copy_from_slice(&4u64.to_ne_bytes());
+        reply[8..].copy_from_slice(b"test");
+        assert!(kernel.send(&reply));
+        assert!(process.ready(&MAPPED, &mut regs[0]));
+        let mut out = [0; 4];
+        MAPPED.read(dst, &mut out);
+        assert_eq!(&out, b"test");
+        MAPPED.write(dst, &[0; 4]);
         for nr in (0..=1024).chain([0x4000_0000, u64::MAX]) {
             let mut process = Process::new(0);
             let mut regs = [0; 15];
@@ -928,7 +974,7 @@ mod tests {
             let received = kernel.receive(&mut wire);
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
-                0 | 1 | 3 | 8 | 17 | 18 | 20 | 23 | 270 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 72
+                0 | 1 | 3 | 8 | 17 | 18 | 19 | 20 | 23 | 270 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 72
                 | 74 | 75 | 77 | 79 | 217 | 288 | 290 | 291 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
@@ -939,7 +985,7 @@ mod tests {
                         word(&wire, 0),
                         Some(match nr {
                             20 | 44 => 1,
-                            45 => 0,
+                            19 | 45 => 0,
                             288 => 43,
                             270 => 23,
                             n => n,

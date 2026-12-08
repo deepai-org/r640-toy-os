@@ -8,6 +8,7 @@ parser.add_argument("address")
 parser.add_argument("--threads", action="store_true", help="show last syscall in each thread slot")
 parser.add_argument("--files", action="store_true", help="show the last open and stat calls")
 parser.add_argument("--mappings", action="store_true", help="show the latest memory and thread setup calls")
+parser.add_argument("--sockets", action="store_true", help="show completed kernel socket calls, last fd and result")
 args = parser.parse_args()
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
     client.settimeout(3)
@@ -35,6 +36,12 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         records = struct.iter_unpack("<QQQq", client.recv(129))
         for name, (a, b, c, result) in zip(("mmap", "mprotect", "clone", "arch_prctl"), records):
             print(f"{name}({a:#x}, {b:#x}, {c:#x}) = {result:#x}")
+    if args.sockets:
+        client.send(b"socket-counts".ljust(192, b"\0"))
+        records = struct.iter_unpack("<IIq", client.recv(193))
+        calls = "socket bind listen accept connect getsockopt read write close epoll_ctl epoll_pwait shutdown".split()
+        for name,(count,fd,result) in zip(calls,records):
+            print(f"{name}: {count} calls, last fd {fd}, result {result}")
     if args.files:
         client.send(b"last-file".ljust(128, b"\0"))
         for name, (fd, flags, result, path) in zip(
