@@ -230,6 +230,9 @@ impl Threads {
                     ram.write(clear, &0u32.to_ne_bytes());
                     self.wake(clear, 1, u32::MAX);
                 }
+                // A thread can execute exit only after its outstanding reply is consumed.
+                // Before adding asynchronous retirement, invalidate or drain in-flight
+                // requests and late replies before assigning this mailbox to a new thread.
                 self.slots[self.active].id = 0;
                 0
             }

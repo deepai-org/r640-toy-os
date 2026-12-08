@@ -167,7 +167,13 @@ RIP. An acknowledged APIC interrupt receives EOI only for the matching
 in-service vector. Guest exceptions still retire the offending VM. The
 monitor has no platform watchdog recovery service or general host NMI handler.
 
-All guests trap RDTSC and RDPMC. The VMM requires IBRS and STIBP and applies
+All guests trap RDTSC and RDPMC. While a Linux thread has a pending poll,
+the monitor updates `monotonic_ms` on that thread’s request page when it
+checks for a reply. The kernel sibling can read this millisecond clock for
+timeouts and can observe when the monitor services the poll. The last sample
+remains readable between polls.
+
+The VMM requires IBRS and STIBP and applies
 them on every participating CPU. Shared-core builds also require IBPB,
 L1D_FLUSH and MD_CLEAR and issue IBPB and L1D_FLUSH before guest entry.
 The latter command also clears MDS-affected buffers on the supported Intel
