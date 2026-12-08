@@ -12,7 +12,9 @@ starts the workload and service guests. The manager then joins the run queue on 
 Permanent vCPU retirement wakes it. It reads current counts through its scheduling
 grants and can adjust the time slices applied on subsequent entries. It also
 installs the initial wake-up connections for the UDP app and native web service.
-At runtime it can grant or revoke signal and wait handles. Both operations
+After vCPU counts are fixed, it grants the socket service a reply handle for
+each backed mailbox with an allocated recipient. At runtime it can grant or
+revoke signal, wait and reply handles. Both operations
 require a capability for the recipient namespace and the exact right being
 transferred. A revoke leaves previously delivered signals and waits in effect. A Linux workload starts in VMX non-root ring 0 on a private
 stack. Its shim builds argc, argv, envp and the auxiliary vector on the initial stack, then

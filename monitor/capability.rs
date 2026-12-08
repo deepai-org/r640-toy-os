@@ -48,7 +48,7 @@ impl Transfer {
     pub fn resolve<const N: usize>(caller: &Space<N>, namespace: u64, operand: u32) -> Option<Self> {
         let Right::Namespace(vm) = caller.get(namespace)? else { return None };
         let right = caller.get(u64::from(operand >> 8))?;
-        if !matches!(right, Right::Wait | Right::Signal(_)) { return None; }
+        if !matches!(right, Right::Wait | Right::Signal(_) | Right::Reply { .. }) { return None; }
         Some(Self { vm, slot: (operand & 255) as usize, right })
     }
     pub fn apply<const N: usize>(&self, dest: &mut Space<N>, revoke: bool) -> Option<()> {
@@ -59,6 +59,19 @@ impl Transfer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_reply_grant_preserves_the_mailbox_and_vcpu_selected_by_the_issuer() {
+        let mut issuer = Space::<3>::new();
+        let mut receiver = Space::<4>::new();
+        issuer.install(0, Right::Namespace(1)).unwrap();
+        issuer.install(1, Right::Reply { mailbox: 3, vcpu: 5 }).unwrap();
+        let transfer = Transfer::resolve(&issuer, 0, 0x102).unwrap();
+        transfer.apply(&mut receiver, false).unwrap();
+        assert_eq!(receiver.get(2), Some(Right::Reply { mailbox: 3, vcpu: 5 }));
+        assert!(Transfer::resolve(&issuer, 0, 0x202).is_none());
+        transfer.apply(&mut receiver, true).unwrap();
+        assert_eq!(receiver.get(2), None);
+    }
     #[test]
     fn grants_require_both_handles_and_revocation_matches_the_installed_right() {
         let mut root = Space::<4>::new();

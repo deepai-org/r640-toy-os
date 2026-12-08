@@ -134,16 +134,6 @@ fn install_boot_caps() -> Option<()> {
     }
     Some(())
 }
-fn install_reply_caps(active: usize) -> Option<()> {
-    CAPS[1].wait(|space| {
-        for mailbox in 0..channel::THREAD_SLOTS {
-            let handle = channel::SOCKET_BELL_BASE as usize + mailbox;
-            let vcpu = socket_vcpu(mailbox);
-            if vcpu < active { space.install(handle, Right::Reply { mailbox, vcpu })?; }
-        }
-        Some(())
-    })
-}
 // A queue bank is a VM namespace. The current images retain their original
 // external vCPU numbers for the guest ABI and hardware diagnostics.
 static RUN_QUEUE: super::runqueue::RunQueue<6> =
@@ -282,7 +272,7 @@ static REMAINING: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
 static QUANTA: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
-struct Manager { cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::SIGNAL_BASE as usize + ROLES.len() }> }
+struct Manager { cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::REPLY_BASE as usize + channel::THREAD_SLOTS }> }
 static MANAGER: super::lock::Lock<Manager> =
     super::lock::Lock::new(Manager { cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
@@ -300,6 +290,7 @@ impl Manager {
             self.authority.install(SIGNAL_BASE as usize + id, Right::Signal(id))?;
         }
         let mut allocation = Allocation::new();
+        let mut sealed = false;
         self.ept.init(&MANAGER_RAM, Role::Manager, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf")))?;
         if CHECK_TABLES { self.ept.check_isolation(&MANAGER_RAM, Role::Manager); }
         self.cpu.init(hw, self.ept.pointer(), 0x1000, vmx::Entry::User(MANAGER_RAM.start(Role::Manager)), 64000)?;
@@ -311,7 +302,7 @@ impl Manager {
             }
             let op = self.cpu.regs.gpr[0] as u32;
             if op == READY {
-                if !allocation.ready() { return None; }
+                if !sealed { return None; }
                 vmx::advance()?;
                 for (target, count) in REMAINING.iter().zip(allocation.counts) {
                     target.store(count as u32, core::sync::atomic::Ordering::Release);
@@ -327,9 +318,15 @@ impl Manager {
             let value = self.cpu.regs.gpr[2] as u32;
             let result = if matches!(op & !255, GRANT | REVOKE) {
                 self.transfer(op, value)
-            } else {
+            } else if !sealed && op == SEAL_ALLOCATION && allocation.ready() {
+                let active = LINUX_ID + allocation.counts[LINUX_ID];
+                let recipients = core::array::from_fn::<_, { channel::THREAD_SLOTS }, _>(socket_vcpu);
+                let present = super::allocation::install_reply_sources(&mut self.authority, recipients, active)?;
+                sealed = true;
+                Some(present)
+            } else if !sealed {
                 allocation.request(&self.authority, op, value)
-            }.unwrap_or(u32::MAX);
+            } else { None }.unwrap_or(u32::MAX);
             self.cpu.regs.gpr[..4].copy_from_slice(&[u64::from(result), 0, 0, 0]);
             vmx::advance()?;
         }
@@ -414,7 +411,6 @@ impl Monitor {
         let allocation = MANAGER.wait(|manager| manager.configure(&hw, [1, 1, 1, 1, limit]))?;
         let linux_count = allocation.counts[LINUX_ID];
         THREADS.wait(|threads| threads.limit_before_start(linux_count))?;
-        install_reply_caps(LINUX_ID + linux_count)?;
         ACTIVE_VCPUS.store(LINUX_ID + linux_count, core::sync::atomic::Ordering::Release);
         let mut dma_size = 0;
         for (i, role) in ROLES.into_iter().enumerate() {
@@ -753,23 +749,21 @@ fn step(
     const CPUID_EXIT: u64 = 10;
     let caps = &CAPS[id.min(LINUX_ID)];
     if ring3 && reason == CPUID_EXIT && cpu.regs.gpr[0] as u32 == channel::DOORBELL_LEAF {
-        let right = caps.wait(|space| {
-            let right = space.get(cpu.regs.gpr[2]);
-            if let Some(Right::Signal(target)) = right { BELLS.ring(target); }
-            right
-        });
-        match right {
-            Some(Right::Reply { mailbox, vcpu }) => {
-                let endpoint = memory::socket_endpoint(mailbox)?;
-                if endpoint.unread() && endpoint.own.waiting_for_reply.swap(0, core::sync::atomic::Ordering::AcqRel) != 0 {
-                    BELLS.wake_socket(vcpu);
+        let handled = caps.wait(|space| {
+            match space.get(cpu.regs.gpr[2]) {
+                Some(Right::Signal(target)) => BELLS.ring(target),
+                Some(Right::Reply { mailbox, vcpu }) => {
+                    let endpoint = memory::socket_endpoint(mailbox)?;
+                    if endpoint.unread() && endpoint.own.waiting_for_reply.swap(0, core::sync::atomic::Ordering::AcqRel) != 0 {
+                        BELLS.wake_socket(vcpu);
+                    }
+                    if DIAGNOSTIC { REPLY_BELLS.fetch_add(1, Relaxed); }
                 }
-                if DIAGNOSTIC { REPLY_BELLS.fetch_add(1, Relaxed); }
-                return vmx::advance();
+                _ => return Some(false),
             }
-            Some(Right::Signal(_)) => return vmx::advance(),
-            _ => {} // Unrecognized CPUID leaf follows the guest's usual CPUID path.
-        }
+            Some(true)
+        })?;
+        if handled { return vmx::advance(); }
     }
     if ring3
         && (reason == 12

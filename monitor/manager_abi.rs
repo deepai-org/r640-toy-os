@@ -14,3 +14,5 @@ pub const GRANT: u32 = 0x4000_7800;
 pub const REVOKE: u32 = 0x4000_7900;
 pub const NAMESPACE_BASE: u32 = 6;
 pub const SIGNAL_BASE: u32 = 11;
+pub const SEAL_ALLOCATION: u32 = 0x4000_7a00;
+pub const REPLY_BASE: u32 = 16;

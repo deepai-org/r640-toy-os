@@ -62,9 +62,36 @@ impl<const N: usize> Allocation<N> {
     }
 }
 
+// Publish a batch only after every destination slot has been validated.
+pub fn install_reply_sources<const S: usize, const M: usize>(
+    authority: &mut Space<S>, recipients: [usize; M], active: usize,
+) -> Option<u32> {
+    let mut next = *authority;
+    let mut present = 0u32;
+    for (mailbox, vcpu) in recipients.into_iter().enumerate() {
+        if vcpu >= active { continue; }
+        present |= 1u32.checked_shl(mailbox.try_into().ok()?)?;
+        next.install(REPLY_BASE as usize + mailbox, Right::Reply { mailbox, vcpu })?;
+    }
+    *authority = next;
+    Some(present)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_allocated_recipients_get_reply_sources_and_conflicts_roll_back_the_batch() {
+        let mut caps = Space::<20>::new();
+        caps.install(19, Right::Wait).unwrap();
+        assert_eq!(install_reply_sources(&mut caps, [4, 5, 0, 3], 5), None);
+        assert_eq!(caps.get(16), None);
+        assert_eq!(caps.get(18), None);
+        let mut caps = Space::<20>::new();
+        assert_eq!(install_reply_sources(&mut caps, [4, 5, 0, 3], 5), Some(0b1101));
+        assert_eq!(caps.get(17), None);
+        assert_eq!(caps.get(18), Some(Right::Reply { mailbox: 2, vcpu: 0 }));
+    }
     #[test]
     fn runtime_requests_resolve_the_object_from_the_capability() {
         let mut caps = Space::<3>::new();

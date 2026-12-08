@@ -30,6 +30,15 @@ pub fn run() -> ! {
         let signal = ((abi::SIGNAL_BASE + vm) << 8) | vm;
         assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, signal).eax, 0);
     }
+    let mut replies = __cpuid_count(abi::SEAL_ALLOCATION, 0).eax;
+    assert_ne!(replies, u32::MAX);
+    while replies != 0 {
+        let mailbox = replies.trailing_zeros();
+        let source = abi::REPLY_BASE + mailbox;
+        let destination = crate::link::channel::SOCKET_BELL_BASE + mailbox;
+        assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, source << 8 | destination).eax, 0);
+        replies &= replies - 1;
+    }
     __cpuid_count(abi::READY, 0);
     loop {
         assert_eq!(__cpuid_count(abi::WAIT + abi::WAIT_SLOT, 0).eax, 0);
