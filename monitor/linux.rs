@@ -32,6 +32,10 @@ pub fn cpuid(leaf: u32) -> [u32; 4] {
 #[derive(Clone, Copy)]
 enum Reply {
     Scalar,
+    Events {
+        dst: usize,
+        capacity: usize,
+    },
     Poll {
         dst: usize,
     },
@@ -76,7 +80,7 @@ impl Process {
             *result = (-5i64) as u64;
             return true;
         };
-        if matches!(expected, Reply::Poll { .. }) {
+        if matches!(expected, Reply::Poll { .. } | Reply::Events { .. }) {
             endpoint
                 .own
                 .monotonic_ms
@@ -112,6 +116,18 @@ impl Process {
                 Reply::Read { dst, capacity } => {
                     if data.len() != ret as usize
                         || data.len() > capacity
+                        || !ram.user_range(dst, data.len(), true)
+                    {
+                        return true;
+                    }
+                    if !data.is_empty() {
+                        ram.write(dst, data);
+                    }
+                    true
+                }
+                Reply::Events { dst, capacity } => {
+                    if ret as usize > capacity
+                        || data.len() != ret as usize * EPOLL_EVENT_BYTES
                         || !ram.user_range(dst, data.len(), true)
                     {
                         return true;
@@ -190,8 +206,7 @@ impl Process {
         let mut size = HEADER;
         let mut expected = Reply::Scalar;
         let error = match nr {
-            9 if a != 0
-                || !matches!(c, 0 | 1 | 3)
+            9 if !matches!(c, 0 | 1 | 3)
                 || gpr[9] & !0x24000 != 0x22
                 || gpr[7] as i32 != -1
                 || gpr[8] != 0 =>
@@ -253,6 +268,24 @@ impl Process {
                     None
                 }
             }
+            // libuv toggles O_NONBLOCK through Linux FIONBIO.
+            16 if b == 0x5421 && !ram.user_range(c as usize, 4, false) => Some(14),
+            16 if b == 0x5421 => {
+                let mut value = [0; 4];
+                ram.read(c as usize, &mut value);
+                args = [
+                    FCNTL,
+                    a,
+                    4,
+                    if u32::from_ne_bytes(value) != 0 {
+                        SOCK_NONBLOCK
+                    } else {
+                        0
+                    },
+                ];
+                None
+            }
+            16 => Some(25),
             FCNTL => {
                 // Getter and unsupported commands have no argument buffer.
                 args[3] = if matches!(b, 2 | 4) {
@@ -391,7 +424,7 @@ impl Process {
                 }
             }
             SETSOCKOPT => Some(92),
-            20 if matches!(a, 1 | 2) => {
+            20 => {
                 if c > 16 || !ram.user_range(b as usize, (c as usize) * 16, false) {
                     Some(14)
                 } else {
@@ -418,9 +451,54 @@ impl Process {
                     err
                 }
             }
+            EPOLL_CREATE1 | EVENTFD2 => {
+                args = [nr, a, if nr == EVENTFD2 { b } else { 0 }, 0];
+                None
+            }
+            PIPE2 if !ram.user_range(a as usize, 8, true) => Some(14),
+            PIPE2 => {
+                args = [nr, 0, b, 0];
+                expected = Reply::Fixed {
+                    dst: a as usize,
+                    len: 8,
+                };
+                None
+            }
+            EPOLL_CTL if !matches!(b, 1..=3) => Some(22),
+            EPOLL_CTL if b == 2 => None,
+            EPOLL_CTL if !ram.user_range(gpr[9] as usize, EPOLL_EVENT_BYTES, false) => Some(14),
+            EPOLL_CTL => {
+                size += EPOLL_EVENT_BYTES;
+                ram.read(gpr[9] as usize, &mut packet[HEADER..size]);
+                None
+            }
+            EPOLL_PWAIT if c as i32 <= 0 || gpr[7] != 0 => Some(22),
+            EPOLL_PWAIT => {
+                let capacity = (c as usize).min(LIMIT / EPOLL_EVENT_BYTES);
+                if !ram.user_range(b as usize, capacity * EPOLL_EVENT_BYTES, true) {
+                    Some(14)
+                } else {
+                    let timeout = gpr[9] as i32;
+                    args = [
+                        nr,
+                        a,
+                        capacity as u64,
+                        if timeout < 0 {
+                            u64::MAX
+                        } else {
+                            now_ms().saturating_add(timeout as u64)
+                        },
+                    ];
+                    expected = Reply::Events {
+                        dst: b as usize,
+                        capacity,
+                    };
+                    None
+                }
+            }
             SOCKET => None,
-            LISTEN | CLOSE => {
-                args = [nr, a, if nr == LISTEN { b } else { 0 }, 0];
+            LISTEN | CLOSE | SHUTDOWN => {
+                args = [nr, a, if nr != CLOSE { b } else { 0 }, 0];
                 None
             }
             ACCEPT4 if gpr[9] & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 => Some(22),
@@ -599,7 +677,8 @@ mod tests {
             let received = kernel.receive(&mut wire);
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
-                0 | 1 | 3 | 8 | 41 | 43 | 44 | 45 | 49 | 50 | 72 | 79 | 217 | 288 => {
+                0 | 1 | 3 | 8 | 20 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 72 | 79 | 217 | 288
+                | 290 | 291 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
                         received,
@@ -608,7 +687,7 @@ mod tests {
                     assert_eq!(
                         word(&wire, 0),
                         Some(match nr {
-                            44 => 1,
+                            20 | 44 => 1,
                             45 => 0,
                             288 => 43,
                             n => n,
@@ -631,11 +710,12 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 51 | 89 | 228 | 257 | 262 => {
+                        2 | 4 | 5 | 51 | 89 | 228 | 257 | 262 | 293 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
+                        16 => assert!(alive && regs[0] as i64 == -25),
                         54 => assert!(alive && regs[0] as i64 == -92),
-                        7 | 9 | 10 | 11 => assert!(alive && regs[0] as i64 == -22),
+                        7 | 9 | 10 | 11 | 233 | 281 => assert!(alive && regs[0] as i64 == -22),
                         12 => assert!(alive && regs[0] >= (4 << 20)),
                         158 => assert!(alive && regs[0] == 0),
                         318 => assert!(alive && regs[0] == 0),

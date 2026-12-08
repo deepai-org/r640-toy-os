@@ -16,6 +16,8 @@ pub struct Sockets {
     #[cfg(linux_diagnostic)]
     last_file: [u8; 128],
     files: crate::files::Files,
+    events: crate::events::Events,
+    stdio_flags: [u64; 3],
     listener: Listener,
     listener_cloexec: bool,
     listener_nonblocking: bool,
@@ -55,6 +57,8 @@ impl Sockets {
             #[cfg(linux_diagnostic)]
             last_file: [0; 128],
             files: crate::files::Files::new(),
+            events: crate::events::Events::new(),
+            stdio_flags: [0; 3],
             listener: Listener::Closed,
             listener_cloexec: false,
             listener_nonblocking: false,
@@ -137,7 +141,7 @@ impl Sockets {
         }
         self.slot = (self.slot + 1) % THREAD_SLOTS;
         if let Some(header) = self.waiting[self.slot] {
-            let expired = word(&header, 0) == Some(POLL)
+            let expired = matches!(word(&header, 0), Some(POLL | EPOLL_PWAIT))
                 && word(&header, 3).is_some_and(|deadline| self.deadline_reached(deadline));
             if !self.notified[self.slot] && !expired {
                 return None;
@@ -198,7 +202,86 @@ impl Sockets {
                     Err(e) => e,
                 }
             }
-            FCNTL if fd <= 2 && b == 1 => 0,
+            FCNTL if fd <= 2 => {
+                let flags = &mut self.stdio_flags[fd as usize];
+                match b {
+                    1 => i64::from(*flags & SOCK_CLOEXEC != 0),
+                    2 => {
+                        *flags = (*flags & !SOCK_CLOEXEC) | ((c & 1) * SOCK_CLOEXEC);
+                        0
+                    }
+                    3 => i64::from(fd != 0) | (*flags & SOCK_NONBLOCK) as i64,
+                    4 => {
+                        *flags = (*flags & !SOCK_NONBLOCK) | (c & SOCK_NONBLOCK);
+                        0
+                    }
+                    _ => -22,
+                }
+            }
+            EPOLL_CREATE1 => self.events.create(fd),
+            EVENTFD2 => self.events.counter(fd, b),
+            PIPE2 => match self.events.pipe(b) {
+                Ok(fds) => {
+                    for (dst, fd) in self.reply[8..16].chunks_exact_mut(4).zip(fds) {
+                        dst.copy_from_slice(&fd.to_le_bytes())
+                    }
+                    copied = 8;
+                    0
+                }
+                Err(e) => e,
+            },
+            EPOLL_CTL => self.events.ctl(
+                fd,
+                b,
+                c,
+                body,
+                (c == LISTENER && self.listener != Listener::Closed)
+                    || self
+                        .streams
+                        .get(c.wrapping_sub(CLIENT) as usize)
+                        .is_some_and(|s| s.client.is_some()),
+            ),
+            EPOLL_PWAIT => {
+                let count = (b as usize).min(LIMIT / EPOLL_EVENT_BYTES);
+                let n = self.events.wait(
+                    fd,
+                    &mut self.reply[8..8 + count * EPOLL_EVENT_BYTES],
+                    |target| {
+                        if target == LISTENER {
+                            return u32::from(available.is_some());
+                        }
+                        self.streams
+                            .get(target.wrapping_sub(CLIENT) as usize)
+                            .filter(|s| s.client.is_some())
+                            .map_or(0, |s| 4 | u32::from(s.tcp.readable()))
+                    },
+                );
+                if n == 0 && !self.deadline_reached(c) {
+                    return self.wait_or_again(false);
+                }
+                if n > 0 {
+                    copied = n as usize * EPOLL_EVENT_BYTES;
+                }
+                n
+            }
+            FCNTL if fd >= crate::events::BASE => self.events.fcntl(fd, b, c),
+            CLOSE if fd >= crate::events::BASE => self.events.close(fd),
+            READ if fd >= crate::events::BASE => {
+                let n = self
+                    .events
+                    .read(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]);
+                if n > 0 {
+                    copied = n as usize
+                }
+                n
+            }
+            WRITE if fd >= crate::events::BASE && c == body.len() as u64 => {
+                let n = self.events.write(fd, body);
+                if n >= 0 {
+                    self.notified.fill(true)
+                }
+                n
+            }
             FCNTL if matches!(b, 3 | 4) => {
                 let mode = if fd == LISTENER && self.listener != Listener::Closed {
                     Some(&mut self.listener_nonblocking)
@@ -341,7 +424,7 @@ impl Sockets {
                 self.listener = Listener::Closed;
                 0
             }
-            GETSOCKNAME | CLOSE | READ | WRITE
+            GETSOCKNAME | CLOSE | READ | WRITE | SHUTDOWN
                 if self.streams.get(index).is_none_or(|s| s.client.is_none()) =>
             {
                 -9
@@ -350,6 +433,25 @@ impl Sockets {
                 copied = SOCKADDR_BYTES;
                 self.reply[8..8 + copied].copy_from_slice(&self.streams[index].tcp.address(false));
                 0
+            }
+            SHUTDOWN if b != 1 => -22,
+            SHUTDOWN => {
+                let s = &mut self.streams[index];
+                if s.tcp.closing() {
+                    0
+                } else if s.client != s.tcp.stream_id() {
+                    -107
+                } else {
+                    frame = s.tcp.stream_close(&s.output[..s.written], out);
+                    0
+                }
+            }
+            READ if self.streams[index].tcp.closing() => {
+                if self.streams[index].tcp.readable() {
+                    0
+                } else {
+                    return self.wait_or_again(self.streams[index].nonblocking || b == MSG_DONTWAIT);
+                }
             }
             CLOSE => {
                 let s = &mut self.streams[index];
@@ -401,6 +503,7 @@ impl Sockets {
             row[24..24 + n].copy_from_slice(&body[..n]);
         }
         if nr == CLOSE && result == 0 {
+            self.events.forget(fd);
             // A later open may reuse the same number before this waiter runs.
             for header in self.waiting.iter_mut().flatten() {
                 if word(header, 1) == Some(fd) {

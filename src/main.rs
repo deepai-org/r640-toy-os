@@ -48,12 +48,13 @@ impl Tables {
     }
 }
 
+const MAP_WORDS: usize = if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node") { 1024 * 1024 } else { 512 * 1024 };
 #[repr(align(16))]
 struct MemoryMap {
-    words: [AtomicU32; 512 * 1024],
+    words: [AtomicU32; MAP_WORDS],
 }
 static MAP: MemoryMap = MemoryMap {
-    words: [const { AtomicU32::new(0) }; 512 * 1024],
+    words: [const { AtomicU32::new(0) }; MAP_WORDS],
 };
 
 #[no_mangle]
@@ -122,8 +123,8 @@ struct Boot<'a> {
     handle: Handle,
     system: &'a SystemTable,
     services: &'a uefi_raw::table::boot::BootServices,
-}
     runtime: &'a uefi_raw::table::runtime::RuntimeServices,
+}
 impl Boot<'_> {
     fn image(&self) -> Result<(u64, u64), Status> {
         let mut ptr = null_mut();

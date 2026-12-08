@@ -16,7 +16,14 @@ pub const TSS: usize = 0x5000;
 // backing above 4 MiB for conventional static x86-64 Linux executables.
 const HIGH_BASE: usize = 4 << 20;
 const LIBRARY_BYTES: usize = include_bytes!(env!("PYTHON_ZIP")).len();
-pub const LINUX_END: usize = if LIBRARY_BYTES == 0 { 32 << 20 } else { 48 << 20 };
+pub const NODE: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node");
+pub const LINUX_END: usize = if NODE {
+    128 << 20
+} else if LIBRARY_BYTES == 0 {
+    32 << 20
+} else {
+    48 << 20
+};
 #[repr(align(4096))]
 pub struct LinuxPages([AtomicU8; LINUX_END - HIGH_BASE]);
 impl LinuxPages {
@@ -347,9 +354,13 @@ impl Ept {
             32 * 1024
         };
         self.map(ram, STACK_TOP - stack_size, STACK_TOP, READ | WRITE)?;
+        // A static PIE relocates itself at startup. It gets only private guest
+        // pages and must have no PT_INTERP. Fixed-address guests keep their layout.
+        let pie = role == Role::Linux && u16_at(elf, 16)? == 3;
+        let bias = if pie { HIGH_BASE } else { 0 };
         if elf.get(..7)? != b"\x7fELF\x02\x01\x01"
             || u16_at(elf, 18)? != 62
-            || u16_at(elf, 16)? != 2
+            || (!pie && u16_at(elf, 16)? != 2)
             || (role != Role::Linux && u64_at(elf, 24)? != ENTRY as u64)
         {
             return None;
@@ -363,7 +374,7 @@ impl Ept {
         let mut image_end = 0;
         for i in 0..usize::from(u16_at(elf, 56)?) {
             let h = elf.get(ph.checked_add(i * 56)?..)?.get(..56)?;
-            if matches!(u32_at(h, 0)?, 2 | 3) {
+            if u32_at(h, 0)? == 3 || (!pie && u32_at(h, 0)? == 2) {
                 return None;
             } // no dynamic loader
             if u32_at(h, 0)? != 1 {
@@ -371,14 +382,15 @@ impl Ept {
             }
             let flags = u32_at(h, 4)?;
             let file = usize::try_from(u64_at(h, 8)?).ok()?;
-            let addr = usize::try_from(u64_at(h, 16)?).ok()?;
+            let virtual_addr = usize::try_from(u64_at(h, 16)?).ok()?;
+            let addr = virtual_addr.checked_add(bias)?;
             let size = usize::try_from(u64_at(h, 32)?).ok()?;
             let mem = usize::try_from(u64_at(h, 40)?).ok()?;
             if mem == 0 {
                 continue;
             }
             let end = addr.checked_add(mem)?;
-            if size > mem || addr != u64_at(h, 24)? as usize {
+            if size > mem || virtual_addr != u64_at(h, 24)? as usize {
                 return None;
             }
             let perms = match flags {
@@ -421,7 +433,7 @@ impl Ept {
             self.map(ram, page, end, perms)?;
             ram.write(addr, elf.get(file..file.checked_add(size)?)?);
         }
-        let entry = usize::try_from(u64_at(elf, 24)?).ok()?;
+        let entry = usize::try_from(u64_at(elf, 24)?).ok()?.checked_add(bias)?;
         if role == Role::Linux {
             if ram.3.is_some() {
                 let heap = image_end.max(HIGH_BASE).next_multiple_of(PAGE);
@@ -437,6 +449,14 @@ impl Ept {
             }
             // Linux process entry: argc, argv, envp, then (tag,value) auxv pairs.
             let args: &[&[u8]] = match option_env!("LINUX_EXECUTABLE") {
+                Some("node") => &[
+                    b"/node",
+                    b"--jitless",
+                    b"--v8-pool-size=1",
+                    b"--max-old-space-size=12",
+                    b"-e",
+                    include_bytes!("../linux/node/http.js"),
+                ],
                 Some("python") => match option_env!("LINUX_MODE") {
                     Some("socket") => &[
                         b"/python",
@@ -478,9 +498,11 @@ impl Ept {
                 name += arg.len() + 1; // Fresh process RAM is zeroed.
             }
             let mut tail = LINUX_SP + (args.len() + 1) * 8;
-            if option_env!("LINUX_MODE") == Some("threaded") {
+            if NODE || option_env!("LINUX_MODE") == Some("threaded") {
                 // One malloc arena suffices on this single-vCPU process.
-                let env: &[u8] = if LIBRARY_BYTES == 0 {
+                let env: &[u8] = if NODE {
+                    b"PKG_EXECPATH=PKG_INVOKE_NODEJS\0"
+                } else if LIBRARY_BYTES == 0 {
                     b"GLIBC_TUNABLES=glibc.malloc.arena_max=1\0"
                 } else {
                     b"PYTHONHOME=/\0"

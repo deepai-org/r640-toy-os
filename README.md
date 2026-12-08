@@ -59,7 +59,9 @@ to repeat the service checks.
 The same guest can run Astral’s published static CPython with the standard-library HTTP server.
 See the [upstream Python build and test instructions](linux/python/README.md#published-static-cpython).
 
-The Docker build emits `httpd`, a static x86-64 Linux ELF, alongside
+The [Node.js build](linux/node/README.md) selects a precompiled static PIE and runs a JavaScript HTTP server using the Linux event-loop ABI.
+
+The default Docker build emits `httpd`, a static x86-64 Linux ELF, alongside
 `toy.efi`. The monitor embeds those same ELF bytes. The [server](linux/httpd.rs)
 links to musl startup and POSIX socket functions. It contains no toy IPC code
 or operating-system detection. On x86-64 Linux, run `./httpd` as an ordinary
@@ -67,7 +69,7 @@ user. On either system run `python3 smoke.py SERVER_IP --linux-only`.
 
 The loader maps static ELF load segments with separate code and data rights,
 enters at the ELF entry point and supplies a Linux initial stack with argv,
-empty envp and a small auxiliary vector. Virtualization keeps the task at CPL3.
+payload-specific environment and a small auxiliary vector. Virtualization keeps the task at CPL3.
 With guest SYSCALL disabled, the monitor intercepts invalid-opcode exits,
 recognizes the two syscall bytes only in executable private pages, reads the
 Linux register arguments, and resumes at the next instruction. Other invalid
@@ -78,8 +80,10 @@ The [kernel sibling](guest/sockets.rs) owns descriptors, TCP state, blocking soc
 
 | Handler | Allowed syscalls |
 |---|---|
-| Socket IPC | `poll(7)` for listener readability, `setsockopt(54)` for SO_REUSEADDR, `read(0)`, `write(1)`, `close(3)`, `socket(41)`, `accept(43)`, `sendto(44)` and `recvfrom(45)` for connected streams, `bind(49)`, `listen(50)`, `getsockname(51)`, `accept4(288)` |
-| Read-only files and stdio | `open(2)`, `stat(4)`, `fstat(5)`, `lseek(8)`, `readlink(89)`, `openat(257)`, `newfstatat(262)`, `getcwd(79)` for the fixed root, `writev(20)` for standard output and error, `fcntl(72)` for descriptor flags and socket blocking mode |
+| Socket IPC | `poll(7)` for listener readability, `setsockopt(54)` for SO_REUSEADDR, `read(0)`, `write(1)`, `close(3)`, `socket(41)`, `accept(43)`, `sendto(44)` and `recvfrom(45)` for connected streams, `shutdown(48)` for the write half, `ioctl(16)` for FIONBIO, `bind(49)`, `listen(50)`, `getsockname(51)`, `accept4(288)` |
+| Read-only files and stdio | `open(2)`, `stat(4)`, `fstat(5)`, `lseek(8)`, `readlink(89)`, `openat(257)`, `newfstatat(262)`, `getcwd(79)` for the fixed root, `writev(20)` for descriptor output, `fcntl(72)` for descriptor flags and socket blocking mode |
+| Event loop | `epoll_create1(291)`, `epoll_ctl(233)`, `epoll_pwait(281)` with a null signal mask, `eventfd2(290)`, `pipe2(293)` |
+| Process identity and signals | `getpid(39)`, `getuid(102)`, `getgid(104)`, `geteuid(107)`, `getegid(108)`, `rt_sigaction(13)` to store and query dispositions |
 | Private memory and entropy | `mmap(9)` and `munmap(11)` for private anonymous storage, `mprotect(10)` for data and guard pages, `brk(12)`, `getrandom(318)` (up to 256 bytes per call) |
 | Time | `clock_gettime(228)` for realtime and monotonic clocks, in milliseconds |
 | Local thread setup | `arch_prctl(158)` with `ARCH_SET_FS`, `set_tid_address(218)` for the calling thread |

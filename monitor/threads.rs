@@ -41,6 +41,7 @@ pub struct Threads {
     slots: [Thread; MAX_THREADS],
     active: usize,
     next_id: u32,
+    actions: [[u8; 32]; 64],
 }
 impl Threads {
     pub const fn new() -> Self {
@@ -50,6 +51,7 @@ impl Threads {
             slots,
             active: 0,
             next_id: 2,
+            actions: [[0; 32]; 64],
         }
     }
     pub fn schedule(&mut self, regs: &mut Registers) -> Option<bool> {
@@ -112,6 +114,25 @@ impl Threads {
         let g = &regs.gpr;
         let (a, b, c, d, e, f) = (g[5], g[4], g[3], g[9], g[7], g[8]);
         Some(match g[0] {
+            39 => 1, // One Linux process, with main thread ID 1.
+            102 | 104 | 107 | 108 => 65534,
+            13 if d == 8 && (1..=64).contains(&a) && !(b != 0 && matches!(a, 9 | 19)) => {
+                if (b != 0 && !ram.user_range(b as usize, 32, false))
+                    || (c != 0 && !ram.user_range(c as usize, 32, true))
+                {
+                    return Some(EFAULT);
+                }
+                let action = &mut self.actions[(a - 1) as usize];
+                let old = *action;
+                if b != 0 {
+                    ram.read(b as usize, action);
+                }
+                if c != 0 {
+                    ram.write(c as usize, &old);
+                }
+                0
+            }
+            13 => EINVAL,
             186 => self.slots[self.active].id as u64,
             218 => {
                 self.slots[self.active].clear_tid = a as usize;

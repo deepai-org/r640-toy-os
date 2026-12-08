@@ -102,7 +102,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             } else {
                 ENTRY
             };
-            assert_eq!(ept.permissions(base), 1); // read-only ELF and program headers
+            assert_eq!(ept.permissions(base), if memory::NODE { 5 } else { 1 }); // read-only ELF and program headers
             assert!(!RAM[i].user_range(base, 1, true));
             assert!(!RAM[i].user_range(0x1000, 1, false));
             assert!(!RAM[i].user_range(usize::MAX, 2, false));
@@ -422,4 +422,28 @@ fn readonly_file_supports_zip_style_end_relative_seeks() {
     assert_eq!(files.seek(fd, -36, 1), -22);
     assert_eq!(files.seek(fd, 100, 0), 100);
     assert_eq!(files.read(fd, &mut buf), Ok(0));
+}
+
+#[path = "../guest/events.rs"]
+#[allow(dead_code)]
+mod events;
+
+#[test]
+fn epoll_preserves_the_token_and_drops_watches_when_descriptors_are_reused() {
+    let mut events = events::Events::new();
+    let ep = events.create(0) as u64;
+    let [reader, writer] = events.pipe(0).unwrap().map(|fd| fd as u64);
+    let mut request = [0u8; 12];
+    request[..4].copy_from_slice(&1u32.to_le_bytes());
+    request[4..].copy_from_slice(&0x123456789abcdef0u64.to_le_bytes());
+    assert_eq!(events.ctl(ep, 1, reader, &request, false), 0);
+    let mut reply = [0u8; 12];
+    assert_eq!(events.wait(ep, &mut reply, |_| 0), 0);
+    assert_eq!(events.write(writer, b"x"), 1);
+    assert_eq!(events.wait(ep, &mut reply, |_| 0), 1);
+    assert_eq!(reply, request);
+    assert_eq!(events.close(reader), 0);
+    assert_eq!(events.counter(1, 0), reader as i64);
+    assert_eq!(events.wait(ep, &mut reply, |_| 0), 0);
+    assert_eq!(events.write(writer, b"x"), -32);
 }

@@ -172,6 +172,7 @@ impl Server {
             let end = self.tx.wrapping_add(self.used as u32 + 1);
             if ack == end {
                 if flags & FIN != 0 {
+                    self.eof = true;
                     if sequence == self.rx {
                         self.rx = self.rx.wrapping_add(1);
                     }
@@ -254,6 +255,12 @@ impl Server {
     }
     pub fn stream_id(&self) -> Option<u64> {
         (self.phase == Phase::Reading).then_some(self.token)
+    }
+    pub fn closing(&self) -> bool {
+        self.phase == Phase::Closing
+    }
+    pub fn readable(&self) -> bool {
+        (self.phase == Phase::Reading && self.used != 0) || self.eof || self.phase == Phase::Idle
     }
     pub fn stream_read(&mut self, out: &mut [u8]) -> Option<usize> {
         if self.used == 0 && !self.eof && !out.is_empty() {

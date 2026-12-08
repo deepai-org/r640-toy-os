@@ -6,7 +6,14 @@ import socket
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("address")
 parser.add_argument("--overlap", action="store_true")
+parser.add_argument("--node-version", help="require this X-Node-Version on every response")
 args = parser.parse_args()
+
+
+def check_runtime(reply):
+    if args.node_version:
+        actual = reply.getheader("X-Node-Version")
+        assert actual == args.node_version, (actual, args.node_version)
 
 
 def check(path, status, expected=None):
@@ -14,6 +21,7 @@ def check(path, status, expected=None):
     try:
         conn.request("GET", path)
         reply = conn.getresponse()
+        check_runtime(reply)
         body = reply.read()
         assert reply.status == status, (path, reply.status)
         if expected is not None:
@@ -33,5 +41,6 @@ if args.overlap:
         first.sendall(b"\r\n")
         reply = http.client.HTTPResponse(first)
         reply.begin()
+        check_runtime(reply)
         assert (reply.status, reply.read()) == (200, expected)
 print("File and 404 checks passed" + (" with overlapping requests" if args.overlap else ""))

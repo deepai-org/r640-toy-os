@@ -1,0 +1,260 @@
+#![forbid(unsafe_code)]
+// Process-local descriptors for the Linux event loop. The bounded tables
+// belong to the kernel sibling, which already owns file and socket state.
+pub const BASE: u64 = 32;
+const N: usize = 16;
+const WATCHES: usize = 12;
+const NONBLOCK: u64 = 0x800;
+const CLOEXEC: u64 = 0x80000;
+#[derive(Clone, Copy)]
+struct Watch {
+    fd: u64,
+    mask: u32,
+    data: [u8; 8],
+}
+#[derive(Clone, Copy)]
+enum Object {
+    Epoll([Option<Watch>; WATCHES]),
+    Counter(u64),
+    Reader { buf: [u8; 64], len: usize },
+    Writer(u64),
+}
+#[derive(Clone, Copy)]
+struct Descriptor {
+    object: Object,
+    flags: u64,
+}
+pub struct Events([Option<Descriptor>; N]);
+impl Events {
+    pub const fn new() -> Self {
+        Self([None; N])
+    }
+    fn entry(&self, fd: u64) -> Option<&Descriptor> {
+        self.0.get(fd.checked_sub(BASE)? as usize)?.as_ref()
+    }
+    fn entry_mut(&mut self, fd: u64) -> Option<&mut Descriptor> {
+        self.0.get_mut(fd.checked_sub(BASE)? as usize)?.as_mut()
+    }
+    fn add(&mut self, object: Object, flags: u64) -> Result<u64, i64> {
+        let i = self.0.iter().position(Option::is_none).ok_or(-24i64)?;
+        self.0[i] = Some(Descriptor { object, flags });
+        Ok(BASE + i as u64)
+    }
+    pub fn create(&mut self, flags: u64) -> i64 {
+        if flags & !CLOEXEC != 0 {
+            return -22;
+        }
+        self.add(Object::Epoll([None; WATCHES]), flags)
+            .map_or_else(|e| e, |fd| fd as i64)
+    }
+    pub fn counter(&mut self, value: u64, flags: u64) -> i64 {
+        if flags & !(CLOEXEC | NONBLOCK) != 0 {
+            return -22;
+        }
+        self.add(Object::Counter(value as u32 as u64), flags)
+            .map_or_else(|e| e, |fd| fd as i64)
+    }
+    pub fn pipe(&mut self, flags: u64) -> Result<[i32; 2], i64> {
+        if flags & !(CLOEXEC | NONBLOCK) != 0 {
+            return Err(-22);
+        }
+        let r = self.add(
+            Object::Reader {
+                buf: [0; 64],
+                len: 0,
+            },
+            flags,
+        )?;
+        let w = match self.add(Object::Writer(r), flags) {
+            Ok(fd) => fd,
+            Err(e) => {
+                self.close(r);
+                return Err(e);
+            }
+        };
+        Ok([r as i32, w as i32])
+    }
+    pub fn close(&mut self, fd: u64) -> i64 {
+        if self.entry(fd).is_none() {
+            return -9;
+        }
+        self.0[(fd - BASE) as usize] = None;
+        // Disassociate a surviving writer before the reader number can be reused.
+        for d in self.0.iter_mut().flatten() {
+            if let Object::Writer(r) = &mut d.object {
+                if *r == fd {
+                    *r = u64::MAX;
+                }
+            }
+        }
+        self.forget(fd);
+        0
+    }
+    pub fn forget(&mut self, fd: u64) {
+        for d in self.0.iter_mut().flatten() {
+            if let Object::Epoll(w) = &mut d.object {
+                for slot in w {
+                    if slot.is_some_and(|v| v.fd == fd) {
+                        *slot = None
+                    }
+                }
+            }
+        }
+    }
+    pub fn fcntl(&mut self, fd: u64, op: u64, value: u64) -> i64 {
+        let Some(d) = self.entry_mut(fd) else {
+            return -9;
+        };
+        match op {
+            1 => i64::from(d.flags & CLOEXEC != 0),
+            2 => {
+                d.flags = (d.flags & !CLOEXEC) | ((value & 1) * CLOEXEC);
+                0
+            }
+            3 => {
+                (d.flags & NONBLOCK) as i64
+                    | match d.object {
+                        Object::Writer(_) => 1,
+                        Object::Reader { .. } => 0,
+                        _ => 2,
+                    }
+            }
+            4 => {
+                d.flags = (d.flags & !NONBLOCK) | (value & NONBLOCK);
+                0
+            }
+            _ => -22,
+        }
+    }
+    pub fn read(&mut self, fd: u64, out: &mut [u8]) -> i64 {
+        match self.entry_mut(fd).map(|d| &mut d.object) {
+            Some(Object::Counter(n)) if out.len() >= 8 => {
+                if *n == 0 {
+                    return -11;
+                };
+                out[..8].copy_from_slice(&n.to_le_bytes());
+                *n = 0;
+                8
+            }
+            Some(Object::Reader { buf, len }) => {
+                if *len == 0 && !out.is_empty() {
+                    return -11;
+                };
+                let n = (*len).min(out.len());
+                out[..n].copy_from_slice(&buf[..n]);
+                buf.copy_within(n..*len, 0);
+                *len -= n;
+                n as i64
+            }
+            Some(_) => -22,
+            None => -9,
+        }
+    }
+    pub fn write(&mut self, fd: u64, input: &[u8]) -> i64 {
+        let Some(d) = self.entry_mut(fd) else {
+            return -9;
+        };
+        match &mut d.object {
+            Object::Counter(n) => {
+                let Ok(bytes) = input.try_into() else {
+                    return -22;
+                };
+                let value = u64::from_le_bytes(bytes);
+                if value == u64::MAX {
+                    return -22;
+                };
+                let Some(sum) = n.checked_add(value).filter(|v| *v < u64::MAX) else {
+                    return -11;
+                };
+                *n = sum;
+                8
+            }
+            Object::Writer(r) => {
+                let r = *r;
+                let Some(Descriptor {
+                    object: Object::Reader { buf, len },
+                    ..
+                }) = self.entry_mut(r)
+                else {
+                    return -32;
+                };
+                if input.len() > buf.len() - *len {
+                    return -11;
+                };
+                buf[*len..*len + input.len()].copy_from_slice(input);
+                *len += input.len();
+                input.len() as i64
+            }
+            _ => -22,
+        }
+    }
+    pub fn ctl(&mut self, ep: u64, op: u64, fd: u64, event: &[u8], socket: bool) -> i64 {
+        if !socket && self.entry(fd).is_none() {
+            return -9;
+        }
+        if fd == ep || matches!(self.entry(fd).map(|d| &d.object), Some(Object::Epoll(_))) {
+            return -22;
+        }
+        let Some(Descriptor {
+            object: Object::Epoll(w),
+            ..
+        }) = self.entry_mut(ep)
+        else {
+            return -9;
+        };
+        let old = w.iter().position(|s| s.is_some_and(|v| v.fd == fd));
+        let slot = match (op, old) {
+            (1, None) => match w.iter().position(Option::is_none) {
+                Some(n) => n,
+                None => return -28,
+            },
+            (1, Some(_)) => return -17,
+            (2, Some(i)) => {
+                w[i] = None;
+                return 0;
+            }
+            (3, Some(i)) => i,
+            (2 | 3, None) => return -2,
+            _ => return -22,
+        };
+        let Ok(bytes) = <&[u8; 12]>::try_from(event) else {
+            return -22;
+        };
+        let mask = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        if mask & !(1 | 2 | 4 | 8 | 16 | 0x2000) != 0 {
+            return -22;
+        }
+        w[slot] = Some(Watch {
+            fd,
+            mask,
+            data: bytes[4..].try_into().unwrap(),
+        });
+        0
+    }
+    pub fn wait(&self, ep: u64, out: &mut [u8], socket: impl Fn(u64) -> u32) -> i64 {
+        let Some(Descriptor {
+            object: Object::Epoll(w),
+            ..
+        }) = self.entry(ep)
+        else {
+            return -9;
+        };
+        let mut dest = out.chunks_exact_mut(12);
+        let mut n = 0;
+        for watch in w.iter().flatten() {
+            let ready = match self.entry(watch.fd).map(|d| &d.object) {
+                Some(Object::Counter(v)) => u32::from(*v != 0) | 4,
+                Some(Object::Reader { len, .. }) => u32::from(*len != 0),
+                Some(Object::Writer(_)) => 4,
+                _ => socket(watch.fd),
+            } & (watch.mask | 8 | 16);
+            if ready != 0 {
+                let Some(entry) = dest.next() else { break };
+                entry[..4].copy_from_slice(&ready.to_le_bytes());
+                entry[4..].copy_from_slice(&watch.data);
+                n += 1;
+            }
+        }
+        n
+    }
+}

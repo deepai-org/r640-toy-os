@@ -15,6 +15,7 @@ enum Node {
     Www,
     Hello,
     Library,
+    Executable,
     Lib,
 }
 impl Node {
@@ -24,12 +25,14 @@ impl Node {
             b"/www" | b"/www/" => Some(Self::Www),
             b"/lib" | b"/lib/" if !LIBRARY.is_empty() => Some(Self::Lib),
             b"/lib/python312.zip" if !LIBRARY.is_empty() => Some(Self::Library),
+            b"/node" if option_env!("LINUX_EXECUTABLE") == Some("node") => Some(Self::Executable),
             b"/www/hello.txt" => Some(Self::Hello),
             _ => None,
         }
     }
     fn inode(self) -> u64 {
         match self {
+            Self::Executable => 10,
             Self::Root => 1,
             Self::Www => 2,
             Self::Hello => 3,
@@ -45,7 +48,9 @@ impl Node {
         }
     }
     fn mode(self) -> u32 {
-        if self.contents().is_some() {
+        if self == Self::Executable {
+            0o100555
+        } else if self.contents().is_some() {
             0o100444
         } else {
             0o40555
@@ -79,7 +84,7 @@ impl Files {
         if flags & !(0x800 | 0x8000 | 0x10000 | 0x80000) != 0 {
             return -30;
         }
-        if flags & 0x10000 != 0 && node.contents().is_some() {
+        if flags & 0x10000 != 0 && node.mode() & 0o170000 != 0o040000 {
             return -20;
         }
         let Some(i) = self.handles.iter().position(Option::is_none) else {
@@ -115,6 +120,11 @@ impl Files {
     }
     pub fn read(&mut self, fd: u64, out: &mut [u8]) -> Result<usize, i64> {
         let h = self.handle(fd)?;
+        // pkg-fetch opens and closes its own executable during bootstrap.
+        // The ELF bytes belong to the loader, outside the file server VM.
+        if h.node == Node::Executable {
+            return Err(-95);
+        }
         let file = h.node.contents().ok_or(-21)?;
         let rest = file.get(h.pos..).unwrap_or_default();
         let n = rest.len().min(out.len());
@@ -158,6 +168,12 @@ impl Files {
                 (Node::Root, b".."),
                 (Node::Library, b"python312.zip"),
             ],
+            Node::Root if option_env!("LINUX_EXECUTABLE") == Some("node") => &[
+                (Node::Root, b"."),
+                (Node::Root, b".."),
+                (Node::Www, b"www"),
+                (Node::Executable, b"node"),
+            ],
             Node::Root if !LIBRARY.is_empty() => &[
                 (Node::Root, b"."),
                 (Node::Root, b".."),
@@ -170,7 +186,7 @@ impl Files {
                 (Node::Root, b".."),
                 (Node::Hello, b"hello.txt"),
             ],
-            Node::Hello | Node::Library => return Err(-20),
+            Node::Hello | Node::Library | Node::Executable => return Err(-20),
         };
         let mut used = 0;
         for &(node, name) in &children[h.pos..] {
@@ -187,7 +203,11 @@ impl Files {
             entry[..8].copy_from_slice(&node.inode().to_ne_bytes());
             entry[8..16].copy_from_slice(&((h.pos + 1) as i64).to_ne_bytes());
             entry[16..18].copy_from_slice(&(n as u16).to_ne_bytes());
-            entry[18] = if node.contents().is_some() { 8 } else { 4 };
+            entry[18] = if node.mode() & 0o170000 == 0o100000 {
+                8
+            } else {
+                4
+            };
             entry[19..19 + name.len()].copy_from_slice(name);
             used += n;
             h.pos += 1;
@@ -214,7 +234,13 @@ impl Files {
             (
                 node.inode(),
                 node.mode(),
-                node.contents().map_or(0, |v| v.len() as u64),
+                if node == Node::Executable {
+                    option_env!("NODE_FILE_SIZE")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0)
+                } else {
+                    node.contents().map_or(0, |v| v.len() as u64)
+                },
             )
         };
         out.fill(0);
