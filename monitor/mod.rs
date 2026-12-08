@@ -13,7 +13,14 @@ const IMAGES: [&[u8]; 5] = [
 ];
 static EPTS: [core::sync::atomic::AtomicU64; 5] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 5];
-static RAM: [Ram; 5] = [const { Ram::new() }; 5];
+static LINUX_PAGES: super::memory::LinuxPages = super::memory::LinuxPages::new();
+static RAM: [Ram; 5] = [
+    Ram::new(),
+    Ram::new(),
+    Ram::new(),
+    Ram::new(),
+    Ram::with_linux_pages(&LINUX_PAGES),
+];
 struct Monitor {
     vmxon: Table,
     tss: vmx::HostTss,
@@ -23,7 +30,7 @@ struct Monitor {
 }
 // Leave room in the former EFI map for page alignment and nested monitor calls.
 const _: () = assert!(
-    core::mem::size_of::<Monitor>() + 64 * 1024 <= core::mem::size_of::<crate::MemoryMap>()
+    2 * core::mem::size_of::<Monitor>() + 64 * 1024 <= core::mem::size_of::<crate::MemoryMap>()
 );
 pub fn run() -> ! {
     let mut monitor = Monitor {
@@ -47,6 +54,14 @@ impl Monitor {
         let mut dma_size = 0;
         for (i, role) in ROLES.into_iter().enumerate() {
             let size = self.epts[i].init(&RAM[i], role, IMAGES[i])?;
+            if role == Role::Linux {
+                for word in 0..2 {
+                    RAM[i].write(
+                        super::memory::LINUX_RANDOM + 8 * word,
+                        &crate::cpu::random_word()?.to_ne_bytes(),
+                    );
+                }
+            }
             if role == Role::Nic {
                 dma_size = size;
             }
@@ -104,11 +119,34 @@ fn step(cpu: &mut vmx::Cpu, role: Role, device: Option<&mut nic::Device>) -> Opt
             cpu.regs.gpr[2] = next; // RCX and R11 are clobbered by Linux SYSCALL.
             cpu.regs.gpr[10] = vmx::read(fields::GUEST_RFLAGS)?;
             vmx::resume_syscall(next)?;
+            let nr = cpu.regs.gpr[0];
+            let arg = cpu.regs.gpr[5];
             cpu.alive = cpu.linux.call(ram, &mut cpu.regs.gpr)?;
+            if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
+                let report = channel::TEST_REPORT;
+                if cpu.regs.gpr[0] == (-38i64) as u64 {
+                    let mut seen = [0];
+                    RAM[1].read(report, &mut seen);
+                    if seen == [0] {
+                        RAM[1].write(report + 1, &(nr as u32).to_le_bytes());
+                        RAM[1].write(report + 5, &(-38i32).to_le_bytes());
+                        RAM[1].write(report, &[1]);
+                    }
+                }
+                if !cpu.alive {
+                    RAM[1].write(report + 10, &(arg as u32).to_le_bytes());
+                    RAM[1].write(report + 9, &[1]);
+                }
+            }
             return Some(());
         }
     }
     const CPUID_EXIT: u64 = 10;
+    if ring3 && reason == CPUID_EXIT && role == Role::Linux {
+        let [eax, ebx, ecx, edx] = super::linux::cpuid(cpu.regs.gpr[0] as u32);
+        cpu.regs.gpr[..4].copy_from_slice(&[eax, ebx, ecx, edx].map(u64::from));
+        return vmx::advance();
+    }
     if ring3 && reason == CPUID_EXIT && role == Role::Nic && cpu.regs.gpr[0] as u32 == nic_abi::LEAF
     {
         if let Some(result) = device.and_then(|d| d.call(cpu.regs.gpr[2] as u32)) {
@@ -131,6 +169,17 @@ fn step(cpu: &mut vmx::Cpu, role: Role, device: Option<&mut nic::Device>) -> Opt
         }
     }
     if reason != 52 || !ring3 {
+        if option_env!("LINUX_DIAGNOSTIC") == Some("1") && role == Role::Linux {
+            RAM[1].write(channel::TEST_REPORT + 14, &(reason as u16).to_le_bytes());
+            RAM[1].write(
+                channel::TEST_REPORT + 16,
+                &vmx::read(fields::GUEST_RIP)?.to_le_bytes(),
+            );
+            RAM[1].write(
+                channel::TEST_REPORT + 24,
+                &vmx::read(fields::EXIT_INTERRUPTION_INFO)?.to_le_bytes(),
+            );
+        }
         // A privilege failure or unsupported exit retires only this guest.
         if option_env!("APP_FAULT_TEST") == Some("1") && role == Role::App && ring3 && reason == 48
         {

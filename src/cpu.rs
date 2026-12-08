@@ -177,3 +177,18 @@ pub(crate) fn write_msr(operation: MsrWrite) {
         asm!("wrmsr",in("ecx")index,in("eax")value as u32,in("edx")(value>>32)as u32,options(nostack));
     }
 }
+
+pub fn random_word() -> Option<u64> {
+    use core::arch::x86_64::{__cpuid, _rdrand64_step};
+    if __cpuid(1).ecx & (1 << 30) == 0 {
+        return None;
+    }
+    let mut value = 0;
+    for _ in 0..10 {
+        // SAFETY: CPUID advertises RDRAND and value is writable.
+        if unsafe { _rdrand64_step(&mut value) } == 1 {
+            return Some(value);
+        }
+    }
+    None
+}

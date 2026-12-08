@@ -7,6 +7,11 @@ use abi::*;
 // One listener and one accepted connection. Descriptors and the bind policy
 // belong to the kernel VM; the Linux binary receives only syscall results.
 pub struct Sockets {
+    #[cfg(linux_diagnostic)]
+    console: [[u8; 256]; 2],
+    #[cfg(linux_diagnostic)]
+    console_len: [usize; 2],
+    files: crate::files::Files,
     listener: Listener,
     client: Option<u64>,
     tcp: Server,
@@ -30,6 +35,11 @@ const CLIENT: u64 = 4;
 impl Sockets {
     pub fn new() -> Self {
         Self {
+            #[cfg(linux_diagnostic)]
+            console: [[0; 256]; 2],
+            #[cfg(linux_diagnostic)]
+            console_len: [0; 2],
+            files: crate::files::Files::new(),
             listener: Listener::Closed,
             client: None,
             tcp: Server::new(8080),
@@ -41,6 +51,19 @@ impl Sockets {
             output: [0; 512],
             written: 0,
         }
+    }
+    #[cfg(linux_diagnostic)]
+    pub fn console(&self, request: &mut [u8]) -> bool {
+        if request.len() != 256 {
+            return false;
+        }
+        let stream = match request.get(..6) {
+            Some(b"stdout") => 0,
+            Some(b"stderr") => 1,
+            _ => return false,
+        };
+        request.copy_from_slice(&self.console[stream]);
+        true
     }
     pub fn receive(&mut self, frame: &[u8], mac: &[u8; 6], out: &mut [u8]) -> Option<usize> {
         if self.listener != Listener::Listening {
@@ -69,7 +92,45 @@ impl Sockets {
         let mut frame = None;
         let mut copied = 0;
         let result: i64 = match nr {
-            SOCKET if fd != 2 || b != 1 || c != 0 => -97,
+            OPENAT => self.files.open(fd, body, c),
+            NEWFSTATAT => {
+                let ret = self
+                    .files
+                    .stat(fd, body, c, &mut self.reply[8..8 + STAT_BYTES]);
+                if ret == 0 {
+                    copied = STAT_BYTES;
+                }
+                ret
+            }
+            CLOSE if fd == crate::files::FILE_FD => self.files.close(),
+            READ if fd == crate::files::FILE_FD => {
+                match self
+                    .files
+                    .read(&mut self.reply[8..8 + (c as usize).min(LIMIT)])
+                {
+                    Ok(n) => {
+                        copied = n;
+                        n as i64
+                    }
+                    Err(e) => e,
+                }
+            }
+            WRITE if matches!(fd, 1 | 2) && body.len() as u64 == c => {
+                #[cfg(linux_diagnostic)]
+                {
+                    let stream = (fd - 1) as usize;
+                    for &byte in body {
+                        if self.console_len[stream] == 256 {
+                            self.console[stream].copy_within(1.., 0);
+                            self.console_len[stream] -= 1;
+                        }
+                        self.console[stream][self.console_len[stream]] = byte;
+                        self.console_len[stream] += 1;
+                    }
+                }
+                body.len() as i64
+            }
+            SOCKET if fd != 2 || b & !SOCK_CLOEXEC != 1 || c != 0 => -97,
             SOCKET if self.listener != Listener::Closed => -24,
             SOCKET => {
                 self.listener = Listener::Created;
@@ -77,7 +138,11 @@ impl Sockets {
             }
             BIND | LISTEN | ACCEPT if fd != LISTENER || self.listener == Listener::Closed => -9,
             BIND if self.listener != Listener::Created || c != 16 || body.len() != 16 => -22,
-            BIND if body[..8] != [2, 0, 0x1f, 0x90, 0, 0, 0, 0] => -99,
+            BIND if body[..4] != [2, 0, 0x1f, 0x90]
+                || !(body[4..8] == [0; 4] || body[4..8] == crate::net::ADDRESS) =>
+            {
+                -99
+            }
             BIND => {
                 self.listener = Listener::Bound;
                 0
@@ -91,8 +156,21 @@ impl Sockets {
             ACCEPT => {
                 self.client = Some(self.tcp.stream_id()?);
                 self.written = 0;
+                if b == 1 {
+                    copied = SOCKADDR_BYTES;
+                    self.reply[8..8 + copied].copy_from_slice(&self.tcp.address(true));
+                }
                 CLIENT as i64
             }
+            GETSOCKNAME
+                if (fd == LISTENER && self.listener != Listener::Closed)
+                    || (fd == CLIENT && self.client.is_some()) =>
+            {
+                copied = SOCKADDR_BYTES;
+                self.reply[8..8 + copied].copy_from_slice(&self.tcp.address(false));
+                0
+            }
+            GETSOCKNAME => -9,
             CLOSE if fd == LISTENER && self.listener != Listener::Closed => {
                 self.listener = Listener::Closed;
                 0

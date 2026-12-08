@@ -26,3 +26,34 @@ The baseline musl image from commit 2276daf booted on DV768M2. The full LAN
 smoke suite passed, including both HTTP services, UDP and ICMP. The Linux
 HTTP suite also passed over WireGuard. Normal PXE configuration was restored
 and compared byte-for-byte with its pre-test snapshot.
+
+To select a Linux payload when building the toy, pass the local Docker build
+context containing the previously built ELF. The default build still selects
+the musl server.
+
+    docker buildx build --build-context linux-payload=/tmp/toy-python \
+      --build-arg LINUX_EXECUTABLE=python --build-arg LINUX_DIAGNOSTIC=1 \
+      --build-arg TOY_IPV4=0xc000020a --output type=local,dest=out .
+
+The diagnostic kernel reports the Linux guest's first ENOSYS, exit status
+and the last 256 bytes of each standard output stream over the lab UDP port.
+Use only on an isolated lab network. Query it with:
+
+    python3 linux/python/status.py SERVER_IP
+
+The standalone process-break probe exited zero on R640 DV768M2 under the toy
+OS. The test separately verified a zeroed page after shrinking and growing
+the heap again in the host-side monitor tests.
+
+Build the interpreter with frozen HTTP imports using the same Dockerfile and
+`--target http-python`. Under QEMU user-mode Linux, its simple socket service
+passed the existing Linux smoke suite. Its single-threaded HTTPServer and
+stock threaded CLI both served the exact fixture and returned 404 for a missing
+path. The CLI completed a second request while the first client held an
+unfinished request open. The same file checks passed on native x86-64 Linux
+in a chroot and private network namespace. These are packaging tests.
+
+For the toy OS, select `LINUX_MODE=arithmetic`, `socket`, `file`, or
+`threaded`. For file and threaded modes, set `LINUX_BIND` to the dotted
+decimal equivalent of `TOY_IPV4`. Run `check-files.py SERVER_IP` for the
+single-threaded stage, adding `--overlap` for the stock CLI.

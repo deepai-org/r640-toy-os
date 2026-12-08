@@ -1,3 +1,4 @@
+FROM scratch AS linux-payload
 FROM rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS build
 RUN rustup target add x86_64-unknown-uefi x86_64-unknown-none x86_64-unknown-linux-musl
 WORKDIR /src
@@ -8,11 +9,17 @@ RUN linux/build.sh /tmp/linux
 COPY guest ./guest
 COPY monitor ./monitor
 COPY entry.S .
+COPY --from=linux-payload / /tmp/extra-linux/
+ARG LINUX_EXECUTABLE=httpd
+ARG LINUX_MODE=arithmetic
+ARG LINUX_BIND=10.0.2.15
+ARG LINUX_DIAGNOSTIC=0
 ARG SMP=1
 ARG APP_FAULT_TEST=0
 ARG TOY_IPV4=0x0a00020f
 ENV RUSTFLAGS="-C link-arg=/timestamp:0"
 RUN TOY_IPV4=$TOY_IPV4 guest/build.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
+    if [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \
     rustc --edition=2021 --test monitor/check.rs -o /tmp/check && /tmp/check && \
     cargo build --locked --release --target x86_64-unknown-uefi
 

@@ -19,6 +19,25 @@ RUN CC=x86_64-linux-gnu-gcc ac_cv_file__dev_ptmx=no ac_cv_file__dev_ptc=no \
     /src/configure --build="$(gcc -dumpmachine)" --host=x86_64-linux-gnu \
     --disable-ipv6 --with-build-python=/native/python --disable-shared --without-ensurepip --without-pymalloc && \
     make -j6 LINKFORSHARED=-static python && x86_64-linux-gnu-strip python && ! readelf -lW python | grep -q INTERP
-FROM scratch
+COPY probe-relro.S /tmp/
+RUN x86_64-linux-gnu-gcc -nostdlib -static -Wl,-Ttext-segment=0x100000 /tmp/probe-relro.S -o probe-relro
+COPY probe-file.c /tmp/
+RUN x86_64-linux-gnu-gcc -static -Os -s /tmp/probe-file.c -o probe-file
+COPY probe-random.S /tmp/
+RUN x86_64-linux-gnu-gcc -nostdlib -static -Wl,-Ttext-segment=0x100000 /tmp/probe-random.S -o probe-random
+FROM build AS server-build
+RUN cd /native && printf "%s\n" "*static*" "_struct _struct.c" > Modules/Setup.local && make -j6 python
+WORKDIR /src
+COPY freeze-http.py /tmp/
+RUN python3 /tmp/freeze-http.py && python3 Tools/build/freeze_modules.py
+WORKDIR /target
+RUN awk '$1 ~ /^(array|math|_datetime|_struct|binascii|_random|_sha2|_bisect|_heapq|fcntl|_opcode|unicodedata)$/ {print}' Modules/Setup.stdlib >> Modules/Setup.local && \
+    make -j6 LINKFORSHARED=-static python && x86_64-linux-gnu-strip python
+FROM scratch AS http-python
+COPY --from=server-build /target/python /python
+FROM scratch AS arithmetic-python
 COPY --from=build /target/python /python
 COPY --from=build /target/probe-brk /probe-brk
+COPY --from=build /target/probe-random /probe-random
+COPY --from=build /target/probe-relro /probe-relro
+COPY --from=build /target/probe-file /probe-file

@@ -5,6 +5,8 @@
 #[cfg(role = "app")]
 mod app;
 #[cfg(role = "kernel")]
+mod files;
+#[cfg(role = "kernel")]
 mod sockets;
 #[cfg(role = "kernel")]
 mod tcp;

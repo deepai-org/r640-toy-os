@@ -12,13 +12,29 @@ pub const STACK_TOP: usize = 0x20_0000;
 pub const GDT: usize = 0x4000;
 pub const TSS: usize = 0x5000;
 
+// The low 2 MiB retain the original layout. Only the Linux task gets private
+// backing at 4..32 MiB for conventional static x86-64 Linux executables.
+const HIGH_BASE: usize = 4 << 20;
+pub const LINUX_END: usize = 32 << 20;
+#[repr(align(4096))]
+pub struct LinuxPages([AtomicU8; LINUX_END - HIGH_BASE]);
+impl LinuxPages {
+    pub const fn new() -> Self {
+        Self([const { AtomicU8::new(0) }; LINUX_END - HIGH_BASE])
+    }
+}
+
 #[repr(C, align(4096))]
 pub struct Ram(
     [AtomicU8; STACK_TOP],
-    [AtomicU8; STACK_TOP / PAGE],
+    [AtomicU8; LINUX_END / PAGE],
     AtomicUsize,
+    Option<&'static LinuxPages>,
+    AtomicUsize, // initial process break
+    AtomicUsize, // current process break
 );
-const LINUX_SP: usize = STACK_TOP - 256;
+const LINUX_SP: usize = STACK_TOP - 8192;
+pub const LINUX_RANDOM: usize = LINUX_SP + 384;
 pub fn socket_endpoint() -> super::channel::Endpoint<'static> {
     super::channel::Endpoint {
         outbound: Direction::SocketCall,
@@ -30,15 +46,79 @@ impl Ram {
     pub const fn new() -> Self {
         Self(
             [const { AtomicU8::new(0) }; STACK_TOP],
-            [const { AtomicU8::new(0) }; STACK_TOP / PAGE],
+            [const { AtomicU8::new(0) }; LINUX_END / PAGE],
+            AtomicUsize::new(0),
+            None,
+            AtomicUsize::new(0),
             AtomicUsize::new(0),
         )
     }
+    pub const fn with_linux_pages(high: &'static LinuxPages) -> Self {
+        let mut ram = Self::new();
+        ram.3 = Some(high);
+        ram
+    }
+    fn bytes(&self, addr: usize) -> &[AtomicU8] {
+        if addr < STACK_TOP {
+            &self.0[addr..]
+        } else {
+            &self.3.expect("Linux high memory").0[addr - HIGH_BASE..]
+        }
+    }
+    fn limit(&self) -> usize {
+        if self.3.is_some() {
+            LINUX_END
+        } else {
+            STACK_TOP
+        }
+    }
+    // The heap belongs to this process. EPT grants RW/NX only to its bounded
+    // backing. Guest PTEs control presence. VPID and global pages are disabled,
+    // so the next VM entry starts with fresh guest linear translations.
+    pub fn program_break(&self, requested: usize) -> usize {
+        let old = self.5.load(Relaxed);
+        let floor = self.4.load(Relaxed);
+        if floor == 0 || requested < floor || requested > self.limit() {
+            return old;
+        }
+        let before = old.next_multiple_of(PAGE);
+        let after = requested.next_multiple_of(PAGE);
+        for page in (before.min(after)..before.max(after)).step_by(PAGE) {
+            if after > before {
+                for byte in &self.bytes(page)[..PAGE] {
+                    byte.store(0, Relaxed);
+                }
+                self.word(0x6000 + page / PAGE * 8, page as u64 | 0x67);
+                self.1[page / PAGE].store((READ | WRITE) as u8, Relaxed);
+            } else {
+                self.word(0x6000 + page / PAGE * 8, 0);
+                self.1[page / PAGE].store(0, Relaxed);
+            }
+        }
+        self.5.store(requested, Relaxed);
+        requested
+    }
+    // Only permission removal is supported. Validate every page before
+    // changing any PTE. The read-only paging structures are monitor-owned.
+    pub fn read_only(&self, addr: usize, len: usize) -> Result<(), i32> {
+        if addr % PAGE != 0 {
+            return Err(22);
+        }
+        let size = len.checked_next_multiple_of(PAGE).ok_or(12)?;
+        if !self.user_range(addr, size, false) {
+            return Err(12);
+        }
+        for page in (addr..addr.checked_add(size).ok_or(12)?).step_by(PAGE) {
+            self.word(0x6000 + page / PAGE * 8, page as u64 | 0x65);
+            self.1[page / PAGE].fetch_and(!(WRITE as u8), Relaxed);
+        }
+        Ok(())
+    }
     pub fn physical(&self, guest: usize) -> u64 {
-        &self.0[guest] as *const AtomicU8 as u64
+        &self.bytes(guest)[0] as *const AtomicU8 as u64
     }
     pub fn write(&self, addr: usize, bytes: &[u8]) {
-        for (slot, b) in self.0[addr..addr + bytes.len()].iter().zip(bytes) {
+        for (slot, b) in self.bytes(addr)[..bytes.len()].iter().zip(bytes) {
             slot.store(*b, Relaxed);
         }
     }
@@ -60,16 +140,16 @@ impl Ram {
             return false;
         };
         addr >= ENTRY
-            && end < STACK_TOP
+            && end < self.limit()
             && (addr / PAGE..=end / PAGE).all(|p| self.1[p].load(Relaxed) & perm as u8 != 0)
     }
     pub fn is_syscall(&self, rip: usize) -> bool {
         self.permitted(rip, 2, EXEC)
-            && self.0[rip].load(Relaxed) == 0x0f
-            && self.0[rip + 1].load(Relaxed) == 0x05
+            && self.bytes(rip)[0].load(Relaxed) == 0x0f
+            && self.bytes(rip + 1)[0].load(Relaxed) == 0x05
     }
     pub fn read(&self, addr: usize, dst: &mut [u8]) {
-        for (b, slot) in dst.iter_mut().zip(&self.0[addr..]) {
+        for (b, slot) in dst.iter_mut().zip(self.bytes(addr)) {
             *b = slot.load(Relaxed);
         }
     }
@@ -93,7 +173,7 @@ pub struct Ept {
     root: Table,
     pointers: Table,
     low_directory: Table,
-    ram: Table,
+    ram: [Table; LINUX_END / STACK_TOP],
 }
 const READ: u64 = 1;
 const WRITE: u64 = 2;
@@ -105,18 +185,22 @@ impl Ept {
             root: Table::empty(),
             pointers: Table::empty(),
             low_directory: Table::empty(),
-            ram: Table::empty(),
+            ram: [const { Table::empty() }; LINUX_END / STACK_TOP],
         }
     }
     pub fn pointer(&self) -> u64 {
         self.root.addr() | (3 << 3) | 6
     }
     fn map(&mut self, ram: &Ram, addr: usize, end: usize, perms: u64) -> Option<()> {
-        if addr % PAGE != 0 || end > STACK_TOP || addr >= end {
+        if addr % PAGE != 0
+            || end > ram.limit()
+            || addr >= end
+            || (end > STACK_TOP && addr < HIGH_BASE)
+        {
             return None;
         }
         for page in (addr..end).step_by(PAGE) {
-            let slot = &mut self.ram.0[page / PAGE];
+            let slot = &mut self.ram[page / STACK_TOP].0[(page % STACK_TOP) / PAGE];
             if *slot != 0 {
                 return None;
             }
@@ -128,19 +212,23 @@ impl Ept {
     pub fn init(&mut self, ram: &Ram, role: Role, elf: &[u8]) -> Option<usize> {
         self.root.0[0] = self.pointers.addr() | 7;
         self.pointers.0[0] = self.low_directory.addr() | 7;
-        self.low_directory.0[0] = self.ram.addr() | 7;
+        for n in 0..ram.limit() / STACK_TOP {
+            self.low_directory.0[n] = self.ram[n].addr() | 7;
+        }
         // Guest CR3, PDPT and PD. Pre-set accessed/dirty bits so the processor
         // need not write the read-only stage-one tables. EPT sets final rights.
         ram.word(0x1000, 0x2000 | 0x27);
         ram.word(0x2000, 0x3000 | 0x27);
-        ram.word(0x3000, 0x6000 | 0x27);
+        for n in 0..ram.limit() / STACK_TOP {
+            ram.word(0x3000 + n * 8, (0x6000 + n * PAGE) as u64 | 0x27);
+        }
         // Only payload pages are user-accessible. Paging and descriptor tables
         // remain supervisor-only, including in the kernel and driver guests.
-        for addr in (0..STACK_TOP).step_by(PAGE) {
+        for addr in (0..ram.limit()).step_by(PAGE) {
             let access = if addr >= ENTRY { 0x67 } else { 0x63 };
             ram.word(0x6000 + addr / PAGE * 8, addr as u64 | access);
         }
-        self.map(ram, 0x1000, 0x7000, READ)?;
+        self.map(ram, 0x1000, 0x6000 + ram.limit() / STACK_TOP * PAGE, READ)?;
         for (i, desc) in [
             0,
             0,
@@ -156,7 +244,12 @@ impl Ept {
             ram.word(GDT + i * 8, desc);
         }
         ram.write(TSS + 102, &104u16.to_le_bytes());
-        self.map(ram, STACK_TOP - 32 * 1024, STACK_TOP, READ | WRITE)?;
+        let stack_size = if role == Role::Linux {
+            128 * 1024
+        } else {
+            32 * 1024
+        };
+        self.map(ram, STACK_TOP - stack_size, STACK_TOP, READ | WRITE)?;
         if elf.get(..7)? != b"\x7fELF\x02\x01\x01"
             || u16_at(elf, 18)? != 62
             || u16_at(elf, 16)? != 2
@@ -170,6 +263,7 @@ impl Ept {
         }
         let mut dma_len = 0;
         let mut phdr_address = None;
+        let mut image_end = 0;
         for i in 0..usize::from(u16_at(elf, 56)?) {
             let h = elf.get(ph.checked_add(i * 56)?..)?.get(..56)?;
             if matches!(u32_at(h, 0)?, 2 | 3) {
@@ -198,9 +292,13 @@ impl Ept {
             };
             if addr == DMA && role == Role::Nic && end <= 0x1c0000 && size == 0 && perms == 3 {
                 dma_len = mem;
-            } else if addr < ENTRY || end > super::channel::BASE {
+            } else if addr < ENTRY
+                || (end > super::channel::BASE
+                    && !(role == Role::Linux && addr >= HIGH_BASE && end <= ram.limit()))
+            {
                 return None;
             }
+            image_end = image_end.max(end);
             let page = addr & !(PAGE - 1);
             if role == Role::Linux {
                 if addr % PAGE != file % PAGE {
@@ -218,14 +316,64 @@ impl Ept {
         }
         let entry = usize::try_from(u64_at(elf, 24)?).ok()?;
         if role == Role::Linux {
+            if ram.3.is_some() {
+                let heap = image_end.max(HIGH_BASE).next_multiple_of(PAGE);
+                if heap < ram.limit() {
+                    self.map(ram, heap, ram.limit(), READ | WRITE)?;
+                    for page in (heap..ram.limit()).step_by(PAGE) {
+                        ram.word(0x6000 + page / PAGE * 8, 0);
+                        ram.1[page / PAGE].store(0, Relaxed);
+                    }
+                    ram.4.store(heap, Relaxed);
+                    ram.5.store(heap, Relaxed);
+                }
+            }
             // Linux process entry: argc, argv, envp, then (tag,value) auxv pairs.
-            let name = STACK_TOP - 16;
-            ram.write(name, b"httpd\0");
+            let args: &[&[u8]] = match option_env!("LINUX_EXECUTABLE") {
+                Some("python") => match option_env!("LINUX_MODE") {
+                    Some("socket") => &[
+                        b"/python",
+                        b"-I",
+                        b"-S",
+                        b"-c",
+                        include_bytes!("../linux/python/socket_http.py"),
+                    ],
+                    Some("file") => &[
+                        b"/python",
+                        b"-I",
+                        b"-S",
+                        b"-c",
+                        include_bytes!("../linux/python/single-http.py"),
+                        env!("LINUX_BIND").as_bytes(),
+                    ],
+                    Some("threaded") => &[
+                        b"/python",
+                        b"-m",
+                        b"http.server",
+                        b"8080",
+                        b"--bind",
+                        env!("LINUX_BIND").as_bytes(),
+                        b"--directory",
+                        b"/www",
+                    ],
+                    _ => &[b"/python", b"-I", b"-S", b"-c", b"print(6 * 7)"],
+                },
+                _ => &[b"httpd"],
+            };
+            let mut name = LINUX_SP + 512;
+            ram.word(LINUX_SP, args.len() as u64);
+            for (i, arg) in args.iter().enumerate() {
+                if name.checked_add(arg.len() + 1)? > STACK_TOP {
+                    return None;
+                }
+                ram.word(LINUX_SP + (i + 1) * 8, name as u64);
+                ram.write(name, arg);
+                name += arg.len() + 1; // Fresh process RAM is zeroed.
+            }
+            let tail = LINUX_SP + (args.len() + 1) * 8;
             for (i, value) in [
-                1,
-                name,
-                0,
-                0,
+                0, // argv terminator
+                0, // envp terminator
                 3,
                 phdr_address?,
                 4,
@@ -236,6 +384,8 @@ impl Ept {
                 PAGE,
                 9,
                 entry,
+                25, // AT_RANDOM, seeded by the monitor before VM entry
+                LINUX_RANDOM,
                 11,
                 65534,
                 12,
@@ -250,7 +400,7 @@ impl Ept {
             .into_iter()
             .enumerate()
             {
-                ram.word(LINUX_SP + 8 * i, value as u64);
+                ram.word(tail + 8 * i, value as u64);
             }
             ram.2.store(entry, Relaxed);
         }
@@ -268,10 +418,13 @@ impl Ept {
             } else {
                 continue;
             };
-            self.ram.0[direction.address() / PAGE] =
+            self.ram[0].0[direction.address() / PAGE] =
                 (&MAILBOXES[direction as usize] as *const Mailbox as u64) | WB | perms;
         }
-        if role == Role::Kernel && option_env!("APP_FAULT_TEST") == Some("1") {
+        if role == Role::Kernel
+            && (option_env!("APP_FAULT_TEST") == Some("1")
+                || option_env!("LINUX_DIAGNOSTIC") == Some("1"))
+        {
             let address = super::channel::TEST_REPORT;
             self.map(ram, address, address + PAGE, READ)?;
         }
@@ -294,8 +447,8 @@ impl Ept {
         self.pointers.0[index] & 7 != 0
     }
     pub fn permissions(&self, gpa: usize) -> u64 {
-        if gpa < STACK_TOP {
-            self.ram.0[gpa / PAGE] & 7
+        if gpa < LINUX_END {
+            self.ram[gpa / STACK_TOP].0[gpa % STACK_TOP / PAGE] & 7
         } else {
             0
         }

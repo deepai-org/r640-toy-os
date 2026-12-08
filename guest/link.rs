@@ -36,6 +36,12 @@ pub static SOCKET_RETURN: Page = Page::empty();
 #[no_mangle]
 pub static FAULT_REPORT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
+#[cfg(all(role = "kernel", linux_diagnostic))]
+#[link_section = ".ipc.report"]
+#[no_mangle]
+pub static LINUX_REPORT: [core::sync::atomic::AtomicU8; 32] =
+    [const { core::sync::atomic::AtomicU8::new(0) }; 32];
+
 pub struct Link {
     endpoint: Endpoint<'static>,
     scratch: [u8; MAX_FRAME],

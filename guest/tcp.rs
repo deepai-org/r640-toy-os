@@ -231,6 +231,18 @@ impl Server {
         }
         self.emit(out, self.tx, ACK, &[])
     }
+    pub fn address(&self, peer: bool) -> [u8; 16] {
+        let (ip, port) = if peer {
+            (self.peer_ip, self.port)
+        } else {
+            (ADDRESS, self.local_port)
+        };
+        let mut addr = [0; 16];
+        addr[..2].copy_from_slice(&2u16.to_ne_bytes());
+        addr[2..4].copy_from_slice(&port.to_be_bytes());
+        addr[4..8].copy_from_slice(&ip);
+        addr
+    }
     pub fn stream_id(&self) -> Option<u64> {
         (self.phase == Phase::Reading).then_some(self.token)
     }

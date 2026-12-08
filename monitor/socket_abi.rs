@@ -7,8 +7,17 @@ pub const WRITE: u64 = 1;
 pub const CLOSE: u64 = 3;
 pub const SOCKET: u64 = 41;
 pub const ACCEPT: u64 = 43;
+pub const SENDTO: u64 = 44;
+pub const RECVFROM: u64 = 45;
+pub const GETSOCKNAME: u64 = 51;
+pub const ACCEPT4: u64 = 288;
+pub const SOCK_CLOEXEC: u64 = 0x80000;
+pub const SOCKADDR_BYTES: usize = 16;
 pub const BIND: u64 = 49;
 pub const LISTEN: u64 = 50;
+pub const OPENAT: u64 = 257;
+pub const NEWFSTATAT: u64 = 262;
+pub const STAT_BYTES: usize = 144;
 pub const HEADER: usize = 32;
 pub const LIMIT: usize = 1024;
 pub fn word(bytes: &[u8], index: usize) -> Option<u64> {

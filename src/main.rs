@@ -50,10 +50,10 @@ impl Tables {
 
 #[repr(align(16))]
 struct MemoryMap {
-    words: [AtomicU32; 128 * 1024],
+    words: [AtomicU32; 512 * 1024],
 }
 static MAP: MemoryMap = MemoryMap {
-    words: [const { AtomicU32::new(0) }; 128 * 1024],
+    words: [const { AtomicU32::new(0) }; 512 * 1024],
 };
 
 #[no_mangle]

@@ -14,7 +14,14 @@ use memory::{Ept, Ram, DMA, ENTRY, PAGE, STACK_TOP};
 
 #[test]
 fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
-    static RAM: [Ram; 5] = [const { Ram::new() }; 5];
+    static HIGH: memory::LinuxPages = memory::LinuxPages::new();
+    static RAM: [Ram; 5] = [
+        Ram::new(),
+        Ram::new(),
+        Ram::new(),
+        Ram::new(),
+        Ram::with_linux_pages(&HIGH),
+    ];
     let images: [&[u8]; 5] = [
         include_bytes!(concat!(env!("GUEST_DIR"), "/app.elf")),
         include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")),
@@ -64,21 +71,64 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         }
         assert_eq!(
             ept.permissions(channel::TEST_REPORT),
-            u64::from(role == channel::Role::Kernel && option_env!("APP_FAULT_TEST") == Some("1"))
+            u64::from(
+                role == channel::Role::Kernel
+                    && (option_env!("APP_FAULT_TEST") == Some("1")
+                        || option_env!("LINUX_DIAGNOSTIC") == Some("1"))
+            )
         );
         assert_eq!(ept.permissions(RAM[i].start(role).0 as usize), 5);
         assert_eq!(ept.permissions(STACK_TOP - PAGE), 3);
         assert_eq!(ept.permissions(0), 0);
-        for addr in (0..STACK_TOP).step_by(PAGE) {
+        for addr in (0..memory::LINUX_END).step_by(PAGE) {
             assert_ne!(ept.permissions(addr) & 6, 6, "writable executable page");
         }
         if role == channel::Role::Linux {
-            assert_eq!(ept.permissions(ENTRY), 1); // read-only ELF and program headers
-            assert!(!RAM[i].user_range(ENTRY, 1, true));
+            let base = if RAM[i].start(role).0 >= 4 << 20 {
+                4 << 20
+            } else {
+                ENTRY
+            };
+            assert_eq!(ept.permissions(base), 1); // read-only ELF and program headers
+            assert!(!RAM[i].user_range(base, 1, true));
             assert!(!RAM[i].user_range(0x1000, 1, false));
             assert!(!RAM[i].user_range(usize::MAX, 2, false));
             assert!(!RAM[i].user_range(STACK_TOP - 1, 2, true));
             assert!(RAM[i].user_range(STACK_TOP - 32, 32, true));
+            if option_env!("LINUX_EXECUTABLE") == Some("python")
+                && option_env!("LINUX_MODE") == Some("arithmetic")
+            {
+                let sp = RAM[i].start(role).1 as usize;
+                let expected = ["/python", "-I", "-S", "-c", "print(6 * 7)"];
+                assert_eq!(sp % 16, 0);
+                assert_eq!(entry(sp), expected.len() as u64);
+                for (j, arg) in expected.iter().enumerate() {
+                    let address = entry(sp + (j + 1) * 8) as usize;
+                    let mut bytes = vec![0xff; arg.len() + 1];
+                    RAM[i].read(address, &mut bytes);
+                    assert_eq!(&bytes[..arg.len()], arg.as_bytes());
+                    assert_eq!(bytes[arg.len()], 0);
+                }
+                assert_eq!(entry(sp + (expected.len() + 1) * 8), 0);
+                assert_eq!(entry(sp + (expected.len() + 2) * 8), 0);
+            }
+            let floor = RAM[i].program_break(0);
+            assert!(!RAM[i].user_range(floor, 1, true));
+            assert_eq!(RAM[i].program_break(floor + PAGE), floor + PAGE);
+            assert!(RAM[i].user_range(floor, PAGE, true));
+            RAM[i].write(floor, &[99]);
+            assert!(RAM[i].read_only(floor, 2 * PAGE).is_err());
+            assert!(RAM[i].user_range(floor, 1, true));
+            RAM[i].read_only(floor, PAGE).unwrap();
+            assert!(!RAM[i].user_range(floor, 1, true));
+            assert_eq!(entry(0x6000 + floor / PAGE * 8) & 7, 5);
+            assert_eq!(RAM[i].program_break(usize::MAX), floor + PAGE);
+            assert_eq!(RAM[i].program_break(floor), floor);
+            assert!(!RAM[i].user_range(floor, 1, false));
+            assert_eq!(RAM[i].program_break(floor + PAGE), floor + PAGE);
+            let mut byte = [99];
+            RAM[i].read(floor, &mut byte);
+            assert_eq!(byte, [0]);
             for direction in channel::Direction::ALL {
                 assert!(!RAM[i].user_range(direction.address(), 1, false));
             }
@@ -165,5 +215,11 @@ mod socket_abi;
 mod vmx {
     pub fn linux_fs(_: u64) -> Option<()> {
         Some(())
+    }
+}
+
+mod cpu {
+    pub fn random_word() -> Option<u64> {
+        Some(0)
     }
 }

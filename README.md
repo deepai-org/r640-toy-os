@@ -75,7 +75,9 @@ The [kernel socket service](guest/sockets.rs) owns the descriptors and TCP state
 
 | Handler | Allowed syscalls |
 |---|---|
-| Socket IPC | `read(0)`, `write(1)`, `close(3)`, `socket(41)`, `accept(43)`, `bind(49)`, `listen(50)` |
+| Socket IPC | `read(0)`, `write(1)`, `close(3)`, `socket(41)`, `accept(43)`, `sendto(44)` and `recvfrom(45)` for connected streams, `bind(49)`, `listen(50)`, `getsockname(51)`, `accept4(288)` |
+| Read-only files and stdio | `openat(257)`, `newfstatat(262)`, `fcntl(72)` for F_GETFD on standard descriptors |
+| Private memory and entropy | `mprotect(10)` for PROT_READ, `brk(12)`, `getrandom(318)` (up to 256 bytes per call) |
 | Local thread setup | `arch_prctl(158)` with `ARCH_SET_FS`, `set_tid_address(218)` for the single thread |
 | Guest retirement | `exit(60)`, `exit_group(231)` |
 
@@ -92,8 +94,7 @@ End-to-end syscall latency has not been measured.
 This ABI supports the statically linked server built here. It has one IPv4
 stream listener bound to wildcard port 8080 and one accepted connection.
 Reads can return partial data. Writes buffer at most 512 bytes per response
-and flush on close. There is no dynamic loader, filesystem, allocator syscall
-or general Linux process environment.
+and flush on close. The kernel also exposes a read-only /www/hello.txt. Linux compatibility remains limited to the tested operations.
 
 **Hardware verification.** The 9,272-byte `httpd` with SHA-256
 `44db7f0de42120bfe1afcfb0a232b1ddd75758233dcf4df30a5de36e72d033e5`
@@ -268,8 +269,8 @@ in the monitor. The current device assignment is static at boot.
 
 ### Unsafe Rust audit
 
-At this revision the repository has 48 explicit Rust `unsafe` blocks by source
-location. Of these, 47 are used by the production configuration and one only
+At this revision the repository has 49 explicit Rust `unsafe` blocks by source
+location. Of these, 48 are used by the production configuration and one only
 by the privileged-instruction fault diagnostic. There are no mutable statics.
 This inventory excludes assembly files, linker scripts and
 dependencies.
@@ -280,7 +281,7 @@ dependencies.
 | Firmware entry and handoff | 7 | Firmware table and protocol access, boot-service calls, transition to the monitor |
 | Platform discovery and PCI | 9 | Construct ECAM, ACS, BAR and DRHD windows, PCI configuration ports, configuration-table slice, ACPI root acquisition |
 | Firmware ACPI memory | 1 | Make a byte slice after validating the physical range against a firmware descriptor |
-| Monitor CPU support | 7 | Descriptor tables, control register, MSRs, entry and halt |
+| Monitor CPU support | 8 | Hardware entropy, Descriptor tables, control register, MSRs, entry and halt |
 | Secondary CPU startup and APIC | 3 | Allocate and initialize trampoline pages from the linked assembly, construct the local APIC window |
 | VMX | 11 | VMCS, VMX entry/exit, host control registers and descriptor state |
 | Checked MMIO | 2 | Volatile integer read and write after checking the entire access and alignment |

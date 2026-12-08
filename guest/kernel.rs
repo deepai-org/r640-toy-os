@@ -33,6 +33,30 @@ pub fn run() -> ! {
                 let mut udp = false;
                 if let Some(n) = crate::net::reply(&mut frame[..data.len()], mac, &mut udp) {
                     if udp && n >= UDP_DATA + PREFIX_BYTES {
+                        #[cfg(linux_diagnostic)]
+                        if sockets.console(&mut frame[UDP_DATA..n]) {
+                            driver.send(&frame[..n]);
+                            continue;
+                        }
+                        #[cfg(linux_diagnostic)]
+                        if matches!(
+                            &frame[UDP_DATA..n],
+                            b"linux-status-v01" | b"linux-detail-v02"
+                        ) {
+                            let start = if &frame[UDP_DATA..n] == b"linux-detail-v02" {
+                                16
+                            } else {
+                                0
+                            };
+                            for (dst, byte) in frame[UDP_DATA..n]
+                                .iter_mut()
+                                .zip(&crate::link::LINUX_REPORT[start..])
+                            {
+                                *dst = byte.load(core::sync::atomic::Ordering::Relaxed);
+                            }
+                            driver.send(&frame[..n]);
+                            continue;
+                        }
                         #[cfg(app_fault_test)]
                         if &frame[UDP_DATA..n] == b"stat" {
                             frame[UDP_DATA..n].copy_from_slice(

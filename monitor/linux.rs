@@ -6,11 +6,45 @@ use super::{
     vmx,
 };
 
+// A single baseline x86-64 CPU. Guest state switching preserves x87 and SSE.
+pub fn cpuid(leaf: u32) -> [u32; 4] {
+    match leaf {
+        0 => [
+            1,
+            u32::from_le_bytes(*b"Toy "),
+            u32::from_le_bytes(*b" CPU"),
+            u32::from_le_bytes(*b"VM  "),
+        ],
+        1 => [
+            0,
+            0,
+            0,
+            (1 << 0) | (1 << 8) | (1 << 15) | (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26),
+        ],
+        0x8000_0000 => [0x8000_0001, 0, 0, 0],
+        0x8000_0001 => [0, 0, 0, 1 << 29],
+        _ => [0; 4],
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Reply {
     Scalar,
-    Write { capacity: usize },
-    Read { dst: usize, capacity: usize },
+    Stat {
+        dst: usize,
+    },
+    Address {
+        dst: usize,
+        len: usize,
+        capacity: usize,
+    },
+    Write {
+        capacity: usize,
+    },
+    Read {
+        dst: usize,
+        capacity: usize,
+    },
 }
 pub struct Process {
     // A blocked syscall yields to the other guests, including on one CPU.
@@ -64,6 +98,29 @@ impl Process {
                     true
                 }
                 Reply::Write { capacity } => data.is_empty() && ret as usize <= capacity,
+                Reply::Address { dst, len, capacity } => {
+                    if data.len() != SOCKADDR_BYTES
+                        || !ram.user_range(len, 4, true)
+                        || !ram.user_range(dst, capacity, true)
+                    {
+                        return true;
+                    }
+                    if capacity != 0 {
+                        ram.write(dst, &data[..capacity]);
+                    }
+                    ram.write(len, &(SOCKADDR_BYTES as u32).to_ne_bytes());
+                    true
+                }
+                Reply::Stat { dst } => {
+                    if ret != 0
+                        || data.len() != STAT_BYTES
+                        || !ram.user_range(dst, STAT_BYTES, true)
+                    {
+                        return true;
+                    }
+                    ram.write(dst, data);
+                    true
+                }
                 Reply::Scalar => data.is_empty(),
             }
         };
@@ -74,11 +131,63 @@ impl Process {
     }
     pub fn call(&mut self, ram: &Ram, gpr: &mut [u64; 15]) -> Option<bool> {
         let (nr, a, b, c) = (gpr[0], gpr[5], gpr[4], gpr[3]); // RAX, RDI, RSI, RDX
+                                                              // The connected forms of sendto/recvfrom have read/write semantics.
+        let nr = match nr {
+            SENDTO | RECVFROM if gpr[9] == 0 && gpr[7] == 0 && gpr[8] == 0 => {
+                if nr == SENDTO {
+                    WRITE
+                } else {
+                    READ
+                }
+            }
+            other => other,
+        };
         let mut args = [nr, a, b, c];
         let mut packet = [0; HEADER + LIMIT];
         let mut size = HEADER;
         let mut expected = Reply::Scalar;
         let error = match nr {
+            10 if c != 1 => Some(22),
+            10 => {
+                gpr[0] = ram
+                    .read_only(a as usize, b as usize)
+                    .err()
+                    .map_or(0, |errno| (-i64::from(errno)) as u64);
+                return Some(true);
+            }
+            72 if a <= 2 && b == 1 => {
+                gpr[0] = 0;
+                return Some(true);
+            } // F_GETFD on stdio
+            72 => Some(22),
+            12 => {
+                gpr[0] = ram.program_break(a as usize) as u64;
+                return Some(true);
+            }
+            318 => {
+                let n = b.min(256) as usize;
+                if c & !3 != 0 {
+                    Some(22)
+                } else if !ram.user_range(a as usize, n, true) {
+                    Some(14)
+                } else {
+                    let mut done = 0;
+                    while done < n {
+                        let Some(random) = crate::cpu::random_word() else {
+                            break;
+                        };
+                        let size = (n - done).min(8);
+                        ram.write(a as usize + done, &random.to_le_bytes()[..size]);
+                        done += size;
+                    }
+                    gpr[0] = if done == 0 && n != 0 {
+                        (-11i64) as u64
+                    } else {
+                        done as u64
+                    };
+                    return Some(true);
+                }
+            }
             // Native musl startup uses ARCH_SET_FS for its thread pointer.
             158 if a == 0x1002 && ram.user_range(b as usize, 1, true) => {
                 vmx::linux_fs(b)?;
@@ -92,9 +201,61 @@ impl Process {
                 return Some(true);
             }
             60 | 231 => return Some(false),
+            OPENAT | NEWFSTATAT => {
+                if nr == NEWFSTATAT && !ram.user_range(c as usize, STAT_BYTES, true) {
+                    Some(14)
+                } else {
+                    let mut error = Some(36); // ENAMETOOLONG
+                    for i in 0..LIMIT {
+                        let Some(addr) = (b as usize).checked_add(i) else {
+                            error = Some(14);
+                            break;
+                        };
+                        if !ram.user_range(addr, 1, false) {
+                            error = Some(14);
+                            break;
+                        }
+                        ram.read(addr, &mut packet[HEADER + i..HEADER + i + 1]);
+                        if packet[HEADER + i] == 0 {
+                            size = HEADER + i;
+                            args[2] = 0;
+                            if nr == NEWFSTATAT {
+                                args[3] = gpr[9];
+                                expected = Reply::Stat { dst: c as usize };
+                            }
+                            error = None;
+                            break;
+                        }
+                    }
+                    error
+                }
+            }
             SOCKET | LISTEN | CLOSE => None,
-            ACCEPT if b == 0 && c == 0 => None,
-            ACCEPT => Some(22),
+            ACCEPT4 if !matches!(gpr[9], 0 | SOCK_CLOEXEC) => Some(22),
+            ACCEPT | ACCEPT4 if b == 0 => {
+                args = [ACCEPT, a, 0, 0];
+                None
+            }
+            ACCEPT | ACCEPT4 | GETSOCKNAME => {
+                if !ram.user_range(c as usize, 4, true) {
+                    Some(14)
+                } else {
+                    let mut length = [0; 4];
+                    ram.read(c as usize, &mut length);
+                    let capacity = (u32::from_ne_bytes(length) as usize).min(SOCKADDR_BYTES);
+                    if !ram.user_range(b as usize, capacity, true) {
+                        Some(14)
+                    } else {
+                        expected = Reply::Address {
+                            dst: b as usize,
+                            len: c as usize,
+                            capacity,
+                        };
+                        args = [if nr == ACCEPT4 { ACCEPT } else { nr }, a, 1, 0];
+                        None
+                    }
+                }
+            }
             BIND if c != 16 => Some(22),
             BIND | READ | WRITE => {
                 let count = usize::try_from(c.min(LIMIT as u64)).ok()?;
@@ -206,11 +367,12 @@ mod tests {
             channel::Role,
             memory::{Ept, STACK_TOP},
         };
-        static MAPPED: Ram = Ram::new();
+        static HIGH: super::super::memory::LinuxPages = super::super::memory::LinuxPages::new();
+        static MAPPED: Ram = Ram::with_linux_pages(&HIGH);
         Ept::new()
             .init(&MAPPED, Role::Linux, include_bytes!(env!("LINUX_HTTPD")))
             .unwrap();
-        let dst = STACK_TOP - 512;
+        let dst = STACK_TOP - 4096;
         let endpoint = socket_endpoint();
         let kernel = Endpoint {
             outbound: Direction::SocketReturn,
@@ -238,13 +400,21 @@ mod tests {
             let received = kernel.receive(&mut wire);
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
-                0 | 1 | 3 | 41 | 43 | 49 | 50 => {
+                0 | 1 | 3 | 41 | 43 | 44 | 45 | 49 | 50 | 288 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
                         received,
                         Received::Message(if nr == 49 { HEADER + 16 } else { HEADER })
                     );
-                    assert_eq!(word(&wire, 0), Some(nr));
+                    assert_eq!(
+                        word(&wire, 0),
+                        Some(match nr {
+                            44 => 1,
+                            45 => 0,
+                            288 => 43,
+                            n => n,
+                        })
+                    );
                     if nr == 0 {
                         assert!(!process.ready(&MAPPED, &mut regs[0]));
                         let mut reply = [0; 10];
@@ -262,7 +432,11 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
+                        51 | 257 | 262 => assert!(alive && regs[0] as i64 == -14),
+                        10 | 72 => assert!(alive && regs[0] as i64 == -22),
+                        12 => assert!(alive && regs[0] >= (4 << 20)),
                         158 => assert!(alive && regs[0] == 0),
+                        318 => assert!(alive && regs[0] == 0),
                         218 => assert!(alive && regs[0] == 1),
                         60 | 231 => assert!(!alive),
                         _ => assert!(alive && regs[0] as i64 == -38, "syscall {nr}"),

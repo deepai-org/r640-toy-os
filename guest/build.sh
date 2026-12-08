@@ -5,6 +5,7 @@ mkdir -p "$out"
 for role in app kernel driver web; do
     set --
     if [ "${APP_FAULT_TEST:-0}" = 1 ]; then set -- --cfg app_fault_test; fi
+    if [ "${LINUX_DIAGNOSTIC:-0}" = 1 ]; then set -- "$@" --cfg linux_diagnostic; fi
     # layout.ld aligns guest addresses; --nmagic avoids padding the ELF file to match.
     rustc guest/main.rs "$@" --edition=2021 --target x86_64-unknown-none \
         --cfg "role=\"$role\"" -C panic=abort -C opt-level=z -C lto -C strip=symbols \
