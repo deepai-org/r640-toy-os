@@ -154,3 +154,10 @@ With one memcached worker on DV768M2, the stalled socket held 4,096 unread
 bytes. The second connection completed its set/get before the first resumed.
 The client then verified all 524,288 bytes across sixteen values. This workload
 exercises memcached's batched sendmsg calls and Linux partial writes.
+
+OpenSSL 4.0.3 ran at both ends of the LAN on December 8, 2026. The client on
+DV768M2 trusted the generated CA and verified the name `r640.test` on DV758M2.
+The checker matched the HTTP header and all 131,072 plaintext bytes and the
+client exited 0. A second client boot used the same CA and the name
+`wrong.test`. It reported OpenSSL verification error 62 (hostname mismatch),
+wrote zero bytes to stdout and exited 1.
