@@ -13,9 +13,10 @@ pub const GDT: usize = 0x4000;
 pub const TSS: usize = 0x5000;
 
 // The low 2 MiB retain the original layout. Only the Linux task gets private
-// backing at 4..32 MiB for conventional static x86-64 Linux executables.
+// backing above 4 MiB for conventional static x86-64 Linux executables.
 const HIGH_BASE: usize = 4 << 20;
-pub const LINUX_END: usize = 32 << 20;
+const LIBRARY_BYTES: usize = include_bytes!(env!("PYTHON_ZIP")).len();
+pub const LINUX_END: usize = if LIBRARY_BYTES == 0 { 32 << 20 } else { 48 << 20 };
 #[repr(align(4096))]
 pub struct LinuxPages([AtomicU8; LINUX_END - HIGH_BASE]);
 impl LinuxPages {
@@ -388,6 +389,16 @@ impl Ept {
             };
             if addr == DMA && role == Role::Nic && end <= 0x1c0000 && size == 0 && perms == 3 {
                 dma_len = mem;
+            } else if role == Role::Kernel
+                && addr == 0x20000
+                && end <= ENTRY
+                && perms == READ
+                && size == mem
+            {
+                // Read-only library segment inside the kernel sibling's own low memory.
+                for p in (addr..end).step_by(PAGE) {
+                    ram.word(0x6000 + p / PAGE * 8, p as u64 | 0x65);
+                }
             } else if addr < ENTRY
                 || (end > super::channel::BASE
                     && !(role == Role::Linux && addr >= HIGH_BASE && end <= ram.limit()))
@@ -469,7 +480,11 @@ impl Ept {
             let mut tail = LINUX_SP + (args.len() + 1) * 8;
             if option_env!("LINUX_MODE") == Some("threaded") {
                 // One malloc arena suffices on this single-vCPU process.
-                let env = b"GLIBC_TUNABLES=glibc.malloc.arena_max=1\0";
+                let env: &[u8] = if LIBRARY_BYTES == 0 {
+                    b"GLIBC_TUNABLES=glibc.malloc.arena_max=1\0"
+                } else {
+                    b"PYTHONHOME=/\0"
+                };
                 if name.checked_add(env.len())? > STACK_TOP {
                     return None;
                 }

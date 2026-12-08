@@ -178,6 +178,13 @@ impl Process {
             }
             other => other,
         };
+        // Normalize older x86-64 pathname syscalls used by static musl.
+        let (nr, a, b, c, stat_flags) = match nr {
+            2 => (OPENAT, -100i64 as u64, a, b, 0),
+            READLINK => (READLINK, 0, a, 0, 0),
+            4 => (NEWFSTATAT, -100i64 as u64, a, b, 0),
+            _ => (nr, a, b, c, gpr[9]),
+        };
         let mut args = [nr, a, b, c];
         let mut packet = [0; HEADER + LIMIT];
         let mut size = HEADER;
@@ -305,7 +312,17 @@ impl Process {
             }
             158 => Some(22),
             60 | 231 => return Some(false),
-            OPENAT | NEWFSTATAT => {
+            5 if !ram.user_range(b as usize, STAT_BYTES, true) => Some(14),
+            5 => {
+                args = [NEWFSTATAT, a, 0, 0x1000];
+                expected = Reply::Fixed {
+                    dst: b as usize,
+                    len: STAT_BYTES,
+                };
+                None
+            }
+            LSEEK => None,
+            OPENAT | NEWFSTATAT | READLINK => {
                 if nr == NEWFSTATAT && !ram.user_range(c as usize, STAT_BYTES, true) {
                     Some(14)
                 } else {
@@ -324,7 +341,7 @@ impl Process {
                             size = HEADER + i;
                             args[2] = 0;
                             if nr == NEWFSTATAT {
-                                args[3] = gpr[9];
+                                args[3] = stat_flags;
                                 expected = Reply::Fixed {
                                     dst: c as usize,
                                     len: STAT_BYTES,
@@ -582,7 +599,7 @@ mod tests {
             let received = kernel.receive(&mut wire);
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
-                0 | 1 | 3 | 41 | 43 | 44 | 45 | 49 | 50 | 72 | 79 | 217 | 288 => {
+                0 | 1 | 3 | 8 | 41 | 43 | 44 | 45 | 49 | 50 | 72 | 79 | 217 | 288 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
                         received,
@@ -614,7 +631,9 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        51 | 228 | 257 | 262 => assert!(alive && regs[0] as i64 == -14),
+                        2 | 4 | 5 | 51 | 89 | 228 | 257 | 262 => {
+                            assert!(alive && regs[0] as i64 == -14)
+                        }
                         54 => assert!(alive && regs[0] as i64 == -92),
                         7 | 9 | 10 | 11 => assert!(alive && regs[0] as i64 == -22),
                         12 => assert!(alive && regs[0] >= (4 << 20)),

@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 // Immutable filesystem. Each open descriptor has an independent cursor.
 const HELLO: &[u8] = include_bytes!("../linux/python/www/hello.txt");
+#[cfg(not(test))]
+use crate::link::LIBRARY;
+#[cfg(test)]
+static LIBRARY: [u8; include_bytes!(env!("PYTHON_ZIP")).len()] =
+    *include_bytes!(env!("PYTHON_ZIP"));
 pub const FILE_FD: u64 = 16;
 const AT_FDCWD: u32 = (-100i32) as u32;
 const AT_EMPTY_PATH: u64 = 0x1000;
@@ -9,12 +14,16 @@ enum Node {
     Root,
     Www,
     Hello,
+    Library,
+    Lib,
 }
 impl Node {
     fn lookup(path: &[u8]) -> Option<Self> {
         match path {
             b"/" => Some(Self::Root),
             b"/www" | b"/www/" => Some(Self::Www),
+            b"/lib" | b"/lib/" if !LIBRARY.is_empty() => Some(Self::Lib),
+            b"/lib/python312.zip" if !LIBRARY.is_empty() => Some(Self::Library),
             b"/www/hello.txt" => Some(Self::Hello),
             _ => None,
         }
@@ -24,10 +33,19 @@ impl Node {
             Self::Root => 1,
             Self::Www => 2,
             Self::Hello => 3,
+            Self::Library => 8,
+            Self::Lib => 9,
+        }
+    }
+    fn contents(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Hello => Some(HELLO),
+            Self::Library => Some(&LIBRARY),
+            _ => None,
         }
     }
     fn mode(self) -> u32 {
-        if self == Self::Hello {
+        if self.contents().is_some() {
             0o100444
         } else {
             0o40555
@@ -61,7 +79,7 @@ impl Files {
         if flags & !(0x800 | 0x8000 | 0x10000 | 0x80000) != 0 {
             return -30;
         }
-        if flags & 0x10000 != 0 && node == Node::Hello {
+        if flags & 0x10000 != 0 && node.contents().is_some() {
             return -20;
         }
         let Some(i) = self.handles.iter().position(Option::is_none) else {
@@ -97,24 +115,62 @@ impl Files {
     }
     pub fn read(&mut self, fd: u64, out: &mut [u8]) -> Result<usize, i64> {
         let h = self.handle(fd)?;
-        if h.node != Node::Hello {
-            return Err(-21);
-        }
-        let n = out.len().min(HELLO.len() - h.pos);
-        out[..n].copy_from_slice(&HELLO[h.pos..h.pos + n]);
+        let file = h.node.contents().ok_or(-21)?;
+        let rest = file.get(h.pos..).unwrap_or_default();
+        let n = rest.len().min(out.len());
+        out[..n].copy_from_slice(&rest[..n]);
         h.pos += n;
         Ok(n)
+    }
+    pub fn readlink(path: &[u8]) -> i64 {
+        // This filesystem has no symlinks. The loader supplies /python as argv[0].
+        if path == b"/python" || Node::lookup(path).is_some() {
+            -22
+        } else {
+            -2
+        }
+    }
+    pub fn seek(&mut self, fd: u64, offset: i64, whence: u64) -> i64 {
+        let h = match self.handle(fd) {
+            Ok(h) => h,
+            Err(e) => return e,
+        };
+        let Some(file) = h.node.contents() else {
+            return -22;
+        };
+        let base = match whence {
+            0 => 0,
+            1 => h.pos,
+            2 => file.len(),
+            _ => return -22,
+        };
+        let Some(pos) = (base as i64).checked_add(offset).filter(|p| *p >= 0) else {
+            return -22;
+        };
+        h.pos = pos as usize;
+        pos
     }
     pub fn entries(&mut self, fd: u64, out: &mut [u8]) -> Result<usize, i64> {
         let h = self.handle(fd)?;
         let children: &[(Node, &[u8])] = match h.node {
+            Node::Lib => &[
+                (Node::Lib, b"."),
+                (Node::Root, b".."),
+                (Node::Library, b"python312.zip"),
+            ],
+            Node::Root if !LIBRARY.is_empty() => &[
+                (Node::Root, b"."),
+                (Node::Root, b".."),
+                (Node::Www, b"www"),
+                (Node::Lib, b"lib"),
+            ],
             Node::Root => &[(Node::Root, b"."), (Node::Root, b".."), (Node::Www, b"www")],
             Node::Www => &[
                 (Node::Www, b"."),
                 (Node::Root, b".."),
                 (Node::Hello, b"hello.txt"),
             ],
-            Node::Hello => return Err(-20),
+            Node::Hello | Node::Library => return Err(-20),
         };
         let mut used = 0;
         for &(node, name) in &children[h.pos..] {
@@ -131,7 +187,7 @@ impl Files {
             entry[..8].copy_from_slice(&node.inode().to_ne_bytes());
             entry[8..16].copy_from_slice(&((h.pos + 1) as i64).to_ne_bytes());
             entry[16..18].copy_from_slice(&(n as u16).to_ne_bytes());
-            entry[18] = if node == Node::Hello { 8 } else { 4 };
+            entry[18] = if node.contents().is_some() { 8 } else { 4 };
             entry[19..19 + name.len()].copy_from_slice(name);
             used += n;
             h.pos += 1;
@@ -158,11 +214,7 @@ impl Files {
             (
                 node.inode(),
                 node.mode(),
-                if node == Node::Hello {
-                    HELLO.len() as u64
-                } else {
-                    0
-                },
+                node.contents().map_or(0, |v| v.len() as u64),
             )
         };
         out.fill(0);

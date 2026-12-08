@@ -1,11 +1,14 @@
 ENTRY(guest_start)
 PHDRS {
+    library PT_LOAD FLAGS(4);
     code PT_LOAD FLAGS(5);
     ro PT_LOAD FLAGS(4);
     data PT_LOAD FLAGS(6);
     dma PT_LOAD FLAGS(6);
 }
 SECTIONS {
+    .library 0x20000 : { KEEP(*(.python_library)) } :library
+    ASSERT(. <= 0x100000, "Python library overlaps guest entry")
     . = 0x100000;
     .text : { KEEP(*(.entry)) *(.text .text.*) } :code
     . = ALIGN(4096);

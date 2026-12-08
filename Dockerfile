@@ -18,7 +18,9 @@ ARG SMP=1
 ARG APP_FAULT_TEST=0
 ARG TOY_IPV4=0x0a00020f
 ENV RUSTFLAGS="-C link-arg=/timestamp:0"
-RUN TOY_IPV4=$TOY_IPV4 guest/build.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
+RUN export PYTHON_ZIP=/tmp/extra-linux/python312.zip && \
+    if [ ! -f "$PYTHON_ZIP" ]; then touch "$PYTHON_ZIP"; fi && \
+    TOY_IPV4=$TOY_IPV4 guest/build.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
     if [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \
     rustc --edition=2021 --test monitor/check.rs -o /tmp/check && /tmp/check && \
     cargo build --locked --release --target x86_64-unknown-uefi && \

@@ -4,6 +4,8 @@
 // is a signed word followed by read data. Each thread slot can have one call in flight.
 pub const READ: u64 = 0;
 pub const WRITE: u64 = 1;
+pub const READLINK: u64 = 89;
+pub const LSEEK: u64 = 8;
 pub const CLOSE: u64 = 3;
 pub const FCNTL: u64 = 72;
 pub const POLL: u64 = 7;

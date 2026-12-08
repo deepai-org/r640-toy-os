@@ -56,6 +56,11 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert_eq!(ept.permissions(dir.address() + slot * PAGE), perms[i]);
             }
         }
+        if role == channel::Role::Kernel {
+            for i in (0..include_bytes!(env!("PYTHON_ZIP")).len()).step_by(PAGE) {
+                assert_eq!(ept.permissions(0x20000 + i), 1);
+            }
+        }
         let entry = |address| {
             let mut bytes = [0; 8];
             RAM[i].read(address, &mut bytes);
@@ -65,7 +70,13 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert_eq!(entry(pointer) & 5, 5);
         }
         for addr in (0..STACK_TOP).step_by(PAGE) {
-            assert_eq!(entry(0x6000 + addr / PAGE * 8) & 4 != 0, addr >= ENTRY);
+            assert_eq!(
+                entry(0x6000 + addr / PAGE * 8) & 4 != 0,
+                addr >= ENTRY
+                    || (role == channel::Role::Kernel
+                        && addr >= 0x20000
+                        && ept.permissions(addr) == 1)
+            );
         }
         assert_eq!(entry(0x2010), 0);
         for index in 1..512 {
@@ -398,4 +409,17 @@ fn unanswered_linux_thread_does_not_occupy_another_threads_mailbox() {
     assert_eq!(stalled.receive(&mut bytes), Received::Empty);
     assert_eq!(running.receive(&mut bytes), Received::Message(8));
     assert_eq!(u64::from_le_bytes(bytes), 42);
+}
+
+#[test]
+fn readonly_file_supports_zip_style_end_relative_seeks() {
+    let mut files = files::Files::new();
+    let fd = files.open((-100i64) as u64, b"/www/hello.txt", 0) as u64;
+    assert_eq!(files.seek(fd, -2, 2), 33);
+    let mut buf = [0; 2];
+    assert_eq!(files.read(fd, &mut buf), Ok(2));
+    assert_eq!(&buf, b".\n");
+    assert_eq!(files.seek(fd, -36, 1), -22);
+    assert_eq!(files.seek(fd, 100, 0), 100);
+    assert_eq!(files.read(fd, &mut buf), Ok(0));
 }

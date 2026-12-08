@@ -142,7 +142,8 @@ impl Threads {
             56 => {
                 // Linux pthread clone shares address space and descriptors; TLS and both
                 // TID pointers must be in this task's own writable pages.
-                if a != 0x003d0f00
+                // musl also sets the obsolete, ignored CLONE_DETACHED flag.
+                if a & !0x00400000 != 0x003d0f00
                     || b == 0
                     || !ram.user_range((b - 1) as usize, 1, true)
                     || !ram.user_range(c as usize, 4, true)

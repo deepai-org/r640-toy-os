@@ -106,3 +106,36 @@ The shared-core probe on DV768M2 exited zero after checking a poll timeout,
 EAGAIN on nonblocking accept, and reading and changing the listener flags.
 The default production Docker target rejects enabled diagnostic or fault-test
 flags. Select the explicit test-image target for instrumented firmware.
+
+## Published static CPython
+
+The alternate payload is CPython 3.12.7 from Astral’s 20241016
+python-build-standalone release, targeting x86-64 Linux with static musl.
+The packaging stage verifies the archive checksum and copies the executable
+byte for byte. Its SHA-256 is
+`5d65244413b3828072a1d004999529b03ab9b5adece1987f083adc074e8ba898`.
+The Linux executable is 25,985,664 bytes. The companion ZIP holds upstream
+Python sources and encodings needed by this demo. The kernel sibling serves it
+read-only at `/lib/python312.zip`. The archive is packaged with the x86-64
+interpreter, so cross-platform Docker builders need amd64 emulation.
+
+    docker buildx build -f linux/python/upstream.Dockerfile \
+      -o type=local,dest=/tmp/toy-upstream-python linux/python
+    docker buildx build --build-context linux-payload=/tmp/toy-upstream-python \
+      --build-arg LINUX_EXECUTABLE=python --build-arg LINUX_MODE=threaded \
+      --build-arg LINUX_BIND=192.168.1.253 --build-arg TOY_IPV4=0xc0a801fd \
+      -o type=local,dest=/tmp/toy-upstream-efi .
+    python3 linux/python/check-files.py 192.168.1.253 --overlap
+
+The lab address and port belong to DV768M2. Both build commands run from
+the repository root. Run the last command after booting the EFI image.
+The check compares the file body and HTTP status, tests a missing path and
+completes one client’s request while a second client still has unfinished
+headers. The stock command is `/python -m http.server 8080 --bind
+192.168.1.253 --directory /www`.
+
+On 2026-12-08, DV768M2 booted the production EFI image with SHA-256
+`a77f3068718190783d506ccd1a197bc5420b69d873138dffa97f502bb8f4a181`.
+The overlap check passed from both the LAN and WireGuard. The live response
+reported `SimpleHTTP/0.6 Python/3.12.7` and the expected 35-byte body.
+The one-boot PXE configuration on wagmi was restored after image transfer.

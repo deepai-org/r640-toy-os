@@ -252,6 +252,8 @@ impl Sockets {
                     _ => -22,
                 }
             }
+            READLINK => crate::files::Files::readlink(body),
+            LSEEK => self.files.seek(fd, b as i64, c),
             OPENAT => self.files.open(fd, body, c),
             NEWFSTATAT => {
                 let ret = self

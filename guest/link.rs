@@ -124,3 +124,8 @@ pub fn exercise_app_fault() -> ! {
         asm!("hlt", "ud2", options(noreturn, nostack));
     }
 }
+
+#[cfg(role = "kernel")]
+#[link_section = ".python_library"]
+pub static LIBRARY: [u8; include_bytes!(env!("PYTHON_ZIP")).len()] =
+    *include_bytes!(env!("PYTHON_ZIP"));
