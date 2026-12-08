@@ -149,3 +149,8 @@ printed `before=17`, `committed=42` and `ok`. Its stderr reported
 returned status 1 because the first write attempt failed as intended. The
 writer was still holding the transaction when the lock manager rejected that
 attempt. Interrupting it removed only its own file handles and locks.
+
+With one memcached worker on DV768M2, the stalled socket held 4,096 unread
+bytes. The second connection completed its set/get before the first resumed.
+The client then verified all 524,288 bytes across sixteen values. This workload
+exercises memcached's batched sendmsg calls and Linux partial writes.

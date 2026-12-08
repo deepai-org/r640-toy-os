@@ -360,7 +360,9 @@ impl Sockets {
                     let i = watched.trailing_zeros() as u64;
                     let bit = 1u64 << i;
                     watched &= !bit;
-                    let state = if TLS_CLIENT && i == 0 {
+                    let state = if !SSH && matches!(i, 1 | 2) {
+                        4 // Console output is always writable.
+                    } else if TLS_CLIENT && i == 0 {
                         1
                     } else if i == LISTENER && self.listener == Listener::Listening {
                         u32::from(available.is_some())
