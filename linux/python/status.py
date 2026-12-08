@@ -11,6 +11,7 @@ parser.add_argument("--mappings", action="store_true", help="show the latest mem
 parser.add_argument("--sockets", action="store_true", help="show completed kernel socket calls, last fd and result")
 parser.add_argument("--scheduler", action="store_true", help="show guest runtime and scheduler counters")
 parser.add_argument("--jit", action="store_true", help="show JIT page flips and completed table checks")
+parser.add_argument("--vcpus", action="store_true", help="show initialized vCPUs per VM")
 args = parser.parse_args()
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
     client.settimeout(3)
@@ -30,6 +31,10 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
             print(f"last fault at guest RIP {rip:#x}, interruption info {interrupt:#x}")
     except socket.timeout:
         pass
+    if args.vcpus:
+        client.send(b"vm-count")
+        counts = struct.unpack("<5B3x", client.recv(9))
+        print("vCPUs per image:", *counts)
     if args.scheduler:
         client.send(b"run-time")
         ms, = struct.unpack("<Q", client.recv(9))

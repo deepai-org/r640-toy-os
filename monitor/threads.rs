@@ -60,6 +60,11 @@ impl Threads {
             actions: [[0; 32]; 64],
         }
     }
+    pub fn limit_before_start(&mut self, count: usize) -> Option<()> {
+        if !(1..=self.slot_limit).contains(&count) || self.live_mask() != 1 { return None; }
+        self.slot_limit = count;
+        Some(())
+    }
     pub fn live_mask(&self) -> usize {
         self.slots
             .iter()

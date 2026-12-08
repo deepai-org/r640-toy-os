@@ -53,11 +53,11 @@ pub fn run() -> ! {
                             continue;
                         }
                         #[cfg(linux_diagnostic)]
-                        if (n == UDP_DATA + 128 && frame[UDP_DATA..n].starts_with(b"linux-mappings")) || matches!(&frame[UDP_DATA..n], b"vm-quies" | b"run-time")
+                        if (n == UDP_DATA + 128 && frame[UDP_DATA..n].starts_with(b"linux-mappings")) || matches!(&frame[UDP_DATA..n], b"vm-quies" | b"run-time" | b"vm-count")
                             || (n == UDP_DATA + 32
                                 && (frame[UDP_DATA..n].starts_with(b"jit-counts-v1") || frame[UDP_DATA..n].starts_with(b"scheduler-v1") || frame[UDP_DATA..n].starts_with(b"vm-cores-v2") || frame[UDP_DATA..n].starts_with(b"linux-allocation")))
                         {
-                            let start = if frame[UDP_DATA..n].starts_with(b"jit-counts-v1") { crate::link::channel::REPORT_JIT } else if frame[UDP_DATA..n].starts_with(b"scheduler-v1") { crate::link::channel::REPORT_SCHEDULER } else if &frame[UDP_DATA..n] == b"run-time" { crate::link::channel::REPORT_RUNTIME } else if frame[UDP_DATA..n].starts_with(b"linux-allocation") { 328 } else if n == UDP_DATA + 128 { 200 } else if n == UDP_DATA + 32 { 160 } else { 192 };
+                            let start = if &frame[UDP_DATA..n] == b"vm-count" { crate::link::channel::REPORT_VCPUS } else if frame[UDP_DATA..n].starts_with(b"jit-counts-v1") { crate::link::channel::REPORT_JIT } else if frame[UDP_DATA..n].starts_with(b"scheduler-v1") { crate::link::channel::REPORT_SCHEDULER } else if &frame[UDP_DATA..n] == b"run-time" { crate::link::channel::REPORT_RUNTIME } else if frame[UDP_DATA..n].starts_with(b"linux-allocation") { 328 } else if n == UDP_DATA + 128 { 200 } else if n == UDP_DATA + 32 { 160 } else { 192 };
                             for (dst, byte) in frame[UDP_DATA..n]
                                 .iter_mut()
                                 .zip(&crate::link::LINUX_REPORT[start..])

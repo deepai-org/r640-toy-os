@@ -6,7 +6,7 @@
 pub enum Right {
     Signal(usize),
     Reply { mailbox: usize, vcpu: usize },
-    Schedule(usize),
+    Schedule { vm: usize, vcpus: usize, cores: u32 },
     Wait,
     Device,
 }

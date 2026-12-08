@@ -5,7 +5,8 @@ loads one executable containing the monitor, a resource-manager guest, and five
 workload and service images. After exiting boot services, the monitor enters
 Intel VMX root mode on the boot CPU. It starts the manager first in its own
 VMCS and EPT at CPL3. The manager uses scheduling capabilities for the five
-initial VM slots to set each one's affinity and preemption timer. The monitor
+initial VM slots to query capacity and request each VM's vCPU count, affinity
+and preemption timer. The monitor
 checks each handle, core mask, timer value and device locality before it
 starts the workload and service guests. The manager currently finishes after
 boot configuration. Only the monitor runs at ring 0. By default one global run queue dispatches vCPUs on five physical cores
@@ -18,7 +19,11 @@ Pool mode selects enabled physical cores from the ACPI table across sockets.
 `VM_CPU_MASKS` sets five comma-separated decimal core masks in pool mode
 (app, kernel, NIC, web, Linux). With five cores the default is `31,31,1,31,31`; the NIC
 requires mask 1. `VM_QUANTA` sets five positive VMX timer counts in
-the same order, defaulting to 64000 each. The monitor excludes SMT siblings. Each core owns its VMXON region, host
+the same order, defaulting to 64000 each. The guest manager's `VM_VCPUS`
+setting can request fewer vCPUs per image, in the same order. The monitor
+initializes one VMCS per granted vCPU. Each image has its own ready bitmap.
+The legacy Linux syscall implementation still ties runnable threads to its
+allocated vCPU slots. The monitor excludes SMT siblings. Each core owns its VMXON region, host
 stack, GDT and TSS.
 
 A queue claim reserves a vCPU until it yields or retires. Each vCPU's

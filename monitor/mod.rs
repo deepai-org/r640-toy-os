@@ -136,15 +136,25 @@ fn install_boot_caps() -> Option<()> {
             CAPS[id].wait(|space| space.install(0, Right::Device))?;
         }
     }
+    Some(())
+}
+fn install_reply_caps(active: usize) -> Option<()> {
     CAPS[1].wait(|space| {
         for mailbox in 0..channel::THREAD_SLOTS {
             let handle = channel::SOCKET_BELL_BASE as usize + mailbox;
-            space.install(handle, Right::Reply { mailbox, vcpu: socket_vcpu(mailbox) })?;
+            let vcpu = socket_vcpu(mailbox);
+            if vcpu < active { space.install(handle, Right::Reply { mailbox, vcpu })?; }
         }
         Some(())
     })
 }
-static RUN_QUEUE: super::runqueue::RunQueue<1> = super::runqueue::RunQueue::new([(1 << VCPUS) - 1]);
+// A queue bank is a VM namespace. The current images retain their original
+// external vCPU numbers for the guest ABI and hardware diagnostics.
+static RUN_QUEUE: super::runqueue::RunQueue<5> =
+    super::runqueue::RunQueue::new([1, 1, 1, 1, (1 << channel::THREAD_SLOTS) - 1]);
+fn eligible_banks(mask: usize) -> [usize; 5] {
+    core::array::from_fn(|vm| if vm == LINUX_ID { mask >> vm } else { (mask >> vm) & 1 })
+}
 
 fn run_core(
     core: usize,
@@ -179,9 +189,11 @@ fn run_core(
                 _ => usize::MAX,
             }
         } else { usize::MAX };
-        if let Some(turn) = RUN_QUEUE.claim([eligible & live & staged & !sleeping], cursor) {
-            let id = turn.id();
-            cursor = id + 1;
+        if let Some(turn) = RUN_QUEUE.claim(eligible_banks(eligible & live & staged & !sleeping), cursor) {
+            let banked = turn.id();
+            cursor = banked + 1;
+            let vm = banked / usize::BITS as usize;
+            let id = vm + banked % usize::BITS as usize;
             match run(id, &mut previous) {
                 Some(true) => turn.yield_now(),
                 retired => {
@@ -215,6 +227,7 @@ static CPUS: [super::lock::Lock<vmx::Cpu>; VCPUS] =
 // Bit N permits execution on logical monitor core N. The NIC is served
 // by a core-local MMIO handle on the boot core.
 fn affinity(id: usize) -> usize {
+    if id >= ACTIVE_VCPUS.load(core::sync::atomic::Ordering::Acquire) { return 0; }
     PLACEMENT[id.min(LINUX_ID)].load(core::sync::atomic::Ordering::Acquire) as usize
 }
 fn serve_core(core: usize, hw: &vmx::Hardware, mut device: Option<&mut nic::Device>) -> Option<()> {
@@ -244,6 +257,9 @@ fn serve_core(core: usize, hw: &vmx::Hardware, mut device: Option<&mut nic::Devi
         })?
     })
 }
+static ACTIVE_VCPUS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+use super::allocation::Allocation;
+
 static PLACEMENT: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
 
@@ -254,12 +270,15 @@ static MANAGER: super::lock::Lock<Manager> =
     super::lock::Lock::new(Manager { cpu: vmx::Cpu::new(), ept: Ept::new() });
 static MANAGER_RAM: Ram = Ram::new();
 impl Manager {
-    fn configure(&mut self, hw: &vmx::Hardware) -> Option<[u32; 5]> {
+    fn configure(&mut self, hw: &vmx::Hardware, capacities: [usize; 5]) -> Option<Allocation<5>> {
         use super::manager_abi::*;
         let mut authority = Space::<5>::new();
-        for target in 0..5 { authority.install(target, Right::Schedule(target))?; }
-        let mut quanta = [0; 5];
-        let mut masks = [0; 5];
+        for (vm, vcpus) in capacities.into_iter().enumerate() {
+            let cores = if CAPS[vm].wait(|s| s.get(0)) == Some(Right::Device) { 1 }
+                else { u32::MAX >> (32 - super::CORES) };
+            authority.install(vm, Right::Schedule { vm, vcpus, cores })?;
+        }
+        let mut allocation = Allocation::new();
         self.ept.init(&MANAGER_RAM, Role::Manager, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf")))?;
         if CHECK_TABLES { self.ept.check_isolation(&MANAGER_RAM, Role::Manager); }
         self.cpu.init(hw, self.ept.pointer(), MANAGER_RAM.start(Role::Manager), 64000)?;
@@ -271,26 +290,16 @@ impl Manager {
             }
             let op = self.cpu.regs.gpr[0] as u32;
             if op == READY {
-                if masks.contains(&0) || quanta.contains(&0) { return None; }
+                if !allocation.ready() { return None; }
                 self.cpu.detach()?;
-                for (placement, mask) in PLACEMENT.iter().zip(masks) {
+                for (placement, mask) in PLACEMENT.iter().zip(allocation.masks) {
                     placement.store(mask, core::sync::atomic::Ordering::Release);
                 }
-                return Some(quanta);
+                return Some(allocation);
             }
             let value = self.cpu.regs.gpr[2] as u32;
-            let mut ok = false;
-            if let Some(Right::Schedule(target)) = authority.get(u64::from(op & 255)) {
-                match op & !255 {
-                    SET_QUANTUM if value != 0 => { quanta[target] = value; ok = true; }
-                    SET_AFFINITY if value != 0
-                        && value <= (u32::MAX >> (32 - super::CORES))
-                        && (CAPS[target].wait(|s| s.get(0)) != Some(Right::Device) || value == 1)
-                        => { masks[target] = value; ok = true; }
-                    _ => (),
-                }
-            }
-            self.cpu.regs.gpr[..4].copy_from_slice(&[u64::from(!ok), 0, 0, 0]);
+            let result = allocation.request(&authority, op, value).unwrap_or(u32::MAX);
+            self.cpu.regs.gpr[..4].copy_from_slice(&[u64::from(result), 0, 0, 0]);
             vmx::advance()?;
         }
     }
@@ -323,7 +332,14 @@ impl Monitor {
         platform::isolate_port()?;
         let bar = platform::aperture()?;
         let hw = vmx::Hardware::enable(&mut self.vmxon, &mut self.tss, &crate::cpu::GDT)?;
-        let quanta = MANAGER.wait(|manager| manager.configure(&hw))?;
+        // These images still reserve disjoint legacy socket mailboxes. Limit
+        // the initial CPU grants to the backing each image actually owns.
+        let limit = if SQL_RECOVERY_TEST { 1 } else { channel::THREAD_SLOTS - SSH as usize };
+        let allocation = MANAGER.wait(|manager| manager.configure(&hw, [1, 1, 1, 1, limit]))?;
+        let linux_count = allocation.counts[LINUX_ID];
+        THREADS.wait(|threads| threads.limit_before_start(linux_count))?;
+        install_reply_caps(LINUX_ID + linux_count)?;
+        ACTIVE_VCPUS.store(LINUX_ID + linux_count, core::sync::atomic::Ordering::Release);
         let mut dma_size = 0;
         for (i, role) in ROLES.into_iter().enumerate() {
             let initialize = |ept: &mut Ept| Some((ept.init(&RAM[i], role, IMAGES[i])?, ept.pointer()));
@@ -344,13 +360,13 @@ impl Monitor {
             if role == Role::Nic {
                 dma_size = size;
             }
-            for id in i..if i == LINUX_ID { VCPUS } else { i + 1 } {
+            for id in i..i + allocation.counts[i] {
                 CPUS[id].with(|cpu| {
                     cpu.init(
                         &hw,
                         pointer,
                         RAM[i].start(role),
-                        quanta[i],
+                        allocation.quanta[i],
                     )?;
                     cpu.generation = if id == LINUX_ID || role.linux_abi() && id < LINUX_ID {
                         1
@@ -362,6 +378,7 @@ impl Monitor {
                     }
                     Some(())
                 })??;
+                if DIAGNOSTIC { RAM[1].write(channel::TEST_REPORT + channel::REPORT_VCPUS + i, &[(id - i + 1) as u8]); }
             }
         }
         // Bootstrap layout for the I350 driver: rings, eight RX pages, eight TX pages.
