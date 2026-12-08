@@ -7,6 +7,7 @@ mod policy;
 use core::arch::x86_64::__cpuid_count;
 
 pub fn run() -> ! {
+    let mut counts = [0; policy::QUANTA.len()];
     for (slot, &quantum) in policy::QUANTA.iter().enumerate() {
         let mask = match option_env!("SMP") {
             Some("pool") => policy::MASKS[slot],
@@ -15,10 +16,23 @@ pub fn run() -> ! {
         };
         let capacity = __cpuid_count(abi::CAPACITY + slot as u32, 0).eax;
         let count = capacity.min(policy::VCPUS[slot]);
+        counts[slot] = count;
         for (op, value) in [(abi::SET_AFFINITY, mask), (abi::SET_QUANTUM, quantum), (abi::SET_COUNT, count)] {
             assert_eq!(__cpuid_count(op + slot as u32, value).eax, 0);
         }
     }
     __cpuid_count(abi::READY, 0);
-    panic!()
+    loop {
+        assert_eq!(__cpuid_count(abi::WAIT + abi::WAIT_SLOT, 0).eax, 0);
+        // Keep each VM's aggregate time quantum when its provisioned vCPUs retire.
+        // Signals can coalesce, so read the current count under each grant.
+        for (slot, &quantum) in policy::QUANTA.iter().enumerate() {
+            let left = __cpuid_count(abi::REMAINING_COUNT + slot as u32, 0).eax;
+            if left > 0 && left < counts[slot] {
+                let ticks = u64::from(quantum) * u64::from(counts[slot]) / u64::from(left);
+                let ticks = ticks.min(u64::from(u32::MAX)) as u32;
+                assert_eq!(__cpuid_count(abi::SET_QUANTUM + slot as u32, ticks).eax, 0);
+            }
+        }
+    }
 }

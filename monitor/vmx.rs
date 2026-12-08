@@ -219,6 +219,7 @@ impl Cpu {
         checked_vmx!("vmptrld [{p}]", p = in(reg) &addr,)
 
     }
+    pub fn set_quantum(&mut self, ticks: u32) { self.quantum = ticks; }
     pub fn run(&mut self, changed_vm: bool) -> Option<(u64, bool)> {
         self.select()?;
         vmcs::reload_timer(self.quantum)?;

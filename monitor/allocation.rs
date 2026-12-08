@@ -5,6 +5,25 @@ use super::{
     manager_abi::*,
 };
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum RuntimeRequest {
+    Wait,
+    Count(usize),
+    Quantum { vm: usize, ticks: u32 },
+}
+
+impl RuntimeRequest {
+    pub fn decode<const S: usize>(space: &Space<S>, op: u32, value: u32) -> Option<Self> {
+        match (op & !255, space.get(u64::from(op & 255))?) {
+            (WAIT, Right::Wait) => Some(Self::Wait),
+            (REMAINING_COUNT, Right::Schedule { vm, .. }) => Some(Self::Count(vm)),
+            (SET_QUANTUM, Right::Schedule { vm, .. }) if value != 0 =>
+                Some(Self::Quantum { vm, ticks: value }),
+            _ => None,
+        }
+    }
+}
+
 pub struct Allocation<const N: usize> {
     pub counts: [usize; N],
     pub masks: [u32; N],
@@ -46,6 +65,19 @@ impl<const N: usize> Allocation<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn runtime_requests_resolve_the_object_from_the_capability() {
+        let mut caps = Space::<3>::new();
+        caps.install(2, Right::Schedule { vm: 4, vcpus: 2, cores: 3 }).unwrap();
+        caps.install(0, Right::Wait).unwrap();
+        assert_eq!(RuntimeRequest::decode(&caps, WAIT, 0), Some(RuntimeRequest::Wait));
+        assert_eq!(RuntimeRequest::decode(&caps, REMAINING_COUNT | 2, 0), Some(RuntimeRequest::Count(4)));
+        assert_eq!(RuntimeRequest::decode(&caps, SET_QUANTUM | 2, 17), Some(RuntimeRequest::Quantum { vm: 4, ticks: 17 }));
+        for (op, value) in [(WAIT | 2, 0), (SET_QUANTUM, 17), (SET_QUANTUM | 2, 0),
+                            (SET_COUNT | 2, 1), (REMAINING_COUNT | 1, 0)] {
+            assert_eq!(RuntimeRequest::decode(&caps, op, value), None);
+        }
+    }
     #[test]
     fn admission_enforces_the_referenced_grant_and_preserves_prior_settings_on_rejection() {
         let mut caps = Space::<4>::new();

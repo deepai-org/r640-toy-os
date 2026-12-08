@@ -34,8 +34,9 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         pass
     if args.vcpus:
         client.send(b"vm-count")
-        counts = struct.unpack("<5B3x", client.recv(9))
-        print("vCPUs per image:", *counts)
+        counts = struct.unpack("<8B", client.recv(9))
+        print("vCPUs per image:", *counts[:5])
+        print("runtime manager waited, queried counts, updated quantum:", *counts[5:])
     if args.scheduler:
         client.send(b"run-time")
         ms, = struct.unpack("<Q", client.recv(9))

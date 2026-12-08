@@ -8,8 +8,9 @@ VMCS and EPT at CPL3. The manager uses scheduling capabilities for the five
 initial VM slots to query capacity and request each VM's vCPU count, affinity
 and preemption timer. The monitor
 checks each handle, core mask, timer value and device locality before it
-starts the workload and service guests. The manager currently finishes after
-boot configuration. A Linux workload starts in VMX non-root ring 0 on a private
+starts the workload and service guests. The manager then joins the run queue on the boot core and parks.
+Permanent vCPU retirement wakes it. It reads current counts through its scheduling
+grants and can adjust the time slices applied on subsequent entries. A Linux workload starts in VMX non-root ring 0 on a private
 stack. Its shim builds argc, argv, envp and the auxiliary vector on the initial stack, then
 enters the payload at ring 3. Linux workloads share its executable page and read-only launch data. The shim
 selects each workload’s arguments and environment. Before entering userspace it

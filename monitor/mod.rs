@@ -151,10 +151,17 @@ fn install_reply_caps(active: usize) -> Option<()> {
 }
 // A queue bank is a VM namespace. The current images retain their original
 // external vCPU numbers for the guest ABI and hardware diagnostics.
-static RUN_QUEUE: super::runqueue::RunQueue<5> =
-    super::runqueue::RunQueue::new([1, 1, 1, 1, (1 << channel::THREAD_SLOTS) - 1]);
-fn eligible_banks(mask: usize) -> [usize; 5] {
-    core::array::from_fn(|vm| if vm == LINUX_ID { mask >> vm } else { (mask >> vm) & 1 })
+static RUN_QUEUE: super::runqueue::RunQueue<6> =
+    super::runqueue::RunQueue::new([1, 1, 1, 1, (1 << channel::THREAD_SLOTS) - 1, 1]);
+const MANAGER_BANK: usize = 5;
+const MANAGER_VCPU: usize = VCPUS;
+const _: () = assert!(MANAGER_VCPU < Doorbells::SLOTS);
+fn eligible_banks(mask: usize, manager_ready: bool) -> [usize; 6] {
+    core::array::from_fn(|vm| match vm {
+        MANAGER_BANK => usize::from(manager_ready),
+        LINUX_ID => mask >> vm,
+        _ => (mask >> vm) & 1,
+    })
 }
 
 fn run_core(
@@ -190,14 +197,23 @@ fn run_core(
                 _ => usize::MAX,
             }
         } else { usize::MAX };
-        if let Some(turn) = RUN_QUEUE.claim(eligible_banks(eligible & live & staged & !sleeping), cursor) {
+        if let Some(turn) = RUN_QUEUE.claim(eligible_banks(eligible & live & staged & !sleeping, core == 0 && sleeping & (1 << MANAGER_VCPU) == 0), cursor) {
             let banked = turn.id();
             cursor = banked + 1;
             let vm = banked / usize::BITS as usize;
+            if vm == MANAGER_BANK {
+                if MANAGER.wait(|manager| manager.step(previous != Some(Role::Manager))).is_some() {
+                    turn.yield_now();
+                }
+                previous = Some(Role::Manager);
+                continue;
+            }
             let id = vm + banked % usize::BITS as usize;
             match run(id, &mut previous) {
                 Some(true) => turn.yield_now(),
                 retired => {
+                    REMAINING[vm].fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+                    BELLS.ring(MANAGER_VCPU);
                     let role = ROLES[id.min(LINUX_ID)];
                     if role == Role::Shell {
                         // The single shell vCPU owns the stream writer. Dropping
@@ -249,6 +265,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, mut device: Option<&mut nic::Devi
             if migrates {
                 cpu.attach(hw)?;
             }
+            cpu.set_quantum(QUANTA[id.min(LINUX_ID)].load(core::sync::atomic::Ordering::Acquire));
             let result = step(cpu, id, device.as_deref_mut(), previous, core, &mut ept_seen[id]);
             if migrates {
                 cpu.detach()?;
@@ -266,18 +283,22 @@ static PLACEMENT: [core::sync::atomic::AtomicU32; 5] =
 
 // The first VM owns scheduling authority. All backing remains pinned even
 // when an entry or VMCLEAR fails and the boot processor stops.
-struct Manager { cpu: vmx::Cpu, ept: Ept }
+static REMAINING: [core::sync::atomic::AtomicU32; 5] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 5];
+static QUANTA: [core::sync::atomic::AtomicU32; 5] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 5];
+struct Manager { cpu: vmx::Cpu, ept: Ept, authority: Space<6> }
 static MANAGER: super::lock::Lock<Manager> =
-    super::lock::Lock::new(Manager { cpu: vmx::Cpu::new(), ept: Ept::new() });
+    super::lock::Lock::new(Manager { cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
 impl Manager {
     fn configure(&mut self, hw: &vmx::Hardware, capacities: [usize; 5]) -> Option<Allocation<5>> {
         use super::manager_abi::*;
-        let mut authority = Space::<5>::new();
+        self.authority.install(WAIT_SLOT as usize, Right::Wait)?;
         for (vm, vcpus) in capacities.into_iter().enumerate() {
             let cores = if CAPS[vm].wait(|s| s.get(0)) == Some(Right::Device) { 1 }
                 else { u32::MAX >> (32 - super::CORES) };
-            authority.install(vm, Right::Schedule { vm, vcpus, cores })?;
+            self.authority.install(vm, Right::Schedule { vm, vcpus, cores })?;
         }
         let mut allocation = Allocation::new();
         self.ept.init(&MANAGER_RAM, Role::Manager, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf")))?;
@@ -292,18 +313,61 @@ impl Manager {
             let op = self.cpu.regs.gpr[0] as u32;
             if op == READY {
                 if !allocation.ready() { return None; }
-                self.cpu.detach()?;
+                vmx::advance()?;
+                for (target, count) in REMAINING.iter().zip(allocation.counts) {
+                    target.store(count as u32, core::sync::atomic::Ordering::Release);
+                }
+                for (target, value) in QUANTA.iter().zip(allocation.quanta) {
+                    target.store(value, core::sync::atomic::Ordering::Release);
+                }
                 for (placement, mask) in PLACEMENT.iter().zip(allocation.masks) {
                     placement.store(mask, core::sync::atomic::Ordering::Release);
                 }
                 return Some(allocation);
             }
             let value = self.cpu.regs.gpr[2] as u32;
-            let result = allocation.request(&authority, op, value).unwrap_or(u32::MAX);
+            let result = allocation.request(&self.authority, op, value).unwrap_or(u32::MAX);
             self.cpu.regs.gpr[..4].copy_from_slice(&[u64::from(result), 0, 0, 0]);
             vmx::advance()?;
         }
     }
+    // The manager stays on the boot core. Its VMCS remains active on that
+    // core and run() selects it again after other vCPUs have used the CPU.
+    fn step(&mut self, changed: bool) -> Option<()> {
+        use super::manager_abi::*;
+        match self.cpu.run(changed)? {
+            (52, true) => return Some(()),
+            (10, true) => (),
+            (reason, true) if matches!(reason, interrupt::EXCEPTION_OR_NMI | interrupt::EXTERNAL) => {
+                return match interrupt::decode(reason, vmx::read(fields::EXIT_INTERRUPTION_INFO)?) {
+                    Some(interrupt::Interrupt::Nmi) => Some(()),
+                    Some(interrupt::Interrupt::External(vector)) => crate::smp::finish_interrupt(vector),
+                    _ => None,
+                };
+            }
+            _ => return None,
+        }
+        let op = self.cpu.regs.gpr[0] as u32;
+        let value = self.cpu.regs.gpr[2] as u32;
+        use super::allocation::RuntimeRequest;
+        let result = match RuntimeRequest::decode(&self.authority, op, value) {
+            Some(RuntimeRequest::Wait) => { BELLS.wait(MANAGER_VCPU); 0 }
+            Some(RuntimeRequest::Count(vm)) =>
+                REMAINING.get(vm)?.load(core::sync::atomic::Ordering::Acquire),
+            Some(RuntimeRequest::Quantum { vm, ticks }) => {
+                QUANTA.get(vm)?.store(ticks, core::sync::atomic::Ordering::Release);
+                0
+            }
+            None => u32::MAX,
+        };
+        if DIAGNOSTIC && result != u32::MAX {
+            let offset = match op & !255 { WAIT => 5, REMAINING_COUNT => 6, SET_QUANTUM => 7, _ => return None };
+            RAM[1].write(channel::TEST_REPORT + channel::REPORT_VCPUS + offset, &[1]);
+        }
+        self.cpu.regs.gpr[..4].copy_from_slice(&[u64::from(result), 0, 0, 0]);
+        vmx::advance()
+    }
+
 }
 struct Monitor {
     vmxon: Table,
@@ -435,8 +499,7 @@ fn step(
     }
     let threads = if role == Role::SqlRecovery { &RECOVERY_THREADS } else if shell { &SHELL_THREADS } else { &THREADS };
     let slot = id.saturating_sub(LINUX_ID);
-    let shares_core = !crate::smp::enabled() || option_env!("SMP") == Some("pool");
-    let changed_vm = shares_core && *previous != Some(role);
+    let changed_vm = *previous != Some(role);
     // Spin at most once per submitted syscall. This queue claim owns the
     // vCPU, but holds neither the thread-group lock nor a translation permit.
     if let Some(endpoint) = cpu.spin_reply.take() {
@@ -610,7 +673,7 @@ fn step(
             if SQL_RECOVERY_TEST && role == Role::Linux && !alive && arg == 0 {
                 SQL_STAGE.store(1, core::sync::atomic::Ordering::Release);
             }
-            if !alive && shell {
+            if !alive {
                 cpu.alive = false;
             }
             if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
