@@ -32,6 +32,7 @@ pub fn cpuid(leaf: u32) -> [u32; 4] {
 #[derive(Clone, Copy)]
 enum Reply {
     Scalar,
+    Poll,
     Stat {
         dst: usize,
     },
@@ -51,13 +52,38 @@ enum Reply {
 pub struct Process {
     // A blocked syscall yields to the other guests, including on one CPU.
     pending: Option<Reply>,
+    poll: Option<PollWait>,
+}
+#[derive(Clone, Copy)]
+struct PollWait {
+    fd: i32,
+    dst: usize,
+    deadline: u64,
+    next_query: u64,
+}
+fn now_ms() -> u64 {
+    crate::ticks::clock(1).map_or(0, |(s, n)| s * 1000 + n / 1_000_000)
 }
 impl Process {
     pub const fn new() -> Self {
-        Self { pending: None }
+        Self {
+            pending: None,
+            poll: None,
+        }
     }
     pub fn ready(&mut self, ram: &Ram, result: &mut u64) -> bool {
         if self.pending.is_none() {
+            if let Some(poll) = self.poll {
+                if now_ms() >= poll.next_query {
+                    let mut packet = [0; HEADER];
+                    packet[..8].copy_from_slice(&POLL.to_le_bytes());
+                    packet[8..16].copy_from_slice(&(poll.fd as u64).to_le_bytes());
+                    if socket_endpoint().send(&packet) {
+                        self.pending = Some(Reply::Poll);
+                    }
+                }
+                return false;
+            }
             return true;
         }
         let mut response = [0; 8 + LIMIT];
@@ -72,6 +98,7 @@ impl Process {
         let Some(expected) = self.pending.take() else {
             return true;
         };
+        let poll = self.poll.take();
         *result = (-5i64) as u64; // EIO unless the complete reply validates.
         let Received::Message(size) = received else {
             return true;
@@ -123,6 +150,24 @@ impl Process {
                     ram.write(dst, data);
                     true
                 }
+                Reply::Poll => {
+                    let Some(mut wait) = poll else { return true };
+                    if !data.is_empty()
+                        || !matches!(ret, 0 | 1 | 32)
+                        || !ram.user_range(wait.dst, 2, true)
+                    {
+                        return true;
+                    }
+                    let now = now_ms();
+                    if ret == 0 && now < wait.deadline {
+                        wait.next_query = now.saturating_add(1);
+                        self.poll = Some(wait);
+                        return false;
+                    }
+                    ram.write(wait.dst, &(ret as i16).to_ne_bytes());
+                    *result = u64::from(ret != 0);
+                    return true;
+                }
                 Reply::Scalar => data.is_empty(),
             }
         };
@@ -165,6 +210,20 @@ impl Process {
             12 => {
                 gpr[0] = ram.program_break(a as usize) as u64;
                 return Some(true);
+            }
+            228 => {
+                if let Some((sec, ns)) = crate::ticks::clock(a) {
+                    if !ram.user_range(b as usize, 16, true) {
+                        Some(14)
+                    } else {
+                        ram.write(b as usize, &sec.to_le_bytes());
+                        ram.write(b as usize + 8, &ns.to_le_bytes());
+                        gpr[0] = 0;
+                        return Some(true);
+                    }
+                } else {
+                    Some(22)
+                }
             }
             318 => {
                 let n = b.min(256) as usize;
@@ -232,6 +291,46 @@ impl Process {
                     error
                 }
             }
+            POLL => {
+                if b != 1 {
+                    Some(22)
+                } else if !ram.user_range(a as usize, 8, true) {
+                    Some(14)
+                } else {
+                    let mut p = [0; 8];
+                    ram.read(a as usize, &mut p);
+                    if i16::from_ne_bytes([p[4], p[5]]) != 1 {
+                        Some(22)
+                    } else {
+                        let fd = i32::from_ne_bytes([p[0], p[1], p[2], p[3]]);
+                        let timeout = c as i32;
+                        self.poll = Some(PollWait {
+                            fd,
+                            dst: a as usize + 6,
+                            deadline: if timeout < 0 {
+                                u64::MAX
+                            } else {
+                                now_ms() + timeout as u64
+                            },
+                            next_query: 0,
+                        });
+                        expected = Reply::Poll;
+                        args = [POLL, fd as u64, 0, 0];
+                        None
+                    }
+                }
+            }
+            SETSOCKOPT if b == 1 && c == 2 && gpr[7] == 4 => {
+                let ptr = gpr[9] as usize;
+                if !ram.user_range(ptr, 4, false) {
+                    Some(14)
+                } else {
+                    ram.read(ptr, &mut packet[HEADER..HEADER + 4]);
+                    size += 4;
+                    None
+                }
+            }
+            SETSOCKOPT => Some(92),
             SOCKET | LISTEN | CLOSE => None,
             ACCEPT4 if !matches!(gpr[9], 0 | SOCK_CLOEXEC) => Some(22),
             ACCEPT | ACCEPT4 if b == 0 => {
@@ -295,6 +394,7 @@ impl Process {
         if socket_endpoint().send(&packet[..size]) {
             self.pending = Some(expected);
         } else {
+            self.poll = None;
             gpr[0] = (-11i64) as u64;
         }
         Some(true)
@@ -309,6 +409,7 @@ mod tests {
     #[test]
     fn pending_syscall_waits_only_for_an_empty_mailbox() {
         let mut process = Process {
+            poll: None,
             pending: Some(Reply::Scalar),
         };
         let mut result = 17;
@@ -351,6 +452,7 @@ mod tests {
             (Reply::Write { capacity: 2 }, 3, 0, -5),
         ] {
             let mut process = Process {
+                poll: None,
                 pending: Some(expected),
             };
             let mut packet = [0; 16];
@@ -434,8 +536,9 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        51 | 257 | 262 => assert!(alive && regs[0] as i64 == -14),
-                        10 | 72 => assert!(alive && regs[0] as i64 == -22),
+                        51 | 228 | 257 | 262 => assert!(alive && regs[0] as i64 == -14),
+                        54 => assert!(alive && regs[0] as i64 == -92),
+                        7 | 10 | 72 => assert!(alive && regs[0] as i64 == -22),
                         12 => assert!(alive && regs[0] >= (4 << 20)),
                         158 => assert!(alive && regs[0] == 0),
                         318 => assert!(alive && regs[0] == 0),

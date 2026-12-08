@@ -5,6 +5,8 @@
 pub const READ: u64 = 0;
 pub const WRITE: u64 = 1;
 pub const CLOSE: u64 = 3;
+pub const POLL: u64 = 7;
+pub const SETSOCKOPT: u64 = 54;
 pub const SOCKET: u64 = 41;
 pub const ACCEPT: u64 = 43;
 pub const SENDTO: u64 = 44;

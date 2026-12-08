@@ -223,3 +223,32 @@ mod cpu {
         Some(0)
     }
 }
+
+mod ticks {
+    pub fn clock(_: u64) -> Option<(u64, u64)> {
+        Some((1, 0))
+    }
+}
+
+#[path = "../guest/files.rs"]
+mod files;
+#[test]
+fn immutable_file_checks_access_mode_offset_eof_and_missing_paths() {
+    let mut files = files::Files::new();
+    let cwd = (-100_i64) as u64;
+    let path = b"/www/hello.txt";
+    assert_eq!(files.open(cwd, path, 1), -30);
+    assert_eq!(files.open(cwd, b"/www/missing.txt", 0), -2);
+    assert_eq!(files.open(cwd, path, 0x80000), files::FILE_FD as i64);
+    let mut st = [0xff; socket_abi::STAT_BYTES];
+    assert_eq!(files.stat(files::FILE_FD, b"", 0x1000, &mut st), 0);
+    assert_eq!(u32::from_le_bytes(st[24..28].try_into().unwrap()), 0o100444);
+    let mut bytes = [0; 64];
+    assert_eq!(files.read(&mut bytes[..5]), Ok(5));
+    let n = files.read(&mut bytes[5..]).unwrap() + 5;
+    assert_eq!(u64::from_le_bytes(st[48..56].try_into().unwrap()), n as u64);
+    assert_eq!(&bytes[..n], include_bytes!("../linux/python/www/hello.txt"));
+    assert_eq!(files.read(&mut bytes), Ok(0));
+    assert_eq!(files.close(), 0);
+    assert_eq!(files.read(&mut bytes), Err(-9));
+}

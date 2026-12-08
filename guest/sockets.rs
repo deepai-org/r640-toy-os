@@ -92,6 +92,21 @@ impl Sockets {
         let mut frame = None;
         let mut copied = 0;
         let result: i64 = match nr {
+            POLL if fd == LISTENER && self.listener == Listener::Listening => {
+                i64::from(self.client.is_none() && self.tcp.stream_id().is_some())
+            }
+            POLL if (fd as i64) < 0 => 0,
+            POLL => 32, // POLLNVAL
+            SETSOCKOPT
+                if fd == LISTENER
+                    && self.listener != Listener::Closed
+                    && b == 1
+                    && c == 2
+                    && body.len() == 4 =>
+            {
+                0
+            } // SO_REUSEADDR on the sole listener
+            SETSOCKOPT => -9,
             OPENAT => self.files.open(fd, body, c),
             NEWFSTATAT => {
                 let ret = self

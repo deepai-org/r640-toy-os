@@ -145,6 +145,20 @@ impl<'a> Boot<'a> {
         if status != Status::SUCCESS {
             return Err(status);
         }
+        let mut time = uefi_raw::time::Time::default();
+        // SAFETY: these services and the initialized output are live before ExitBootServices.
+        let (time_status, start, delay_status, end) = unsafe {
+            let time_status = ((*self.system.runtime_services).get_time)(&mut time, null_mut());
+            let start = ticks::read();
+            let status = (self.services.stall)(20_000);
+            (time_status, start, status, ticks::read())
+        };
+        if delay_status == Status::SUCCESS {
+            let epoch = (time_status == Status::SUCCESS)
+                .then(|| ticks::epoch(&time))
+                .flatten();
+            ticks::initialize(start, end, epoch);
+        }
         if smp::enabled() {
             smp::reserve(self.services).ok_or(Status::OUT_OF_RESOURCES)?;
         }

@@ -75,9 +75,10 @@ The [kernel socket service](guest/sockets.rs) owns the descriptors and TCP state
 
 | Handler | Allowed syscalls |
 |---|---|
-| Socket IPC | `read(0)`, `write(1)`, `close(3)`, `socket(41)`, `accept(43)`, `sendto(44)` and `recvfrom(45)` for connected streams, `bind(49)`, `listen(50)`, `getsockname(51)`, `accept4(288)` |
+| Socket IPC | `poll(7)` for listener readability, `setsockopt(54)` for SO_REUSEADDR, `read(0)`, `write(1)`, `close(3)`, `socket(41)`, `accept(43)`, `sendto(44)` and `recvfrom(45)` for connected streams, `bind(49)`, `listen(50)`, `getsockname(51)`, `accept4(288)` |
 | Read-only files and stdio | `openat(257)`, `newfstatat(262)`, `fcntl(72)` for F_GETFD on standard descriptors |
 | Private memory and entropy | `mprotect(10)` for PROT_READ, `brk(12)`, `getrandom(318)` (up to 256 bytes per call) |
+| Time | `clock_gettime(228)` for realtime and monotonic clocks, in milliseconds |
 | Local thread setup | `arch_prctl(158)` with `ARCH_SET_FS`, `set_tid_address(218)` for the single thread |
 | Guest retirement | `exit(60)`, `exit_group(231)` |
 
@@ -269,8 +270,8 @@ in the monitor. The current device assignment is static at boot.
 
 ### Unsafe Rust audit
 
-At this revision the repository has 49 explicit Rust `unsafe` blocks by source
-location. Of these, 48 are used by the production configuration and one only
+At this revision the repository has 50 explicit Rust `unsafe` blocks by source
+location. Of these, 49 are used by the production configuration and one only
 by the privileged-instruction fault diagnostic. There are no mutable statics.
 This inventory excludes assembly files, linker scripts and
 dependencies.
@@ -278,7 +279,7 @@ dependencies.
 | Boundary | Blocks | Operations |
 |---|---:|---|
 | Linux executable | 5 | Socket address, accept, borrowed read/write buffers, and owned descriptor close in the musl wrapper |
-| Firmware entry and handoff | 7 | Firmware table and protocol access, boot-service calls, transition to the monitor |
+| Firmware entry and handoff | 8 | Firmware table and protocol access, boot-service calls, transition to the monitor |
 | Platform discovery and PCI | 9 | Construct ECAM, ACS, BAR and DRHD windows, PCI configuration ports, configuration-table slice, ACPI root acquisition |
 | Firmware ACPI memory | 1 | Make a byte slice after validating the physical range against a firmware descriptor |
 | Monitor CPU support | 8 | Hardware entropy, Descriptor tables, control register, MSRs, entry and halt |

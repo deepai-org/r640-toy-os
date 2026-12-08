@@ -21,6 +21,10 @@ RUN CC=x86_64-linux-gnu-gcc ac_cv_file__dev_ptmx=no ac_cv_file__dev_ptc=no \
     make -j6 LINKFORSHARED=-static python && x86_64-linux-gnu-strip python && ! readelf -lW python | grep -q INTERP
 COPY probe-relro.S /tmp/
 RUN x86_64-linux-gnu-gcc -nostdlib -static -Wl,-Ttext-segment=0x100000 /tmp/probe-relro.S -o probe-relro
+COPY probe-clock.c /tmp/
+RUN x86_64-linux-gnu-gcc -static -Os -s /tmp/probe-clock.c -o probe-clock
+COPY probe-poll.c /tmp/
+RUN x86_64-linux-gnu-gcc -static -Os -s /tmp/probe-poll.c -o probe-poll
 COPY probe-file.c /tmp/
 RUN x86_64-linux-gnu-gcc -static -Os -s /tmp/probe-file.c -o probe-file
 COPY probe-random.S /tmp/
@@ -41,3 +45,5 @@ COPY --from=build /target/probe-brk /probe-brk
 COPY --from=build /target/probe-random /probe-random
 COPY --from=build /target/probe-relro /probe-relro
 COPY --from=build /target/probe-file /probe-file
+COPY --from=build /target/probe-clock /probe-clock
+COPY --from=build /target/probe-poll /probe-poll
