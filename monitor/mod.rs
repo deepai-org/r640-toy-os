@@ -312,6 +312,11 @@ fn step(
             }
             if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
                 let report = channel::TEST_REPORT;
+                if nr == 9 && cpu.regs.gpr[0] as i64 == -12 {
+                    for (i, value) in ram.allocation_stats().into_iter().enumerate() {
+                        RAM[1].write(report + 328 + i * 8, &value.to_le_bytes());
+                    }
+                }
                 if let Some(index) = [9,10,56,158].iter().position(|&x| x == nr) {
                     for (i, value) in diagnostic_args.into_iter().chain([cpu.regs.gpr[0]]).enumerate() {
                         RAM[1].write(report + 200 + index*32 + i*8, &value.to_le_bytes());

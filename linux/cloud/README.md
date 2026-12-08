@@ -52,3 +52,22 @@ test nonce followed by `5.3.9(1)-release 57`. Dropbear and Bash each have
 a private EPT and syscall mailbox. This interface supports shell scripts
 and line-oriented commands. PTY allocation and SSH exec channels are
 currently unsupported.
+
+### Redis
+
+Build with `LINUX_EXECUTABLE=redis-server` and set `LINUX_BIND` to the
+guest's LAN address. The startup arguments select port 8080, an 8 MiB Redis
+data limit, and in-memory operation with snapshots and AOF disabled.
+
+    python3 linux/cloud/check-server.py redis "$R640"
+
+On DV768M2, Redis 6.2.5 started its three background workers in a 64 MiB
+guest. A LAN client received PONG, stored a key, and read its exact value
+back on the same connection. The packaged jemalloc logged that its optional
+allocator background thread could not start because the static binary could
+not resolve pthread_create with RTLD_NEXT. The Redis workers ran independently.
+
+The allocator reserves private anonymous pages and commits portions with
+MAP_FIXED. The monitor accepts replacements only inside an existing private
+anonymous mapping, checks the entire range before changing it, and zeros
+the replacement pages.

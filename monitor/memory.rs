@@ -17,8 +17,10 @@ pub const TSS: usize = 0x5000;
 const HIGH_BASE: usize = 4 << 20;
 const LIBRARY_BYTES: usize = include_bytes!(env!("PYTHON_ZIP")).len();
 pub const NODE: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node");
-pub const LINUX_END: usize = if NODE || matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server") {
+pub const LINUX_END: usize = if NODE {
     128 << 20
+} else if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server") {
+    64 << 20
 } else if LIBRARY_BYTES == 0 {
     32 << 20
 } else {
@@ -246,6 +248,22 @@ impl Ram {
         self.word(0x6000 + page / PAGE * 8, pte);
         self.1[page / PAGE].store(ANONYMOUS | prot, Relaxed);
     }
+    pub fn allocation_stats(&self) -> [usize; 4] {
+        let floor = self.5.load(Relaxed).next_multiple_of(PAGE);
+        let mut free = 0;
+        let mut run = 0;
+        let mut largest = 0;
+        for page in (floor..self.limit()).step_by(PAGE) {
+            if self.1[page / PAGE].load(Relaxed) == 0 {
+                free += PAGE;
+                run += PAGE;
+                largest = largest.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        [self.4.load(Relaxed), floor, free, largest]
+    }
     pub fn map_anonymous(&self, len: usize, prot: u8) -> Result<usize, i32> {
         let floor = self.5.load(Relaxed).next_multiple_of(PAGE);
         let size = len
@@ -318,6 +336,17 @@ impl Ram {
         Ok(())
     }
     pub fn change_anonymous(&self, addr: usize, len: usize, prot: Option<u8>) -> Result<(), i32> {
+        self.update_anonymous(addr, len, prot, false)
+    }
+    // MAP_FIXED can replace only data pages already reserved by this process.
+    pub fn replace_anonymous(&self, addr: usize, len: usize, prot: u8) -> Result<usize, i32> {
+        if !matches!(prot, 0 | 1 | 3) {
+            return Err(22);
+        }
+        self.update_anonymous(addr, len, Some(prot), true)?;
+        Ok(addr)
+    }
+    fn update_anonymous(&self, addr: usize, len: usize, prot: Option<u8>, zero: bool) -> Result<(), i32> {
         if addr % PAGE != 0 || len == 0 {
             return Err(22);
         }
@@ -334,6 +363,11 @@ impl Ram {
             .all(|p| self.1[p / PAGE].load(Relaxed) & ANONYMOUS != 0)
         {
             return Err(12);
+        }
+        if zero {
+            for byte in self.bytes(addr, end - addr).ok_or(12)? {
+                byte.store(0, Relaxed);
+            }
         }
         for page in pages {
             self.anon_protection(page, prot.unwrap_or(0));

@@ -28,6 +28,9 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
     except socket.timeout:
         pass
     if args.mappings:
+        client.send(b"linux-allocation".ljust(32, b"\0"))
+        base, heap, free, largest = struct.unpack("<4Q", client.recv(33))
+        print(f"at mmap ENOMEM: initial brk={base:#x} current brk={heap:#x} free={free:#x} largest run={largest:#x}")
         client.send(b"linux-mappings".ljust(128, b"\0"))
         records = struct.iter_unpack("<QQQq", client.recv(129))
         for name, (a, b, c, result) in zip(("mmap", "mprotect", "clone", "arch_prctl"), records):

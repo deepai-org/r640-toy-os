@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+const MAP_FIXED: u64 = 0x10;
 use super::{
     channel::Received,
     memory::{socket_endpoint, Ram},
@@ -297,11 +298,16 @@ impl Process {
                 return Some(true);
             }
             9 if !matches!(c, 0 | 1 | 3)
-                || gpr[9] & !0x24000 != 0x22
+                || gpr[9] & !(0x24000 | MAP_FIXED) != 0x22
                 || gpr[7] as i32 != -1
                 || gpr[8] != 0 =>
             {
                 Some(22)
+            }
+            9 if gpr[9] & MAP_FIXED != 0 => {
+                gpr[0] = ram.replace_anonymous(a as usize, b as usize, c as u8)
+                    .map_or_else(|e| (-i64::from(e)) as u64, |p| p as u64);
+                return Some(true);
             }
             9 => match ram.map_anonymous(b as usize, c as u8) {
                 Ok(ptr) => {

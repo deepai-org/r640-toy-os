@@ -226,10 +226,18 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert!(!RAM[i].code_fault(mapping + PAGE, 4));
             }
             RAM[i].write(mapping + PAGE, &[99]);
+            assert_eq!(RAM[i].replace_anonymous(mapping + PAGE, 2 * PAGE, 3), Err(12));
+            assert_eq!(RAM[i].replace_anonymous(floor, PAGE, 3), Err(12));
+            assert_eq!(RAM[i].replace_anonymous(mapping, PAGE, 7), Err(22));
             assert_eq!(RAM[i].discard(mapping + PAGE, 2 * PAGE), Err(12));
             let mut value = [0];
             RAM[i].read(mapping + PAGE, &mut value);
             assert_eq!(value, [99]);
+            assert_eq!(RAM[i].replace_anonymous(mapping, 2 * PAGE, 1), Ok(mapping));
+            assert!(!RAM[i].user_range(mapping, 1, true));
+            RAM[i].read(mapping + PAGE, &mut value);
+            assert_eq!(value, [0]);
+            RAM[i].write(mapping + PAGE, &[99]);
             assert_eq!(RAM[i].discard(mapping, PAGE * 2), Ok(()));
             RAM[i].read(mapping + PAGE, &mut value);
             assert_eq!(value, [0]);
