@@ -1,10 +1,7 @@
 use super::fields::*;
 use crate::cpu::{cr4, msr, write_msr};
 // Intel SDM vol. 3, VMCS field encodings and VM-entry checks. Single physical CPU.
-use super::{
-    channel::Role,
-    memory::{Table, ENTRY, GDT, STACK_TOP, TSS},
-};
+use super::memory::{Table, ENTRY, GDT, STACK_TOP, TSS};
 use core::arch::{asm, global_asm};
 global_asm!(include_str!("switch.S"), options(att_syntax));
 extern "win64" {
@@ -110,6 +107,29 @@ impl Hardware {
         if ept & ((1 << 6) | (1 << 14)) != (1 << 6) | (1 << 14) {
             return None;
         }
+        let features = core::arch::x86_64::__cpuid_count(7, 0).edx;
+        const IBRS_IBPB: u32 = 1 << 26;
+        const STIBP: u32 = 1 << 27;
+        const FLUSH_L1D: u32 = 1 << 28;
+        const MD_CLEAR: u32 = 1 << 10;
+        let required = IBRS_IBPB
+            | STIBP
+            | if crate::smp::enabled() {
+                0
+            } else {
+                FLUSH_L1D | MD_CLEAR
+            };
+        if features & required != required || msr(0x1b) & (1 << 11) == 0 {
+            return None;
+        }
+        // All domains use the same restrictive speculation policy. The guests
+        // cannot write MSRs. Preserve additional restrictions set by firmware.
+        write_msr(0x48, msr(0x48) | 3);
+        // This polling monitor has no maskable interrupt consumers. CR8 masks
+        // ordinary local-APIC fixed vectors before they can cause VM exits.
+        unsafe {
+            asm!("mov cr8, {}", in(reg) 15u64, options(nostack));
+        }
         let (a, b) = (fixed(cr0(), 0x486), fixed(cr4() | 1 << 13, 0x488));
         unsafe {
             asm!("mov cr0, {}","mov cr4, {}",in(reg)a,in(reg)b,options(nostack));
@@ -174,7 +194,7 @@ impl Cpu {
         }
         (b == 0).then_some(())
     }
-    pub fn init(&mut self, hw: &Hardware, ept: u64, role: Role) -> Option<()> {
+    pub fn init(&mut self, hw: &Hardware, ept: u64) -> Option<()> {
         self.alive = true;
         self.regs.fx[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
         self.regs.fx[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
@@ -200,24 +220,38 @@ impl Cpu {
         const MOV_DR: u32 = 1 << 23;
         const IO: u32 = 1 << 24;
         const SECONDARY: u32 = 1 << 31;
-        let clock = if role == Role::Nic { 0 } else { RDTSC };
+
         write(
             CPU_CONTROLS,
             control(
                 0x48e,
-                HLT | RDPMC | clock | CR3 | CR8 | MOV_DR | IO | SECONDARY,
+                HLT | RDPMC | RDTSC | CR3 | CR8 | MOV_DR | IO | SECONDARY,
             )?,
         )?;
         write(SECONDARY_CONTROLS, control(0x48b, (1 << 1) | (1 << 6))?)?; // EPT and WBINVD exiting
         write(
             EXIT_CONTROLS,
-            control(0x48f, (1 << 9) | (1 << 20) | (1 << 21))?,
+            control(
+                0x48f,
+                (1 << 9) | (1 << 12) | (1 << 15) | (1 << 19) | (1 << 20) | (1 << 21),
+            )?,
         )?;
-        write(ENTRY_CONTROLS, control(0x490, (1 << 9) | (1 << 15))?)?;
+        write(
+            ENTRY_CONTROLS,
+            control(
+                0x490,
+                (1 << 2) | (1 << 9) | (1 << 13) | (1 << 14) | (1 << 15),
+            )?,
+        )?;
         for (field, val) in [
             (EXCEPTION_BITMAP, u32::MAX as u64),
             (EPT_POINTER, ept),
             (GUEST_VMCS_LINK, u64::MAX),
+            (GUEST_DEBUGCTL, 0),
+            (GUEST_PERF_GLOBAL_CTRL, 0),
+            (GUEST_PAT, 0x0007_0406_0007_0406), // architectural reset PAT
+            (HOST_PAT, msr(0x277)),
+            (HOST_PERF_GLOBAL_CTRL, 0), // monitor uses no performance counters
             (GUEST_EFER, hw.efer & !1),
             (HOST_EFER, hw.efer),
             (CR0_MASK, u64::MAX),
@@ -283,6 +317,10 @@ impl Cpu {
         // SWAPGS accesses an MSR outside the VMCS. No guest inherits another
         // domain's alternate GS base. The monitor itself never uses SWAPGS.
         write_msr(0xc0000102, 0);
+        if !crate::smp::enabled() {
+            write_msr(0x49, 1); // IA32_PRED_CMD.IBPB
+            write_msr(0x10b, 1); // IA32_FLUSH_CMD.L1D_FLUSH also clears MDS buffers
+        }
         if unsafe { run_vcpu(&mut self.regs, u32::from(self.launched)) } != 0 {
             return None;
         }
@@ -291,4 +329,11 @@ impl Cpu {
         self.launched = true;
         Some((read(EXIT_REASON)?, ring3))
     }
+}
+
+pub fn advance() -> Option<()> {
+    write(
+        GUEST_RIP,
+        read(GUEST_RIP)?.checked_add(read(EXIT_INSTRUCTION_LENGTH)?)?,
+    )
 }

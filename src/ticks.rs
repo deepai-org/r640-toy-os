@@ -1,5 +1,4 @@
-// RDTSC is available on the supported x86-64 CPUs. The monitor permits it
-// in the NIC guest, and the monitor itself runs at CPL0.
+// Only the monitor reads the hardware time-stamp counter.
 pub fn read() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }

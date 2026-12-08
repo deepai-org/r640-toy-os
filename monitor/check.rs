@@ -7,7 +7,7 @@ mod memory;
 mod pcie;
 #[allow(dead_code)]
 mod vtd;
-use memory::{Ept, Ram, DMA, ENTRY, MMIO, PAGE, STACK_TOP};
+use memory::{Ept, Ram, DMA, ENTRY, PAGE, STACK_TOP};
 
 #[test]
 fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
@@ -26,14 +26,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
     .enumerate()
     {
         let mut ept = Ept::new();
-        let bars = [
-            (0x90000000, 128 * 1024),
-            (0, 0),
-            (0x91000000, 256 * 1024),
-            (0, 0),
-        ];
-        let bar = (role == channel::Role::Nic).then_some(&bars);
-        let dma = ept.init(&RAM[i], role, images[i], bar).unwrap();
+        let dma = ept.init(&RAM[i], role, images[i]).unwrap();
         for (dir, perms) in
             channel::Direction::ALL
                 .into_iter()
@@ -52,12 +45,9 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         for addr in (0..STACK_TOP).step_by(PAGE) {
             assert_eq!(entry(0x6000 + addr / PAGE * 8) & 4 != 0, addr >= ENTRY);
         }
-        assert_eq!(entry(0x2010) & 5, if i == 2 { 5 } else { 0 });
-        for (f, &(_, size)) in bars.iter().enumerate() {
-            assert_eq!(
-                entry(0x7000 + 8 * f) & 0x85,
-                if i == 2 && size != 0 { 0x85 } else { 0 }
-            );
+        assert_eq!(entry(0x2010), 0);
+        for index in 1..512 {
+            assert!(!ept.root_pointer_present(index));
         }
         assert_eq!(
             ept.permissions(channel::TEST_REPORT),
@@ -68,15 +58,6 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         assert_eq!(ept.permissions(0), 0);
         for addr in (0..STACK_TOP).step_by(PAGE) {
             assert_ne!(ept.permissions(addr) & 6, 6, "writable executable page");
-        }
-        assert_eq!(ept.permissions(MMIO), if i == 2 { 3 } else { 0 });
-        for (f, &(_, size)) in bars.iter().enumerate() {
-            for off in (0..STACK_TOP).step_by(PAGE) {
-                assert_eq!(
-                    ept.permissions(MMIO + f * STACK_TOP + off),
-                    if i == 2 && off < size { 3 } else { 0 }
-                );
-            }
         }
         assert_eq!(ept.permissions(DMA), if i == 2 { 3 } else { 0 });
         assert_eq!(ept.permissions(DMA + dma), 0);
@@ -118,4 +99,38 @@ fn concurrent_mailbox_preserves_sequence_and_payload() {
             assert_eq!(buf.as_slice(), seq.to_le_bytes().repeat(3));
         }
     });
+}
+
+#[allow(dead_code)]
+mod nic_abi;
+#[test]
+fn nic_calls_only_select_existing_queue_tails() {
+    use nic_abi::*;
+    for i in 0..16 {
+        assert_eq!(decode_tail(1 + i), Some((Queue::Rx, i)));
+        assert_eq!(decode_tail(17 + i), Some((Queue::Tx, i)));
+    }
+    for invalid in [0, 33, 255, 65536, u32::MAX] {
+        assert_eq!(decode_tail(invalid), None);
+    }
+}
+
+mod interrupt;
+#[test]
+fn host_interrupts_are_distinguished_from_guest_faults() {
+    use interrupt::{decode, Interrupt};
+    assert_eq!(decode(0, 0x8000_0202), Some(Interrupt::Nmi));
+    assert_eq!(decode(1, 0x8000_00f1), Some(Interrupt::External(0xf1)));
+    for (reason, info) in [
+        (0, 0x202),
+        (0, 0x8000_0302),
+        (0, 0x8000_0306),
+        (0, 0x8000_0b0e),
+        (0, 0x8000_0203),
+        (1, 0x8000_0202),
+        (0, 0x8000_00f1),
+        (0x8000_0000, 0x8000_0202),
+    ] {
+        assert_eq!(decode(reason, info), None);
+    }
 }

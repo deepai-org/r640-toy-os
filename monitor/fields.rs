@@ -54,3 +54,11 @@ pub const GUEST_CS_SELECTOR: u64 = 0x802;
 
 pub const EXIT_QUALIFICATION: u64 = 0x6400;
 pub const GUEST_PHYSICAL_ADDRESS: u64 = 0x2400;
+
+pub const GUEST_DEBUGCTL: u64 = 0x2802;
+pub const GUEST_PAT: u64 = 0x2804;
+pub const GUEST_PERF_GLOBAL_CTRL: u64 = 0x2808;
+pub const HOST_PAT: u64 = 0x2c00;
+pub const HOST_PERF_GLOBAL_CTRL: u64 = 0x2c04;
+pub const EXIT_INTERRUPTION_INFO: u64 = 0x4404;
+pub const EXIT_INSTRUCTION_LENGTH: u64 = 0x440c;

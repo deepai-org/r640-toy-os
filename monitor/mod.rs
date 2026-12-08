@@ -2,7 +2,10 @@ mod acpi;
 #[allow(dead_code)] // The monitor uses the page layout; guests use the accessors.
 mod channel;
 mod fields;
+mod interrupt;
 mod memory;
+mod nic;
+mod nic_abi;
 mod pcie;
 pub mod platform;
 mod vmx;
@@ -52,8 +55,7 @@ impl Monitor {
         let hw = vmx::Hardware::enable(&mut self.vmxon, &mut self.tss, &crate::cpu::GDT)?;
         let mut dma_size = 0;
         for (i, role) in ROLES.into_iter().enumerate() {
-            let bar = (role == Role::Nic).then_some(&bars);
-            let size = self.epts[i].init(&RAM[i], role, IMAGES[i], bar)?;
+            let size = self.epts[i].init(&RAM[i], role, IMAGES[i])?;
             if role == Role::Nic {
                 dma_size = size;
             }
@@ -62,13 +64,12 @@ impl Monitor {
                 core::sync::atomic::Ordering::Release,
             );
             if !crate::smp::enabled() || role == Role::Nic {
-                self.cpus[i].init(&hw, self.epts[i].pointer(), role)?;
+                self.cpus[i].init(&hw, self.epts[i].pointer())?;
             }
         }
         self.domain.install(
             platform::DRHD.load(Relaxed),
             platform::NIC.load(Relaxed) as u16,
-            platform::FUNCTIONS.load(Relaxed),
             &RAM[2],
             dma_size,
         )?;
@@ -77,6 +78,7 @@ impl Monitor {
             crate::smp::launch(2)?;
         }
         platform::command(true);
+        let mut device = nic::Device::open(bars[0].0, bars[0].1)?;
         loop {
             for (i, role) in ROLES.into_iter().enumerate() {
                 if crate::smp::enabled() && role != Role::Nic {
@@ -86,17 +88,38 @@ impl Monitor {
                 if !cpu.alive {
                     continue;
                 }
-                step(cpu, role)?;
+                step(cpu, role, Some(&mut device))?;
             }
         }
     }
 }
 
-fn step(cpu: &mut vmx::Cpu, role: Role) -> Option<()> {
+fn step(cpu: &mut vmx::Cpu, role: Role, device: Option<&mut nic::Device>) -> Option<()> {
     let (reason, ring3) = cpu.run()?;
+    const CPUID_EXIT: u64 = 10;
+    if ring3 && reason == CPUID_EXIT && role == Role::Nic && cpu.regs.gpr[0] as u32 == nic_abi::LEAF
+    {
+        if let Some(result) = device.and_then(|d| d.call(cpu.regs.gpr[2] as u32)) {
+            cpu.regs.gpr[0] = u64::from(result as u32);
+            cpu.regs.gpr[1] = 0;
+            cpu.regs.gpr[2] = 0;
+            cpu.regs.gpr[3] = result >> 32;
+            return vmx::advance();
+        }
+    }
+    if ring3 && matches!(reason, interrupt::EXCEPTION_OR_NMI | interrupt::EXTERNAL) {
+        match interrupt::decode(reason, vmx::read(fields::EXIT_INTERRUPTION_INFO)?) {
+            Some(interrupt::Interrupt::Nmi) => return Some(()),
+            Some(interrupt::Interrupt::External(vector))
+                if crate::smp::finish_interrupt(vector).is_some() =>
+            {
+                return Some(())
+            }
+            _ => {}
+        }
+    }
     if reason != 52 || !ring3 {
-        // Only a timer exit from ring 3 may resume. A guest privilege
-        // invariant failure retires this guest even in the shared-core scheduler.
+        // A privilege failure or unsupported exit retires only this guest.
         if option_env!("APP_FAULT_TEST") == Some("1") && role == Role::App && ring3 && reason == 48
         {
             let access = vmx::read(fields::EXIT_QUALIFICATION)?;
@@ -122,15 +145,11 @@ pub fn ap(index: usize) -> ! {
     let mut cpu = vmx::Cpu::new();
     if let Some(hw) = vmx::Hardware::enable(&mut vmxon, &mut tss, &gdt) {
         if cpu
-            .init(
-                &hw,
-                EPTS[i].load(core::sync::atomic::Ordering::Acquire),
-                ROLES[i],
-            )
+            .init(&hw, EPTS[i].load(core::sync::atomic::Ordering::Acquire))
             .is_some()
         {
             crate::smp::ready(index);
-            while cpu.alive && step(&mut cpu, ROLES[i]).is_some() {}
+            while cpu.alive && step(&mut cpu, ROLES[i], None).is_some() {}
         }
     }
     crate::cpu::halt(&(&vmxon, &tss, &cpu, &gdt))

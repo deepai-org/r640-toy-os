@@ -114,7 +114,7 @@ pub fn command(enable: bool) {
         let old = pci(bdf, COMMAND) as u16;
         set_command(
             bdf,
-            if enable {
+            if enable && function == 0 {
                 (old | INTX_DISABLE | MEMORY_SPACE | BUS_MASTER) & !IO_SPACE
             } else {
                 (old | INTX_DISABLE) & !(IO_SPACE | MEMORY_SPACE | BUS_MASTER)
@@ -152,9 +152,8 @@ pub fn apertures() -> Option<[(u64, usize); 4]> {
         write_config(bdf, 0x10, lo);
         let size = mask.wrapping_neg() as usize;
         let base = u64::from(lo & !15);
-        if !size.is_power_of_two()
-            || !(4096..=2 * 1024 * 1024).contains(&size)
-            || base == 0
+        if size != 1 << 20
+            || !(0x8000_0000..0x1_0000_0000).contains(&base)
             || base % size as u64 != 0
         {
             return None;

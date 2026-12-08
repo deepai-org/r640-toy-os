@@ -193,3 +193,37 @@ extern "win64" fn ap_entry(index: usize) -> ! {
 pub fn ready(index: usize) {
     ARRIVED.store(index as u32, Release);
 }
+
+// VM exit has acknowledged this vector. An APIC spurious vector has no
+// in-service bit and takes no EOI. Only dismiss the highest in-service vector.
+pub fn finish_interrupt(vector: u8) -> Option<()> {
+    let apic = crate::cpu::msr(0x1b);
+    let x2 = apic & (1 << 10) != 0;
+    let base = (apic & 0x000f_ffff_ffff_f000) as usize;
+    if apic & (1 << 11) == 0 || (!x2 && base != 0xfee00000) {
+        return None;
+    }
+    let read = |offset: usize| {
+        if x2 {
+            crate::cpu::msr(0x800 + (offset / 16) as u32) as u32
+        } else {
+            unsafe { ((base + offset) as *const u32).read_volatile() }
+        }
+    };
+    for group in (0..8).rev() {
+        let bits = read(0x100 + group * 16);
+        if bits == 0 {
+            continue;
+        }
+        if 32 * group + 31 - bits.leading_zeros() as usize != usize::from(vector) {
+            return (vector == read(0xf0) as u8).then_some(());
+        }
+        if x2 {
+            crate::cpu::write_msr(0x80b, 0);
+        } else {
+            unsafe { ((base + 0xb0) as *mut u32).write_volatile(0) }
+        }
+        return Some(());
+    }
+    (vector == read(0xf0) as u8).then_some(())
+}

@@ -22,11 +22,11 @@ SECTIONS {
            SIZEOF(.ipc) == 0x4000, "IPC page layout mismatch")
     .report 0x164000 (NOLOAD) : { KEEP(*(.ipc.report)) } :NONE
     . = 0x180000;
-    .dma (NOLOAD) : { *(.dma.rings)
+    .dma (NOLOAD) : { *(.dma.rx_ring) rx_ring_end = .; *(.dma.tx_ring) tx_ring_end = .;
         . = ALIGN(4096); rx_start = .; *(.dma.rx)
         tx_start = .; *(.dma.tx)
         . = ALIGN(4096); } :dma
-    ASSERT(SIZEOF(.dma) == 0 || (rx_start == 0x181000 && tx_start == 0x189000 && . == 0x191000), "unexpected I350 DMA layout")
+    ASSERT(SIZEOF(.dma) == 0 || (rx_ring_end == 0x180100 && tx_ring_end == 0x180200 && rx_start == 0x181000 && tx_start == 0x189000 && . == 0x191000), "unexpected I350 DMA layout")
     ASSERT(. <= 0x1c0000, "DMA pool overlaps guest stack")
     /DISCARD/ : { *(.eh_frame*) *(.comment*) *(.note*) }
 }

@@ -16,7 +16,7 @@ active VMCS. Unsupported placement fails during startup.
 |---|---|---|
 | Application | Decide how to answer UDP port 6400 | Receives an opaque request ID, payload length, and four-byte prefix. Returns the ID and four replacement bytes. |
 | Kernel | Ethernet, ARP, IPv4, ICMP, and UDP | Exchanges Ethernet frames with the driver and application messages with the app. Keeps addresses and the payload suffix private. |
-| NIC driver | Reset and poll the I350, manage DMA descriptors and packet buffers | Owns the I350 controller, including shared resets. Has read/write access to each present function’s BAR0 and one kernel endpoint. |
+| NIC driver | Poll the I350 rings and manage packet buffers | Exclusive use of function zero’s RX/TX queues and one kernel endpoint. The monitor performs register writes. |
 
 Each peer pair has two 4 KiB shared-memory pages, one written by each guest.
 The NIC and kernel exchange Ethernet frames. The kernel and application exchange
@@ -45,17 +45,26 @@ supports segment zero and ECAM in its uncached 2–4 GiB window.
 
 The monitor locates the I350's DMA remapping hardware through ACPI DMAR.
 It enumerates all functions at the selected PCI device and requires them to be
-I350 functions 0–3 behind the same remapping unit. Each present function gets
-its own requester context pointing to the same driver DMA domain. The monitor
-installs those contexts and an empty interrupt-remapping table before enabling
-bus mastering on the controller. PCI configuration remains monitor-owned.
+I350 functions 0–3 behind the same remapping unit. It sizes every present
+BAR0 with decoding disabled and requires the R640 profile (aligned 1 MiB in
+the 2–4 GiB device window). Only function zero gets a requester context and
+bus mastering. The monitor installs an empty interrupt-remapping table.
 
-In the driver VM, function N's BAR0 starts at guest address
-`0x80000000 + N * 0x200000`. The monitor sizes each BAR with decoding
-disabled and maps its implemented pages read/write and non-executable.
-Absent functions and gaps are unmapped. The demo uses function zero for
-traffic. Reserve the whole adapter for this VM because a controller reset can
-affect every port. DMA reaches one descriptor page, eight receive pages and eight transmit
+No NIC register page or PCI configuration port is accessible from a guest.
+The NIC VM prepares the descriptor rings, then invokes one private CPUID
+leaf to start the two fixed queues once and read its MAC. Subsequent calls
+can only advance an RX or TX tail to one of 16 slots. The monitor chooses
+every register address, ring base, and control value. This removes the guest
+path to EEPROM, flash, option-ROM and manageability registers. A compromised
+driver can still transmit arbitrary frames or stop network service.
+
+On the test R640, SMBIOS identifies PCI 19:00.0 as Integrated NIC 1.
+iDRAC reported Dedicated selection and no failover for both current and
+configured settings. This observation applies to that machine. The monitor
+resets the adapter during startup, so reserve all four ports; installations
+using shared-port management may lose connectivity during reset.
+
+DMA reaches one descriptor page, eight receive pages and eight transmit
 pages in the driver VM. Transmit buffers are
 read-only to the device. Receive buffers are write-only on units supporting
 zero-length reads on write-only pages. The device has no mapping for guest
@@ -63,8 +72,26 @@ code, IPC pages, application/kernel RAM or monitor memory.
 
 This is experimental systems software. The firmware, CPU, monitor and NIC
 hardware are trusted. The monitor claims the NIC's remapping unit. Other devices retain their
-firmware configuration. Cache/timing side channels
-and denial of network service by the NIC's owner are outside the design.
+firmware configuration. DMA from a device on another remapping unit remains
+a platform trust assumption. Firmware, the NIC’s initial NVM contents, the
+PXE path and the loaded monitor must already be trustworthy at boot.
+
+VM entry loads a fixed guest PAT and clears DEBUGCTL and PERF_GLOBAL_CTRL.
+VM exit restores the host PAT and keeps performance counting disabled.
+Ordinary local-APIC interrupts are masked by priority in this polling OS.
+A confirmed physical NMI exit resumes the interrupted guest without advancing
+RIP. An acknowledged APIC interrupt receives EOI only for the matching
+in-service vector. Guest exceptions still retire the offending VM. The
+monitor has no platform watchdog recovery service or general host NMI handler.
+
+All guests trap RDTSC and RDPMC. The VMM requires IBRS and STIBP and applies
+them on every participating CPU. Shared-core builds also require IBPB,
+L1D_FLUSH and MD_CLEAR and issue IBPB and L1D_FLUSH before guest entry.
+The latter command also clears MDS-affected buffers on the supported Intel
+processors. Shared caches, memory bandwidth and timing through shared pages
+or the network still permit side channels. See Intel’s
+[guidance on microarchitectural buffers](https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/technical-documentation/intel-analysis-microarchitectural-data-sampling.html).
+
 
 ## Build and boot
 
@@ -81,7 +108,7 @@ system stays in RAM until reset.
 The current target is Intel x86-64 with firmware-enabled VMX outside SMX,
 EPT, the VMX preemption timer, a supported legacy-mode VT-d unit with
 interrupt remapping, and an I350 copper NIC (8086:1521, PCI segment zero,
-function zero present, each BAR0 below 4 GiB and at most 2 MiB). Firmware must hand off the selected unit
+function zero present, each BAR0 1 MiB in the 2–4 GiB device window). Firmware must hand off the selected unit
 with its translation engines inactive. The monitor refuses a firmware-reserved
 DMA region on that unit. Use unsigned PXE only where the machine's boot policy
 allows it, or sign the image with a trusted key.
@@ -113,6 +140,12 @@ address with read-only EPT permissions. The probe checks the verdict before
 and after the fault and checks that the surviving guests still answer ICMP.
 The diagnostic status byte occupies a kernel-private page mapped read-only.
 The normal build omits that mapping and the diagnostic requests.
+
+On the R640, both the dedicated-core production build and the shared-core
+diagnostic passed fresh UDP challenges over the VPN and LAN. The shared-core
+diagnostic confirmed the peer-page write denial and continued answering ICMP
+after retiring the app. Interrupt classification is covered by host tests;
+physical watchdog NMI delivery was not exercised.
 
 ## Historical IPC benchmark
 
@@ -149,7 +182,7 @@ buffers. [Per-batch results](benchmarks/r640-ipc.csv)
 - [Monitor entry and guest scheduling](monitor/mod.rs), [VMX controls](monitor/vmx.rs) and [register switch](monitor/switch.S).
 - [EPT and ELF loader](monitor/memory.rs), [firmware/PCI discovery](monitor/platform.rs) and [VT-d domain](monitor/vtd.rs).
 - [Shared-page format and message rules](monitor/channel.rs) and [guest transport](guest/link.rs).
-- [Application](guest/app.rs), [kernel service](guest/kernel.rs), [packet processing](guest/net.rs) and [I350 driver](guest/nic.rs).
+- [Application](guest/app.rs), [kernel service](guest/kernel.rs), [packet processing](guest/net.rs) and [I350 driver](guest/nic.rs) with [monitor-side register access](monitor/nic.rs).
 
 For another driver, add a separately linked guest and vCPU, its own RAM/EPT,
 a kernel-to-driver protocol with explicit sizes, and only the device mappings
@@ -159,11 +192,10 @@ in the monitor. The current device assignment is static at boot.
 
 ### Unsafe Rust audit
 
-At this revision the repository has 46 explicit Rust `unsafe` blocks by source
-location. Of these, 45 are used by the production configuration and one only
+At this revision the repository has 49 explicit Rust `unsafe` blocks by source
+location. Of these, 48 are used by the production configuration and one only
 by the privileged-instruction fault diagnostic. There are no mutable statics.
-The timestamp reader is compiled into both the monitor and the driver and is
-counted once. This inventory excludes assembly files, linker scripts and
+This inventory excludes assembly files, linker scripts and
 dependencies.
 
 | Boundary | Blocks | Operations |
@@ -172,10 +204,10 @@ dependencies.
 | Platform discovery and PCI | 7 | ECAM, PCI configuration ports, ACS control, configuration-table slice, ACPI root acquisition |
 | Firmware ACPI memory | 1 | Make a byte slice after validating the physical range against a firmware descriptor |
 | Monitor CPU support | 7 | Descriptor tables, control register, MSRs, entry and halt |
-| Secondary CPU startup | 3 | Allocate firmware pages, xAPIC MMIO, borrow startup pages and assembly bytes |
-| VMX | 10 | VMCS, VMX entry/exit, host control registers and descriptor state |
+| Secondary CPU startup and APIC | 5 | Allocate firmware pages, xAPIC MMIO, borrow startup pages and assembly bytes |
+| VMX | 11 | VMCS, VMX entry/exit, host control registers and descriptor state |
 | VT-d | 4 | Volatile 32- and 64-bit register reads and writes |
-| Guest/device support | 5 | Two NIC MMIO operations, shared timestamp reader, guest panic trap, diagnostic privileged instruction |
+| Guest/device support | 5 | Two monitor NIC MMIO operations, monitor timestamp reader, guest panic trap, diagnostic privileged instruction |
 
 IPC endpoints and their diagnostic canary are Rust atomic statics placed at
 linker-checked addresses. EPT supplies the backing pages and permissions.
