@@ -107,7 +107,7 @@ normal image to restore the application. The normal image excludes the trigger.
 
 On a fresh diagnostic boot, `python3 smoke.py SERVER_IP --ept-test` tests the
 application's read-only view of the kernel request page. The attempted write
-targets unused padding. The kernel reports a positive verdict only if the
+targets a reserved atomic canary in the request page. The kernel reports a positive verdict only if the
 monitor observed a CPL3 EPT write violation at that exact guest physical
 address with read-only EPT permissions. The probe checks the verdict before
 and after the fault and checks that the surviving guests still answer ICMP.
@@ -157,8 +157,27 @@ that role needs. A DMA-capable device needs its own requester domain with
 explicit buffer permissions. Keep PCI configuration and the remapping tables
 in the monitor. The current device assignment is static at boot.
 
-Unsafe Rust is concentrated in firmware handoff, descriptor tables, privileged
-instructions, ACPI reads, device register access, and the
-shared-page mapping boundary. The application, kernel packet parser and kernel service
-forbid unsafe Rust. The older single-kernel design remains available at
-commit `f178b18`.
+### Unsafe Rust audit
+
+At this revision the repository has 47 explicit Rust `unsafe` blocks by source
+location. Of these, 46 are used by the production configuration and one only
+by the privileged-instruction fault diagnostic. There are no mutable statics.
+The timestamp reader is compiled into both the monitor and the driver and is
+counted once. This inventory excludes assembly files, linker scripts and
+dependencies.
+
+| Boundary | Blocks | Operations |
+|---|---:|---|
+| Firmware entry and handoff | 9 | Firmware table and protocol access, boot-service calls, transition to the monitor |
+| Platform discovery and PCI | 8 | ECAM, PCI configuration ports, ACS control, configuration-table slice, ACPI root acquisition |
+| Firmware ACPI memory | 1 | Make a byte slice after validating the physical range against a firmware descriptor |
+| Monitor CPU support | 7 | Descriptor tables, control register, MSRs, entry and halt |
+| Secondary CPU startup | 3 | Allocate firmware pages, xAPIC MMIO, borrow startup pages and assembly bytes |
+| VMX | 10 | VMCS, VMX entry/exit, host control registers and descriptor state |
+| VT-d | 4 | Volatile 32- and 64-bit register reads and writes |
+| Guest/device support | 5 | Two NIC MMIO operations, shared timestamp reader, guest panic trap, diagnostic privileged instruction |
+
+IPC endpoints and their diagnostic canary are Rust atomic statics placed at
+linker-checked addresses. EPT supplies the backing pages and permissions.
+The application, kernel packet parser and kernel service forbid unsafe Rust.
+The older single-kernel design remains available at commit `f178b18`.

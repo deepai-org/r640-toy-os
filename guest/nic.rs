@@ -2,7 +2,6 @@
 // identity DMA addresses; the NIC and CPU exchange ownership at the queue tails.
 use core::mem::size_of;
 use core::{
-    arch::x86_64::_rdtsc,
     hint::spin_loop,
     ptr::{read_volatile, write_volatile},
     sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering, Ordering::Relaxed},
@@ -67,10 +66,8 @@ static RECEIVED: Buffers = Buffers([const { [const { AtomicU8::new(0) }; BUFFER]
 #[link_section = ".dma.tx"]
 static SENDING: Buffers = Buffers([const { [const { AtomicU8::new(0) }; BUFFER] }; SLOTS]);
 
-fn ticks() -> u64 {
-    // SAFETY: both supported x86-64 processors provide the time-stamp counter.
-    unsafe { _rdtsc() }
-}
+#[path = "../src/ticks.rs"]
+mod ticks;
 struct Port(*mut u32);
 impl Port {
     fn read(&self, offset: usize) -> u32 {
@@ -105,8 +102,8 @@ impl Port {
         port.write(TCTL, 0);
         port.write(CTRL, port.read(CTRL) | RESET);
         port.read(8); // flush the posted reset before waiting for auto-load
-        let start = ticks();
-        while ticks().wrapping_sub(start) < 300_000_000 {
+        let start = ticks::read();
+        while ticks::read().wrapping_sub(start) < 300_000_000 {
             spin_loop();
         }
         while port.read(CTRL) & RESET != 0 {

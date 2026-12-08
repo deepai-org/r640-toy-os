@@ -14,6 +14,13 @@ SECTIONS {
     .data : { *(.data .data.* .got .got.*) } :data
     .bss (NOLOAD) : { *(.bss .bss.* COMMON) } :data
     ASSERT(. <= 0x160000, "guest private image overlaps IPC mailboxes")
+    .ipc 0x160000 (NOLOAD) : {
+        KEEP(*(.ipc.rx)) KEEP(*(.ipc.tx)) KEEP(*(.ipc.request)) KEEP(*(.ipc.response))
+    } :NONE
+    ASSERT(RX_PAGE == 0x160000 && TX_PAGE == 0x161000 &&
+           REQUEST_PAGE == 0x162000 && RESPONSE_PAGE == 0x163000 &&
+           SIZEOF(.ipc) == 0x4000, "IPC page layout mismatch")
+    .report 0x164000 (NOLOAD) : { KEEP(*(.ipc.report)) } :NONE
     . = 0x180000;
     .dma (NOLOAD) : { *(.dma.rings)
         . = ALIGN(4096); rx_start = .; *(.dma.rx)

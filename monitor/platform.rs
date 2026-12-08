@@ -203,22 +203,29 @@ pub unsafe fn discover(system: &SystemTable, map: &[AtomicU32], stride: usize) -
     let nic = (0..8192)
         .map(|slot| slot << 3)
         .find(|bdf| pci(*bdf, 0) == 0x15218086)?;
-    let tables = unsafe {
-        core::slice::from_raw_parts(
-            system.configuration_table,
-            system.number_of_configuration_table_entries,
-        )
-    };
+    let count = system.number_of_configuration_table_entries;
+    if count == 0
+        || system.configuration_table.is_null()
+        || !system.configuration_table.is_aligned()
+        || count
+            > isize::MAX as usize
+                / core::mem::size_of::<uefi_raw::table::configuration::ConfigurationTable>()
+    {
+        return None;
+    }
+    // UEFI owns this configuration-table array until boot services exit.
+    let tables = unsafe { core::slice::from_raw_parts(system.configuration_table, count) };
     let rsdp = tables
         .iter()
         .find(|t| t.vendor_guid == uefi_raw::guid!("8868e871-e4f1-11d3-bc22-0080c73c8881"))?
         .vendor_table;
-    let dmar = unsafe { super::acpi::table(b"DMAR", rsdp as u64, map, stride) }?;
+    let root = unsafe { super::acpi::firmware(rsdp as u64, map, stride) }?;
+    let dmar = root.table(b"DMAR")?;
     if crate::smp::enabled() {
-        let madt = unsafe { super::acpi::table(b"APIC", rsdp as u64, map, stride) }?;
+        let madt = root.table(b"APIC")?;
         crate::smp::choose(madt)?;
     }
-    let mcfg = unsafe { super::acpi::table(b"MCFG", rsdp as u64, map, stride) }?;
+    let mcfg = root.table(b"MCFG")?;
     ACS.store(find_port(nic, mcfg)?, Relaxed);
     let unit = unit_for(dmar, nic)?;
     check_reserved_regions(dmar, unit)?;

@@ -35,40 +35,55 @@ impl<'a> Acpi<'a> {
         }
         Some(unsafe { core::slice::from_raw_parts(address as *const u8, len) })
     }
-    fn sdt(&self, address: u64) -> Option<&'a [u8]> {
-        let header = self.bytes(address, 36)?;
-        let len = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
-        if !(36..=1024 * 1024).contains(&len) {
-            return None;
-        }
-        let bytes = self.bytes(address, len)?;
-        (sum(bytes) == 0).then_some(bytes)
-    }
 }
 fn sum(bytes: &[u8]) -> u8 {
     bytes.iter().fold(0u8, |a, b| a.wrapping_add(*b))
 }
-/// The descriptors and root pointer must come from live UEFI. Referenced ACPI
-/// tables must remain readable and immutable while the returned slice is used.
-pub(super) unsafe fn table<'a>(
-    signature: &[u8; 4],
+
+pub(super) struct Root<'a, F> {
+    entries: &'a [u8],
+    bytes: F,
+}
+impl<'a, F: Fn(u64, usize) -> Option<&'a [u8]>> Root<'a, F> {
+    fn open(rsdp: u64, bytes: F) -> Option<Self> {
+        let root = bytes(rsdp, 36)?;
+        if &root[..8] != b"RSD PTR " || root[15] < 2 || sum(&root[..20]) != 0 || sum(root) != 0 {
+            return None;
+        }
+        let xsdt = Self::sdt(&bytes, u64::from_le_bytes(root[24..32].try_into().ok()?))?;
+        if &xsdt[..4] != b"XSDT" {
+            return None;
+        }
+        Some(Self {
+            entries: &xsdt[36..],
+            bytes,
+        })
+    }
+    fn sdt(bytes: &F, address: u64) -> Option<&'a [u8]> {
+        let header = bytes(address, 36)?;
+        let len = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
+        if !(36..=1024 * 1024).contains(&len) {
+            return None;
+        }
+        let table = bytes(address, len)?;
+        (sum(table) == 0).then_some(table)
+    }
+    pub fn table(&self, signature: &[u8; 4]) -> Option<&'a [u8]> {
+        self.entries
+            .chunks_exact(8)
+            .filter_map(|p| Self::sdt(&self.bytes, u64::from_le_bytes(p.try_into().ok()?)))
+            .find(|t| &t[..4] == signature)
+    }
+}
+/// The map and RSDP must be firmware-supplied. Firmware ACPI memory must
+/// remain identity mapped and immutable throughout the returned root's lifetime.
+pub(super) unsafe fn firmware<'a>(
     rsdp: u64,
     map: &'a [AtomicU32],
     stride: usize,
-) -> Option<&'a [u8]> {
+) -> Option<Root<'a, impl Fn(u64, usize) -> Option<&'a [u8]>>> {
     let acpi = Acpi { map, stride };
-    let root = acpi.bytes(rsdp, 36)?;
-    if &root[..8] != b"RSD PTR " || root[15] < 2 || sum(&root[..20]) != 0 || sum(root) != 0 {
-        return None;
-    }
-    let xsdt = acpi.sdt(u64::from_le_bytes(root[24..32].try_into().ok()?))?;
-    if &xsdt[..4] != b"XSDT" {
-        return None;
-    }
-    xsdt[36..]
-        .chunks_exact(8)
-        .filter_map(|p| acpi.sdt(u64::from_le_bytes(p.try_into().ok()?)))
-        .find(|t| &t[..4] == signature)
+    Root::open(rsdp, move |address, len| acpi.bytes(address, len))
 }
 #[cfg(test)]
 mod tests {
@@ -100,7 +115,6 @@ mod tests {
         struct Page([u8; 4096]);
         let mut page = Page([0; 4096]);
         let base = page.0.as_ptr() as u64;
-        let words = [9, 0, base as u32, (base >> 32) as u32, 0, 0, 1, 0, 0, 0].map(AtomicU32::new);
         let b = &mut page.0;
         b[..8].copy_from_slice(b"RSD PTR ");
         b[15] = 2;
@@ -115,12 +129,15 @@ mod tests {
         b[128..132].copy_from_slice(b"DMAR");
         b[132..136].copy_from_slice(&48u32.to_le_bytes());
         b[137] = sum(&b[128..176]).wrapping_neg();
-        // The test owns the aligned page described by this map.
-        assert_eq!(
-            unsafe { table(b"DMAR", b.as_ptr() as u64, &words, 10) }.unwrap(),
-            &b[128..176]
-        );
+        fn lookup(b: &[u8], base: u64) -> Option<&[u8]> {
+            Root::open(base, |address, len| {
+                let i = usize::try_from(address.checked_sub(base)?).ok()?;
+                b.get(i..i.checked_add(len)?)
+            })?
+            .table(b"DMAR")
+        }
+        assert_eq!(lookup(b, base).unwrap(), &b[128..176]);
         b[132..136].copy_from_slice(&4096u32.to_le_bytes());
-        assert!(unsafe { table(b"DMAR", b.as_ptr() as u64, &words, 10) }.is_none());
+        assert!(lookup(b, base).is_none());
     }
 }

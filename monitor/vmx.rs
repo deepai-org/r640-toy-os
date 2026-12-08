@@ -1,5 +1,5 @@
 use super::fields::*;
-use crate::cpu::cr4;
+use crate::cpu::{cr4, msr, write_msr};
 // Intel SDM vol. 3, VMCS field encodings and VM-entry checks. Single physical CPU.
 use super::{
     channel::Role,
@@ -28,19 +28,6 @@ impl Registers {
     }
 }
 
-pub fn msr(index: u32) -> u64 {
-    let (lo, hi): (u32, u32);
-    // SAFETY: all callers use documented MSRs after checking the CPU feature.
-    unsafe {
-        asm!("rdmsr",in("ecx")index,out("eax")lo,out("edx")hi,options(nomem,nostack));
-    }
-    (u64::from(hi) << 32) | u64::from(lo)
-}
-fn write_msr(index: u32, value: u64) {
-    unsafe {
-        asm!("wrmsr",in("ecx")index,in("eax")value as u32,in("edx")(value>>32)as u32,options(nostack));
-    }
-}
 pub fn read(field: u64) -> Option<u64> {
     let val: u64;
     let bad: u8;

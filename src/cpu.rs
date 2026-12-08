@@ -96,3 +96,17 @@ pub(crate) fn load_gdt(gdt: &[AtomicU64; 5]) {
         asm!("lgdt [{}]",in(reg)&register, options(readonly,nostack,preserves_flags));
     }
 }
+
+pub(crate) fn msr(index: u32) -> u64 {
+    let (lo, hi): (u32, u32);
+    // SAFETY: all callers use documented MSRs after checking the CPU feature.
+    unsafe {
+        asm!("rdmsr",in("ecx")index,out("eax")lo,out("edx")hi,options(nomem,nostack));
+    }
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+pub(crate) fn write_msr(index: u32, value: u64) {
+    unsafe {
+        asm!("wrmsr",in("ecx")index,in("eax")value as u32,in("edx")(value>>32)as u32,options(nostack));
+    }
+}

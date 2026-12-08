@@ -5,15 +5,37 @@ use core::arch::asm;
 mod channel;
 use channel::{Direction, Endpoint, Page, MAX_FRAME};
 
+// The linker assigns these atomic objects guest addresses; the VMM supplies
+// their backing pages according to the role's EPT. They occupy no ELF payload.
+#[link_section = ".ipc.rx"]
+#[no_mangle]
+pub static RX_PAGE: Page = Page::empty();
+#[link_section = ".ipc.tx"]
+#[no_mangle]
+pub static TX_PAGE: Page = Page::empty();
+#[link_section = ".ipc.request"]
+#[no_mangle]
+pub static REQUEST_PAGE: Page = Page::empty();
+#[link_section = ".ipc.response"]
+#[no_mangle]
+pub static RESPONSE_PAGE: Page = Page::empty();
+#[cfg(all(role = "kernel", app_fault_test))]
+#[link_section = ".ipc.report"]
+#[no_mangle]
+pub static FAULT_REPORT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
 pub struct Link {
     endpoint: Endpoint<'static>,
     scratch: [u8; MAX_FRAME],
 }
 impl Link {
     fn open(outbound: Direction) -> Self {
-        // These fixed addresses map initialized, page-aligned atomic mailboxes
-        // for this role. EPT grants write permission only to our outbound page.
-        let page = |direction: Direction| unsafe { &*(direction.address() as *const Page) };
+        let page = |direction| match direction {
+            Direction::Rx => &RX_PAGE,
+            Direction::Tx => &TX_PAGE,
+            Direction::Request => &REQUEST_PAGE,
+            Direction::Response => &RESPONSE_PAGE,
+        };
         Self {
             endpoint: Endpoint {
                 outbound,
@@ -46,17 +68,13 @@ impl Link {
 }
 #[cfg(all(role = "app", app_fault_test))]
 pub fn check_readonly_page() {
-    // The test writes only unused page padding. If EPT allows it, the app
-    // stays alive and the kernel never receives a monitor-confirmed verdict.
-    unsafe {
-        asm!("mov byte ptr [{}], 0",in(reg) channel::TEST_WRITE, options(nostack,preserves_flags));
-    }
+    REQUEST_PAGE
+        .canary
+        .store(0, core::sync::atomic::Ordering::Release);
 }
 #[cfg(all(role = "kernel", app_fault_test))]
 pub fn confirmed_ept_fault() -> bool {
-    use core::sync::atomic::{AtomicU8, Ordering};
-    // A kernel-private, read-only EPT page, set by the monitor on this fault.
-    unsafe { (&*(channel::TEST_REPORT as *const AtomicU8)).load(Ordering::Acquire) == 1 }
+    FAULT_REPORT.load(core::sync::atomic::Ordering::Acquire) == 1
 }
 #[cfg(all(role = "app", app_fault_test))]
 pub fn exercise_app_fault() -> ! {

@@ -6,8 +6,8 @@ use core::sync::atomic::{
 };
 
 pub const BASE: usize = 0x160000;
-// Diagnostic builds use the last byte of the request page as a harmless canary.
-pub const TEST_WRITE: usize = Direction::Request.address() + 4095;
+// Diagnostic builds use a reserved byte of the request page as a harmless canary.
+pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const TEST_REPORT: usize = BASE + 4 * 4096;
 pub const MAX_FRAME: usize = 2054;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,6 +58,7 @@ pub struct Page {
     acknowledged: AtomicU32,
     length: AtomicU32,
     payload: [AtomicU8; MAX_FRAME],
+    pub canary: AtomicU8,
 }
 const _: () = assert!(core::mem::size_of::<Page>() == 4096);
 impl Page {
@@ -67,6 +68,7 @@ impl Page {
             acknowledged: AtomicU32::new(0),
             length: AtomicU32::new(0),
             payload: [const { AtomicU8::new(0) }; MAX_FRAME],
+            canary: AtomicU8::new(0),
         }
     }
 }

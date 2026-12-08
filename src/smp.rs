@@ -1,8 +1,5 @@
 // Start two enabled physical cores after firmware exit; the application may use the other socket.
-use core::arch::{
-    asm, global_asm,
-    x86_64::{__cpuid_count, _rdtsc},
-};
+use core::arch::{global_asm, x86_64::__cpuid_count};
 use core::sync::atomic::{
     AtomicU32, AtomicU64, AtomicU8,
     Ordering::{Acquire, Relaxed, Release},
@@ -82,22 +79,13 @@ pub fn reserve(boot: &BootServices) -> Option<()> {
     LOW.store(addr, Relaxed);
     Some(())
 }
-fn msr(reg: u32) -> u64 {
-    let (lo, hi): (u32, u32);
-    unsafe {
-        asm!("rdmsr",in("ecx")reg,out("eax")lo,out("edx")hi,options(nostack));
-    }
-    (u64::from(hi) << 32) | u64::from(lo)
-}
 fn ipi(id: u32, command: u32) -> Option<()> {
-    let apic = msr(0x1b);
+    let apic = crate::cpu::msr(0x1b);
     if apic & (1 << 11) == 0 {
         return None;
     }
     if apic & (1 << 10) != 0 {
-        unsafe {
-            asm!("wrmsr",in("ecx")0x830u32,in("eax")command,in("edx")id,options(nostack));
-        }
+        crate::cpu::write_msr(0x830, (u64::from(id) << 32) | u64::from(command));
     } else {
         if id > 255 || apic & 0xffff_f000 != 0xfee00000 {
             return None;
@@ -118,8 +106,8 @@ fn ipi(id: u32, command: u32) -> Option<()> {
     Some(())
 }
 fn delay(ticks: u64) {
-    let start = unsafe { _rdtsc() };
-    while unsafe { _rdtsc() }.wrapping_sub(start) < ticks {
+    let start = crate::ticks::read();
+    while crate::ticks::read().wrapping_sub(start) < ticks {
         core::hint::spin_loop();
     }
 }
@@ -134,21 +122,29 @@ pub fn launch(index: usize) -> Option<()> {
     }
     // EFI allocated these pages. Launch one AP at a time; the previous AP
     // acknowledges only after switching to permanent page tables and stack.
-    unsafe {
-        p.write_bytes(0, 4 * 4096);
-        core::ptr::copy_nonoverlapping(start, p, len);
-        let put = |offset: usize, value: u64| p.add(offset).cast::<u64>().write_unaligned(value);
-        put(0x100, 23 | (((base + 0x130) as u64) << 16));
-        put(0x108, (base + 0x80) as u64 | (8u64 << 32));
-        put(0x110, crate::TABLES.root.as_ptr() as u64);
-        let stack = &STACKS[index - 1].0;
-        put(0x118, stack.as_ptr().add(stack.len()) as u64);
-        put(0x120, index as u64);
-        put(0x128, ap_entry as *const () as u64);
-        put(4096, (base + 8192) as u64 | 3);
-        put(8192, (base + 12288) as u64 | 3);
-        put(12288, 0x83);
-    }
+    // Firmware allocation and linked assembly are the two external memory
+    // ranges. All offsets and writes below are checked by Rust.
+    let (pages, code) = unsafe {
+        (
+            &mut *p.cast::<[core::mem::MaybeUninit<u8>; 4 * 4096]>(),
+            core::slice::from_raw_parts(start, len),
+        )
+    };
+    pages.fill(core::mem::MaybeUninit::new(0));
+    pages[..code.len()].write_copy_of_slice(code);
+    let mut put = |offset: usize, value: u64| {
+        pages[offset..offset + 8].write_copy_of_slice(&value.to_le_bytes());
+    };
+    put(0x100, 23 | (((base + 0x130) as u64) << 16));
+    put(0x108, (base + 0x80) as u64 | (8u64 << 32));
+    put(0x110, crate::TABLES.root.as_ptr() as u64);
+    let stack = &STACKS[index - 1].0;
+    put(0x118, stack.as_ptr().wrapping_add(stack.len()) as u64);
+    put(0x120, index as u64);
+    put(0x128, ap_entry as *const () as u64);
+    put(4096, (base + 8192) as u64 | 3);
+    put(8192, (base + 12288) as u64 | 3);
+    put(12288, 0x83);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     ipi(id, 0xc500)?;
     delay(30_000_000);

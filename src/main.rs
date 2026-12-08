@@ -6,6 +6,7 @@ mod cpu;
 #[path = "../monitor/mod.rs"]
 mod monitor;
 mod smp;
+mod ticks;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 

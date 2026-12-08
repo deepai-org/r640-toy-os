@@ -1,3 +1,4 @@
+#[allow(dead_code)] // The host tests supply safe byte slices in place of firmware.
 mod acpi;
 #[allow(dead_code)]
 mod channel;
