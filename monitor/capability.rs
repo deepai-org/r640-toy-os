@@ -42,6 +42,11 @@ impl<const N: usize> Space<N> {
         Some(())
     }
 
+    pub fn free_bank(&self) -> Option<u32> {
+        let slot = self.0.iter().position(|entry| matches!(entry, Some(Right::MemoryBank(_))))?;
+        u32::try_from(slot).ok()
+    }
+
     pub fn contains(&self, right: Right) -> bool { self.0.contains(&Some(right)) }
 
     pub fn get(&self, handle: u64) -> Option<Right> {
@@ -112,6 +117,21 @@ impl Transfer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bank_discovery_follows_live_handles_in_a_sparse_namespace() {
+        let mut issuer = Space::<9>::new();
+        issuer.install(1, Right::Namespace(0)).unwrap();
+        issuer.install(5, Right::MemoryBank(1)).unwrap();
+        issuer.install(8, Right::MemoryBank(0)).unwrap();
+        let (mut first, mut second) = (None, None);
+        assert_eq!(issuer.free_bank(), Some(5));
+        BankReservation::reserve(&mut first, &mut issuer, 5).unwrap();
+        assert_eq!(issuer.free_bank(), Some(8));
+        BankReservation::reserve(&mut second, &mut issuer, 8).unwrap();
+        assert_eq!(issuer.free_bank(), None);
+        BankReservation::cancel(&mut first, &mut issuer, 5).unwrap();
+        assert_eq!(issuer.free_bank(), Some(5));
+    }
     #[test]
     fn cancelling_a_bank_discards_its_heap_budget_only_on_success() {
         use super::super::memory::HeapBudget;

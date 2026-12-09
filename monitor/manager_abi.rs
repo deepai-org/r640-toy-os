@@ -42,5 +42,6 @@ pub const fn create_operand(handle: u8, argument: u16, parked: bool) -> u32 {
 pub const SET_HEAP_PAGES: u32 = 0x4000_8900;
 
 pub const ASSIGN_MEMORY: u32 = 0x4000_8a00;
-pub const MEMORY_BASE: usize = DEVICE_SLOT + 1;
+// Return a currently available memory-bank handle in the manager namespace.
+pub const FREE_MEMORY_BANK: u32 = 0x4000_8c00;
 pub const CANCEL_MEMORY: u32 = 0x4000_8b00;

@@ -27,6 +27,18 @@ fn create_suspended(vm: u8, argument: u64, parked: bool) {
     assert_eq!(__cpuid_count(create, operand).eax, u32::MAX);
 }
 
+fn reserve_bank(vm: u32) -> u32 {
+    let bank = __cpuid_count(abi::FREE_MEMORY_BANK, 0).eax;
+    assert_ne!(bank, u32::MAX);
+    let ns = abi::NAMESPACE_BASE + vm;
+    #[cfg(linux_diagnostic)]
+    assert_eq!(__cpuid_count(abi::CREATE_VM + ns, vm).eax, u32::MAX);
+    assert_eq!(__cpuid_count(abi::ASSIGN_MEMORY + ns, bank).eax, 0);
+    #[cfg(linux_diagnostic)]
+    assert_eq!(__cpuid_count(abi::ASSIGN_MEMORY + abi::NAMESPACE_BASE + 4, bank).eax, u32::MAX);
+    bank
+}
+
 pub fn run() -> ! {
     let sql_test = crate::link::channel::SQL_RECOVERY_TEST;
     let shell = option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti");
@@ -71,25 +83,17 @@ pub fn run() -> ! {
     }
     // Assign each Linux instance a distinct bank before creating any vCPUs.
     // All banks start unowned. A successful transfer consumes the bank handle.
-    let mut bank = abi::MEMORY_BASE as u32;
     #[cfg(linux_diagnostic)]
     {
         let ns = abi::NAMESPACE_BASE + 4;
-        assert_eq!(__cpuid_count(abi::ASSIGN_MEMORY + ns, bank).eax, 0);
+        let bank = reserve_bank(4);
         assert_eq!(__cpuid_count(abi::CANCEL_MEMORY + ns, bank + 1).eax, u32::MAX);
         assert_eq!(__cpuid_count(abi::CANCEL_MEMORY + ns, bank).eax, 0);
         assert_eq!(__cpuid_count(abi::CREATE_VM + ns, 4).eax, u32::MAX);
     }
-    for (vm, needed) in [(0, sql_test), (3, shell || sql_test), (4, true)] {
-        if !needed { continue; }
-        let assign = abi::ASSIGN_MEMORY + abi::NAMESPACE_BASE + vm;
-        #[cfg(linux_diagnostic)]
-        assert_eq!(__cpuid_count(abi::CREATE_VM + abi::NAMESPACE_BASE + vm, vm).eax, u32::MAX);
-        assert_eq!(__cpuid_count(assign, bank).eax, 0);
-        #[cfg(linux_diagnostic)]
-        assert_eq!(__cpuid_count(abi::ASSIGN_MEMORY + abi::NAMESPACE_BASE + 4, bank).eax, u32::MAX);
-        bank += 1;
-    }
+    if sql_test { reserve_bank(0); }
+    if shell || sql_test { reserve_bank(3); }
+    let _main_bank = reserve_bank(4);
     // Establish auxiliary VMs and their reply channels before any service runs.
     if counts[0] != 0 {
         create_suspended(0, if sql_test { boot::SQL_RECOVERY } else { boot::MAIN }, sql_test && !reader_held);
@@ -123,7 +127,7 @@ pub fn run() -> ! {
     }
     create_suspended(4, boot::MAIN, false);
     #[cfg(linux_diagnostic)]
-    assert_eq!(__cpuid_count(abi::CANCEL_MEMORY + abi::NAMESPACE_BASE + 4, bank - 1).eax, u32::MAX);
+    assert_eq!(__cpuid_count(abi::CANCEL_MEMORY + abi::NAMESPACE_BASE + 4, _main_bank).eax, u32::MAX);
     #[cfg(linux_diagnostic)]
     assert_eq!(__cpuid_count(abi::SET_HEAP_PAGES + abi::NAMESPACE_BASE + 4, 0).eax, u32::MAX);
     grant_reply(0, 4, 0);
