@@ -382,8 +382,7 @@ impl Manager {
                     init_vcpu(hw, vm, id, pointer, QUANTA[vm].load(Relaxed), true)?;
                     self.cpu.select()?; // VMCS initialization selected the new vCPU.
                     self.authority.install(REPLY_BASE as usize + slot, Right::Reply { mailbox: slot, vcpu: id })?;
-                    ADMISSION[id].provision()?;
-                    ADMISSION[id].activate(false)?;
+                    ADMISSION[id].provision(false, false)?;
                     REMAINING[vm].fetch_add(1, core::sync::atomic::Ordering::AcqRel);
                     ACTIVE_VCPUS.store(id + 1, core::sync::atomic::Ordering::Release);
                     if DIAGNOSTIC { RAM[1].write(channel::TEST_REPORT + channel::REPORT_VCPUS + vm, &[(slot + 1) as u8]); }
@@ -497,16 +496,10 @@ impl Monitor {
             }
             for id in i..i + allocation.counts[i] {
                 init_vcpu(&hw, i, id, pointer, allocation.quanta[i], false)?;
-                ADMISSION[id].set_context_ready(id == i);
-                ADMISSION[id].provision()?;
-                if id == i {
-                    use super::allocation::Start;
-                    match allocation.start[i] {
-                        Start::Suspended => ADMISSION[id].activate(false)?,
-                        Start::Waiting => BELLS.wait(id),
-                        Start::Runnable => {}
-                    }
-                }
+                use super::allocation::Start;
+                let primary = id == i;
+                if primary && allocation.start[i] == Start::Waiting { BELLS.wait(id); }
+                ADMISSION[id].provision(!primary || allocation.start[i] != Start::Suspended, primary)?;
                 if DIAGNOSTIC { RAM[1].write(channel::TEST_REPORT + channel::REPORT_VCPUS + i, &[(id - i + 1) as u8]); }
             }
         }

@@ -43,44 +43,45 @@ impl RuntimeRequest {
 
 // A slot starts vacant. Retirement is terminal until its VMCS is explicitly
 // provisioned again. Each transition is atomic with a simultaneous retirement.
-pub struct Admission {
-    state: core::sync::atomic::AtomicU8,
-    has_context: core::sync::atomic::AtomicBool,
-}
+pub struct Admission(core::sync::atomic::AtomicU8);
 impl Admission {
+    // A live slot may independently be enabled by its manager and have a
+    // context ready to execute. Vacant and retiring slots carry neither bit.
     const VACANT: u8 = 0;
-    const RUNNABLE: u8 = 1;
-    const SUSPENDED: u8 = 2;
-    const RETIRING: u8 = 3;
+    const LIVE: u8 = 1;
+    const ENABLED: u8 = 2;
+    const READY: u8 = 4;
+    const RETIRING: u8 = 8;
+
+    pub const fn new() -> Self { Self(core::sync::atomic::AtomicU8::new(Self::VACANT)) }
+
+    pub fn provision(&self, enabled: bool, ready: bool) -> Option<()> {
+        use core::sync::atomic::Ordering::*;
+        let initial = Self::LIVE | u8::from(enabled) * Self::ENABLED | u8::from(ready) * Self::READY;
+        self.0.compare_exchange(Self::VACANT, initial, AcqRel, Acquire).ok().map(|_| ())
+    }
     pub fn request_retirement(&self) -> Option<()> {
         use core::sync::atomic::Ordering::*;
-        self.state.fetch_update(AcqRel, Acquire, |state| {
+        self.0.fetch_update(AcqRel, Acquire, |state| {
             (state != Self::VACANT).then_some(Self::RETIRING)
         }).ok().map(|_| ())
     }
-    pub fn retiring(&self) -> bool { self.state.load(core::sync::atomic::Ordering::Acquire) == Self::RETIRING }
-    pub const fn new() -> Self { Self { state: core::sync::atomic::AtomicU8::new(Self::VACANT), has_context: core::sync::atomic::AtomicBool::new(false) } }
-    pub fn provision(&self) -> Option<()> {
+    pub fn retiring(&self) -> bool {
+        self.0.load(core::sync::atomic::Ordering::Acquire) == Self::RETIRING
+    }
+    pub fn retire(&self) { self.0.store(Self::VACANT, core::sync::atomic::Ordering::Release); }
+
+    fn update_live(&self, flag: u8, set: bool) -> Option<()> {
         use core::sync::atomic::Ordering::*;
-        self.state.compare_exchange(Self::VACANT, Self::RUNNABLE, AcqRel, Acquire).ok().map(|_| ())
-    }
-    pub fn retire(&self) {
-        self.set_context_ready(false);
-        self.state.store(Self::VACANT, core::sync::atomic::Ordering::Release);
-    }
-    pub fn set_context_ready(&self, ready: bool) {
-        self.has_context.store(ready, core::sync::atomic::Ordering::Release);
-    }
-    pub fn runnable(&self) -> bool {
-        use core::sync::atomic::Ordering::Acquire;
-        self.state.load(Acquire) == Self::RUNNABLE && self.has_context.load(Acquire)
-    }
-    pub fn activate(&self, enabled: bool) -> Option<()> {
-        use core::sync::atomic::Ordering::*;
-        self.state.fetch_update(AcqRel, Acquire, |state| {
-            matches!(state, Self::RUNNABLE | Self::SUSPENDED).then_some(if enabled { Self::RUNNABLE } else { Self::SUSPENDED })
+        self.0.fetch_update(AcqRel, Acquire, |state| {
+            (state & Self::LIVE != 0).then_some(if set { state | flag } else { state & !flag })
         }).ok().map(|_| ())
     }
+    pub fn set_context_ready(&self, ready: bool) { let _ = self.update_live(Self::READY, ready); }
+    pub fn runnable(&self) -> bool {
+        self.0.load(core::sync::atomic::Ordering::Acquire) == (Self::LIVE | Self::ENABLED | Self::READY)
+    }
+    pub fn activate(&self, enabled: bool) -> Option<()> { self.update_live(Self::ENABLED, enabled) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,9 +156,28 @@ pub fn install_reply_sources<const S: usize, const M: usize>(
 mod tests {
     use super::*;
     #[test]
+    fn creation_publishes_only_the_requested_initial_state() {
+        let slot = Admission::new();
+        slot.set_context_ready(true);
+        slot.provision(false, true).unwrap();
+        assert!(!slot.runnable());
+        assert!(slot.provision(true, true).is_none());
+        assert!(!slot.runnable());
+        slot.activate(true).unwrap();
+        assert!(slot.runnable());
+        slot.request_retirement().unwrap();
+        slot.set_context_ready(true);
+        assert!(slot.retiring());
+        slot.retire();
+        slot.set_context_ready(true);
+        slot.provision(true, false).unwrap();
+        assert!(!slot.runnable());
+    }
+
+    #[test]
     fn publishing_a_context_cannot_resume_a_suspended_vcpu() {
         let slot = Admission::new();
-        slot.provision().unwrap();
+        slot.provision(true, false).unwrap();
         assert!(!slot.runnable());
         slot.activate(false).unwrap();
         slot.set_context_ready(true);
@@ -193,8 +213,7 @@ mod tests {
     fn retirement_of_a_suspended_slot_cannot_be_cancelled_by_a_resume() {
         let slot = Admission::new();
         assert!(slot.request_retirement().is_none());
-        slot.provision().unwrap();
-        slot.set_context_ready(true);
+        slot.provision(true, true).unwrap();
         slot.activate(false).unwrap();
         slot.request_retirement().unwrap();
         assert!(slot.retiring());
@@ -208,8 +227,7 @@ mod tests {
     fn suspension_cannot_activate_a_vacant_or_retired_slot() {
         let slot = Admission::new();
         assert_eq!(slot.activate(true), None);
-        slot.provision().unwrap();
-        slot.set_context_ready(true);
+        slot.provision(true, true).unwrap();
         assert!(slot.runnable());
         slot.activate(false).unwrap();
         assert!(!slot.runnable());

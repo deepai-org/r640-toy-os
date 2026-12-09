@@ -43,8 +43,7 @@ fn additional_thread_slots_become_available_in_provisioning_order() {
 fn suspension_covers_a_core_that_observed_readiness_before_the_stop() {
     let slot = allocation::Admission::new();
     let gate = rendezvous::Rendezvous::new();
-    slot.provision().unwrap();
-    slot.set_context_ready(true);
+    slot.provision(true, true).unwrap();
     let (claimed, observed) = std::sync::mpsc::channel();
     let (resume_check, recheck) = std::sync::mpsc::channel();
     std::thread::scope(|threads| {
