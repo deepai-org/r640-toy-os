@@ -29,8 +29,18 @@ pub fn can_run_with_peers(nr: u64) -> bool {
     )
 }
 
-// A single baseline x86-64 CPU. Guest state switching preserves x87 and SSE.
-pub fn cpuid(leaf: u32) -> [u32; 4] {
+// x86-64-v2 instructions use general registers or the XMM state saved by FXSAVE.
+const SSE3: u32 = 1 << 0;
+const SSSE3: u32 = 1 << 9;
+const CMPXCHG16B: u32 = 1 << 13;
+const SSE41: u32 = 1 << 19;
+const SSE42: u32 = 1 << 20;
+const POPCNT: u32 = 1 << 23;
+const V2_FEATURES: u32 = SSE3 | SSSE3 | CMPXCHG16B | SSE41 | SSE42 | POPCNT;
+const LAHF_SAHF: u32 = 1;
+
+// Only feature leaves use host bits. AVX and extended register state stay hidden.
+pub fn cpuid(leaf: u32, host_ecx: u32) -> [u32; 4] {
     match leaf {
         0 => [
             2,
@@ -41,13 +51,13 @@ pub fn cpuid(leaf: u32) -> [u32; 4] {
         1 => [
             6 << 8,
             0,
-            0,
+            host_ecx & V2_FEATURES,
             (1 << 0) | (1 << 8) | (1 << 15) | (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26),
         ],
         // Legacy Intel descriptors for 32 KiB L1d, 32 KiB L1i and 256 KiB L2.
         2 => [u32::from_le_bytes([1, 0x2c, 0x30, 0x21]), 0, 0, 0],
         0x8000_0000 => [0x8000_0001, 0, 0, 0],
-        0x8000_0001 => [0, 0, 0, (1 << 11) | (1 << 29)],
+        0x8000_0001 => [0, 0, host_ecx & LAHF_SAHF, (1 << 11) | (1 << 29)],
         _ => [0; 4],
     }
 }
@@ -864,6 +874,16 @@ impl Process {
 mod tests {
     use super::*;
     static RAM: Ram = Ram::new();
+
+    #[test]
+    fn guest_cpu_only_advertises_available_v2_instructions() {
+        assert_eq!(cpuid(1, u32::MAX)[2], 0x0098_2201);
+        assert_eq!(cpuid(1, SSE3)[2], SSE3);
+        assert_eq!(cpuid(1, 0)[2], 0);
+        assert_eq!(cpuid(0x8000_0001, u32::MAX)[2], LAHF_SAHF);
+        assert_eq!(cpuid(0x8000_0001, 0)[2], 0);
+        assert_eq!(cpuid(7, u32::MAX), [0; 4]);
+    }
 
     #[test]
     fn cloned_threads_keep_the_process_file_table() {

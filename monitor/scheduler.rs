@@ -930,7 +930,12 @@ fn step(
         if parked { return Some(()); }
     }
     if ring3 && reason == CPUID_EXIT && role.linux_abi() {
-        let [eax, ebx, ecx, edx] = super::linux_syscalls::cpuid(cpu.regs.gpr[0] as u32);
+        let leaf = cpu.regs.gpr[0] as u32;
+        let host_ecx = match leaf {
+            1 | 0x8000_0001 => core::arch::x86_64::__cpuid(leaf).ecx,
+            _ => 0,
+        };
+        let [eax, ebx, ecx, edx] = super::linux_syscalls::cpuid(leaf, host_ecx);
         cpu.regs.gpr[..4].copy_from_slice(&[eax, ebx, ecx, edx].map(u64::from));
         return vmx::advance();
     }
