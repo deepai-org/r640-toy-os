@@ -722,9 +722,9 @@ impl Ept {
         let mut interpreter = None;
         let mut interpreter_base = 0;
         let mut dma_len = 0;
-        let mut phdr_address = None;
+        let mut header_segment = None;
         let mut image_end: usize = 0;
-        let mut application_entry = 0;
+        let mut program_bias = 0;
         let mut entry = 0;
         for is_interpreter in [false, true] {
             let elf = if is_interpreter {
@@ -809,7 +809,7 @@ impl Ept {
                     }
                     let headers_end = ph.checked_add(usize::from(u16_at(elf, 56)?) * 56)?;
                     if file <= ph && headers_end <= file.checked_add(size)? {
-                        if !is_interpreter { phdr_address = Some(addr + (ph - file)); }
+                        if !is_interpreter { header_segment = Some((addr, file)); }
                     }
                 } else if page != addr {
                     return None;
@@ -819,7 +819,7 @@ impl Ept {
             }
             if !executable_entry { return None; }
             entry = image_entry;
-            if !is_interpreter { application_entry = entry; }
+            if !is_interpreter { program_bias = bias; }
         }
         if role.linux_abi() {
             if ram.3.is_some() {
@@ -849,12 +849,16 @@ impl Ept {
                     ram.5.store(heap, Relaxed);
                 }
             }
-            for (i, value) in [phdr_address?, usize::from(u16_at(elf, 56)?),
-                interpreter_base, application_entry].into_iter().enumerate() {
-                ram.word(BOOT_INFO + core::mem::offset_of!(boot::Boot, image) + i * 8, value as u64);
-            }
-            if interpreter.is_some() {
-                ram.word(BOOT_INFO + core::mem::offset_of!(boot::Boot, interpreter_entry), entry as u64);
+            let (mapped, offset) = header_segment?;
+            ram.write(BOOT_INFO + core::mem::offset_of!(boot::Boot, header), elf.get(..64)?).then_some(())?;
+            for (field, value) in [
+                (core::mem::offset_of!(boot::Boot, header_segment), mapped),
+                (core::mem::offset_of!(boot::Boot, segment_offset), offset),
+                (core::mem::offset_of!(boot::Boot, program_bias), program_bias),
+                (core::mem::offset_of!(boot::Boot, interpreter_bias), interpreter_base),
+            ] { ram.word(BOOT_INFO + field, value as u64); }
+            if let Some(loader) = interpreter {
+                ram.word(BOOT_INFO + core::mem::offset_of!(boot::Boot, interpreter_entry), u64_at(loader, 24)?);
             }
             let shape = BOOT_INFO + core::mem::offset_of!(boot::Boot, paging);
             ram.word(shape, (ram.limit() / STACK_TOP) as u64);

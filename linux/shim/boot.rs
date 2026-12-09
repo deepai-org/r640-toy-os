@@ -10,8 +10,12 @@ pub const SQL_RECOVERY: u64 = 3;
 #[repr(C)]
 #[derive(Default)]
 pub struct Boot {
-    pub image: [u64; 4], // PHDR, PHNUM, interpreter bias, program entry
-    pub interpreter_entry: u64, // zero for a static image
+    pub header: Header,
+    pub header_segment: u64, // mapped address of the segment containing the program headers
+    pub segment_offset: u64, // corresponding offset in the executable
+    pub program_bias: u64,
+    pub interpreter_bias: u64,
+    pub interpreter_entry: u64, // unrelocated e_entry
     pub variant: u64,
     pub entropy: [u64; 2],
     pub paging: [usize; 2],
@@ -19,26 +23,55 @@ pub struct Boot {
 
 pub const INITIAL_SP: usize = 0x20_0000 - 8192;
 
+#[repr(transparent)]
+pub struct Header(pub [u8; 64]);
+impl Default for Header {
+    fn default() -> Self { Self([0; 64]) }
+}
+
 impl Boot {
+    pub fn aux_image(&self) -> Option<[u64; 4]> {
+        let h = &self.header.0;
+        if h[..7] != *b"\x7fELF\x02\x01\x01" || u16::from_le_bytes(h[54..56].try_into().ok()?) != 56 {
+            return None;
+        }
+        let offset = u64::from_le_bytes(h[32..40].try_into().ok()?);
+        let phdr = self.header_segment.checked_add(offset.checked_sub(self.segment_offset)?)?;
+        let count = u16::from_le_bytes(h[56..58].try_into().ok()?);
+        let entry = u64::from_le_bytes(h[24..32].try_into().ok()?).checked_add(self.program_bias)?;
+        (count != 0 && entry != 0).then_some([phdr, u64::from(count), self.interpreter_bias, entry])
+    }
+
     pub fn first_pc(&self) -> Option<u64> {
-        match (self.image[2], self.interpreter_entry) {
-            (0, 0) if self.image[3] != 0 => Some(self.image[3]),
-            (base, pc) if base != 0 && pc >= base && self.image[3] != 0 => Some(pc),
-            _ => None,
+        let program_entry = self.aux_image()?[3];
+        match (self.interpreter_bias, self.interpreter_entry) {
+            (0, 0) => Some(program_entry),
+            (0, _) => None,
+            (base, entry) => base.checked_add(entry),
         }
     }
 }
 
 #[cfg(test)]
 #[test]
-fn interpreter_runs_first_and_keeps_the_program_entry_for_auxv() {
-    let mut boot = Boot { image: [0, 0, 0, 0x101000], ..Boot::default() };
-    assert_eq!(boot.first_pc(), Some(0x101000));
-    boot.image[2] = 0x500000;
-    assert_eq!(boot.first_pc(), None);
-    boot.interpreter_entry = 0x500180;
-    assert_eq!(boot.first_pc(), Some(0x500180));
-    assert_eq!(boot.image[3], 0x101000);
-    boot.image[2] = 0;
+fn relocated_entry_and_headers_use_their_own_bases() {
+    let mut boot = Boot::default();
+    boot.header.0[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    boot.header.0[24..32].copy_from_slice(&0x170u64.to_le_bytes());
+    boot.header.0[32..40].copy_from_slice(&0x80u64.to_le_bytes());
+    boot.header.0[54..56].copy_from_slice(&56u16.to_le_bytes());
+    boot.header.0[56..58].copy_from_slice(&3u16.to_le_bytes());
+    boot.program_bias = 0x400000;
+    boot.header_segment = 0x500000;
+    boot.segment_offset = 0x40;
+    assert_eq!(boot.first_pc(), Some(0x400170));
+    boot.interpreter_bias = 0x600000;
+    boot.interpreter_entry = 0x120;
+    assert_eq!(boot.first_pc(), Some(0x600120));
+    assert_eq!(boot.aux_image(), Some([0x500040, 3, 0x600000, 0x400170]));
+    boot.segment_offset = 0x81;
+    assert_eq!(boot.aux_image(), None);
+    boot.segment_offset = 0x40;
+    boot.interpreter_entry = u64::MAX;
     assert_eq!(boot.first_pc(), None);
 }

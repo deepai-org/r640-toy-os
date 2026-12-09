@@ -167,7 +167,7 @@ pub fn prepare(
             .map(|p| p as u64)
     };
     let mut layout = [0; super::stack::BOOT_WORDS];
-    layout[..4].copy_from_slice(&boot.image);
+    layout[..4].copy_from_slice(&boot.aux_image()?);
     layout[4] = random;
     layout[6] = args.len() as u64;
     for (i, arg) in args.iter().enumerate() {
@@ -184,7 +184,8 @@ pub fn prepare(
 fn auxiliary_vector_points_to_this_process_entropy() {
     let mut stack = InitialStack { header: [0; super::stack::STACK_WORDS], seed: [0; 2],
         reserved: [0; 112], strings: [0; 7680] };
-    let boot = super::boot::Boot { entropy: [0x1234, 0x5678], ..Default::default() };
+    let mut boot = super::boot::Boot { entropy: [0x1234, 0x5678], ..Default::default() };
+    boot.header.0.copy_from_slice(&include_bytes!(env!("LINUX_HTTPD"))[..64]);
     stack.initialize(&boot).unwrap();
     let argc = stack.header[0] as usize;
     let env = &stack.header[argc + 2..];
