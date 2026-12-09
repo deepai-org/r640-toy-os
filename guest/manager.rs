@@ -31,7 +31,11 @@ pub fn run() -> ! {
         let signal = (abi::SIGNAL_BASE << 8) | crate::link::channel::CONTENTION_READER_SIGNAL;
         assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, signal).eax, 0);
     }
-    if writer_held { assert_eq!(__cpuid_count(abi::SUSPEND + 3, 0).eax, 0); }
+    if writer_held {
+        assert_eq!(__cpuid_count(abi::SUSPEND + 3, 0).eax, 0);
+        let right = ((abi::RETIRE_BASE + 3) << 8) | crate::link::channel::WRITER_RETIRE_HANDLE;
+        assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, right).eax, 0);
+    }
     if reader_held { assert_eq!(__cpuid_count(abi::SUSPEND, 0).eax, 0); }
     for vm in [0, 3] {
         if sql_test || vm == 3 && option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") { continue; }

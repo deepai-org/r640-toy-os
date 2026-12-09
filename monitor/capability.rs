@@ -6,6 +6,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Right {
     Signal(usize),
+    Retire(usize),
     Namespace(usize),
     Page { vm: usize, index: usize },
     Reply { mailbox: usize, vcpu: usize },
@@ -51,7 +52,7 @@ impl Transfer {
         let right = caller.get(u64::from(operand >> 8))?;
         match right {
             Right::Page { vm: owner, .. } if owner == vm => (),
-            Right::Wait | Right::Signal(_) | Right::Reply { .. } => (),
+            Right::Wait | Right::Retire(_) | Right::Signal(_) | Right::Reply { .. } => (),
             _ => return None,
         }
         Some(Self { vm, slot: (operand & 255) as usize, right })

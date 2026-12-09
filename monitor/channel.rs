@@ -18,6 +18,8 @@ pub const REPORT_SCHEDULER: usize = REPORT_RUNTIME + size_of::<u64>();
 pub const REPORT_JIT: usize = REPORT_SCHEDULER + 4 * size_of::<u64>();
 pub const REPORT_VCPUS: usize = REPORT_JIT + 4 * size_of::<u64>();
 pub const REPORT_BYTES: usize = REPORT_VCPUS + 8;
+pub const RETIRE_LEAF: u32 = 0x4000_8300;
+pub const WRITER_RETIRE_HANDLE: u32 = 1;
 pub const CONTENTION_READER_SIGNAL: u32 = 2;
 pub const SOCKET_BELL_BASE: u32 = 4;
 pub const DOORBELL_LEAF: u32 = 0x40006402;
@@ -135,7 +137,6 @@ pub struct Page {
     length: AtomicU32,
     payload: [AtomicU8; MAX_FRAME],
     pub canary: AtomicU8,
-    pub injected_crash: AtomicU8,
     pub writer_closed: AtomicU8,
     pub waiting_for_reply: AtomicU8,
     pub monotonic_ms: AtomicU64, // Monitor-written while waiting for readiness or an outbound connection.
@@ -149,7 +150,6 @@ impl Page {
             length: AtomicU32::new(0),
             payload: [const { AtomicU8::new(0) }; MAX_FRAME],
             canary: AtomicU8::new(0),
-            injected_crash: AtomicU8::new(0),
             writer_closed: AtomicU8::new(0),
             waiting_for_reply: AtomicU8::new(0),
             monotonic_ms: AtomicU64::new(0),

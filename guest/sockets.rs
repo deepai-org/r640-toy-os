@@ -41,6 +41,8 @@ pub struct Sockets {
     notified: [bool; THREAD_SLOTS],
     blocked_writes: [[u8; LIMIT]; THREAD_SLOTS],
     call: [u8; HEADER + LIMIT],
+    #[cfg(linux_diagnostic)]
+    writer_holds_lock: bool,
     call_len: usize,
     reply: [u8; 8 + LIMIT],
     reply_len: usize,
@@ -67,6 +69,12 @@ const DIAL_FD: u64 = CLIENT + DIAL_SLOT as u64;
 const SHELL_FD: u64 = 7;
 const CONSOLE_ALIAS_BASE: u64 = SHELL_FD + 1;
 impl Sockets {
+    #[cfg(linux_diagnostic)]
+    fn retire_writer() {
+        #[cfg(not(test))]
+        assert_eq!(core::arch::x86_64::__cpuid_count(crate::link::channel::RETIRE_LEAF,
+            crate::link::channel::WRITER_RETIRE_HANDLE).eax, 0);
+    }
     pub fn new() -> Self {
         Self {
             #[cfg(linux_diagnostic)]
@@ -107,6 +115,8 @@ impl Sockets {
             notified: [false; THREAD_SLOTS],
             blocked_writes: [[0; LIMIT]; THREAD_SLOTS],
             call: [0; HEADER + LIMIT],
+            #[cfg(linux_diagnostic)]
+            writer_holds_lock: false,
             call_len: 0,
             reply: [0; 8 + LIMIT],
             reply_len: 0,
@@ -596,11 +606,12 @@ impl Sockets {
                 let ret = self.files.record_lock(fd, b == 5, &mut lock);
                 #[cfg(linux_diagnostic)]
                 if crate::link::channel::SQL_CONTENTION && self.slot == 2 && b == 6 && ret == -11 &&
-                    Link::socket_endpoint(3).own.injected_crash.load(core::sync::atomic::Ordering::Acquire) == 2 {
+                    self.writer_holds_lock {
                     self.files.select_process(3)?;
                     self.files.drop_process_files();
                     self.files.select_process(self.slot)?;
-                    Link::socket_endpoint(3).own.injected_crash.store(1, core::sync::atomic::Ordering::Release);
+                    self.writer_holds_lock = false;
+                    Self::retire_writer();
                 }
                 if ret == 0 && b == 5 {
                     self.reply[8..8+FLOCK_BYTES].copy_from_slice(&lock);
@@ -726,8 +737,7 @@ impl Sockets {
                     // a hot journal. Model process death before returning to SQLite.
                     self.files.drop_process_files();
                     self.call_len = 0;
-                    Link::socket_endpoint(self.slot).own.injected_crash
-                        .store(1, core::sync::atomic::Ordering::Release);
+                    Self::retire_writer();
                     return None;
                 }
                 result.map_or_else(|e| e, |n| n as i64)
@@ -740,7 +750,7 @@ impl Sockets {
             #[cfg(linux_diagnostic)]
             OPENAT | NEWFSTATAT if crate::link::channel::SQL_CONTENTION && self.slot == 3 && body == b"/hold" => {
                 // Withhold this reply so the writer stays alive holding its transaction.
-                Link::socket_endpoint(3).own.injected_crash.store(2, core::sync::atomic::Ordering::Release);
+                self.writer_holds_lock = true;
                 #[cfg(not(test))]
                 Link::signal(crate::link::channel::CONTENTION_READER_SIGNAL);
                 self.call_len = 0;

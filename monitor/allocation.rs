@@ -48,6 +48,14 @@ impl Admission {
     const VACANT: u8 = 0;
     const RUNNABLE: u8 = 1;
     const SUSPENDED: u8 = 2;
+    const RETIRING: u8 = 3;
+    pub fn request_retirement(&self) -> Option<()> {
+        use core::sync::atomic::Ordering::*;
+        self.0.fetch_update(AcqRel, Acquire, |state| {
+            (state != Self::VACANT).then_some(Self::RETIRING)
+        }).ok().map(|_| ())
+    }
+    pub fn retiring(&self) -> bool { self.0.load(core::sync::atomic::Ordering::Acquire) == Self::RETIRING }
     pub const fn new() -> Self { Self(core::sync::atomic::AtomicU8::new(Self::VACANT)) }
     pub fn provision(&self) -> Option<()> {
         use core::sync::atomic::Ordering::*;
@@ -58,7 +66,7 @@ impl Admission {
     pub fn activate(&self, enabled: bool) -> Option<()> {
         use core::sync::atomic::Ordering::*;
         self.0.fetch_update(AcqRel, Acquire, |state| {
-            (state != Self::VACANT).then_some(if enabled { Self::RUNNABLE } else { Self::SUSPENDED })
+            matches!(state, Self::RUNNABLE | Self::SUSPENDED).then_some(if enabled { Self::RUNNABLE } else { Self::SUSPENDED })
         }).ok().map(|_| ())
     }
 }
@@ -136,6 +144,20 @@ mod tests {
                            (CREATE_VCPU | 1, 3), (CREATE_VCPU | 1, u32::MAX)] {
             assert_eq!(RuntimeRequest::decode(&caps, op, slot), None);
         }
+    }
+    #[test]
+    fn retirement_of_a_suspended_slot_cannot_be_cancelled_by_a_resume() {
+        let slot = Admission::new();
+        assert!(slot.request_retirement().is_none());
+        slot.provision().unwrap();
+        slot.activate(false).unwrap();
+        slot.request_retirement().unwrap();
+        assert!(slot.retiring());
+        assert!(slot.activate(true).is_none());
+        assert!(!slot.runnable());
+        slot.retire();
+        assert!(!slot.retiring());
+        assert!(slot.request_retirement().is_none());
     }
     #[test]
     fn suspension_cannot_activate_a_vacant_or_retired_slot() {

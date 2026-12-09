@@ -168,15 +168,11 @@ fn run_core(
                 if ms != last_tick { last_tick = ms; service_timers(ms); }
             }
         }
-        let mut candidates = affinity_slots;
-        candidates[LINUX_ID] &= LIVE_THREADS.load(core::sync::atomic::Ordering::Acquire);
-        // An injected failure must also retire a writer parked on its withheld reply.
-        let crash = if SQL_RECOVERY_TEST {
-            memory::socket_endpoint(3)?.peer.injected_crash.load(core::sync::atomic::Ordering::Acquire)
-        } else { 0 };
-        let ready = super::runqueue::eligible(&QUEUE_BASES, candidates, |vm, id| {
-            (vm == MANAGER_BANK || ADMISSION[id].runnable())
-                && (!BELLS.is_sleeping(id) || id == 3 && crash == 1)
+        let threads = LIVE_THREADS.load(core::sync::atomic::Ordering::Acquire);
+        let ready = super::runqueue::eligible(&QUEUE_BASES, affinity_slots, |vm, id| {
+            if vm == MANAGER_BANK { return !BELLS.is_sleeping(id); }
+            ADMISSION[id].retiring() || (ADMISSION[id].runnable() && !BELLS.is_sleeping(id)
+                && (vm != LINUX_ID || threads & (1 << (id - LINUX_ID)) != 0))
         });
         if let Some(turn) = RUN_QUEUE.claim(ready, cursor) {
             let banked = turn.id();
@@ -241,6 +237,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, mut device: Option<&mut nic::Devi
         CPUS[id].with(|cpu| {
             // A queue claim grants execution time. The storage lock independently
             // protects the VMCS and its registers from concurrent mutable access.
+            if ADMISSION[id].retiring() { cpu.alive = false; return None; }
             if !cpu.alive {
                 return Some(false);
             }
@@ -271,7 +268,7 @@ static REMAINING: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
 static QUANTA: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
-struct Manager { cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::PAGE_BASE as usize + ROLES.len() * super::manager_abi::PAGE_SLOTS }> }
+struct Manager { cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::RETIRE_BASE as usize + ROLES.len() }> }
 static MANAGER: super::lock::Lock<Manager> =
     super::lock::Lock::new(Manager { cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
@@ -289,6 +286,7 @@ impl Manager {
             self.authority.install(vm, Right::Schedule { vm, vcpus, cores })?;
         }
         for id in 0..ROLES.len() {
+            self.authority.install(RETIRE_BASE as usize + id, Right::Retire(id))?;
             self.authority.install(SIGNAL_BASE as usize + id, Right::Signal(id))?;
         }
         let mut allocation = Allocation::new();
@@ -546,11 +544,6 @@ fn step(
     let role = ROLES[id.min(LINUX_ID)];
     let ram = &RAM[id.min(LINUX_ID)];
     let shell = role.linux_abi() && id < LINUX_ID;
-    if SQL_RECOVERY_TEST && role == Role::SqlWriter &&
-        memory::socket_endpoint(3)?.peer.injected_crash.load(core::sync::atomic::Ordering::Acquire) == 1 {
-        cpu.alive = false;
-        return Some(());
-    }
     let threads = if role == Role::SqlRecovery { &RECOVERY_THREADS } else if shell { &SHELL_THREADS } else { &THREADS };
     let slot = id.saturating_sub(LINUX_ID);
     let changed_vm = *previous != Some(role);
@@ -809,6 +802,15 @@ fn step(
             cpu.regs.gpr[..4].copy_from_slice(&[if ok.is_some() { 0 } else { u64::from(u32::MAX) }, 0, 0, 0]);
             return vmx::advance();
         }
+    }
+    if ring3 && reason == CPUID_EXIT && cpu.regs.gpr[0] as u32 == channel::RETIRE_LEAF {
+        let accepted = caps.wait(|space| {
+            let Right::Retire(target) = space.get(cpu.regs.gpr[2])? else { return None };
+            ADMISSION.get(target)?.request_retirement()
+        }).is_some();
+        if accepted { BELLS.tick(); }
+        cpu.regs.gpr[0] = if accepted { 0 } else { u64::MAX };
+        return vmx::advance();
     }
     if ring3 && reason == CPUID_EXIT && cpu.regs.gpr[0] as u32 == channel::DOORBELL_LEAF {
         let handled = caps.wait(|space| {
