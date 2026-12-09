@@ -611,6 +611,17 @@ fn step(
         *ept_seen = current;
     }
     let (reason, ring3) = cpu.run(changed_vm)?;
+    *previous = Some(role);
+    if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
+        // CPU lock covers this vCPU’s mask. Record an actual VM run, after exit.
+        let addr = channel::TEST_REPORT + 160 + id * 4;
+        let mut bytes = [0; 4];
+        RAM[1].read(addr, &mut bytes);
+        let seen = u32::from_le_bytes(bytes);
+        if seen & (1 << core) == 0 {
+            RAM[1].write(addr, &(seen | (1 << core)).to_le_bytes());
+        }
+    }
     // Host interrupts and preemption may interrupt the initial guest IRET frame.
     let in_shim = !ring3 && role.linux_abi() && {
         let rip = usize::try_from(vmx::read(fields::GUEST_RIP)?).ok()?;
@@ -648,7 +659,6 @@ fn step(
         cpu.regs.gpr[3] = value.unwrap_or(0);
         return vmx::advance();
     }
-    drop(permit);
     if CHECK_TABLES && ring3 && role.linux_abi() {
         assert_eq!(vmx::read(fields::GUEST_CR3)?, memory::shim_paging::PROCESS_ROOT as u64);
     }
@@ -658,6 +668,14 @@ fn step(
     let syscall_exit = role.linux_abi()
         && reason == 0
         && vmx::read(fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0306;
+    // Reflection updates only this VMCS. Keep the translation permit until
+    // instruction validation finishes; mapping changes still rendezvous.
+    let reflect = syscall_exit && ring3 && super::identity::handles(cpu.regs.gpr[0]);
+    if reflect {
+        let rip = usize::try_from(vmx::read(fields::GUEST_RIP)?).ok()?;
+        if threads.wait(|_| ram.is_syscall(rip)) { return vmx::reflect_invalid_opcode(); }
+    }
+    drop(permit);
     let stop_for_syscall = syscall_exit && !super::linux::can_run_with_peers(cpu.regs.gpr[0]);
     let mut peers = 0;
     let _exclusive = (role.linux_abi() && (stop_for_syscall || reason == 48)).then(|| {
@@ -680,27 +698,9 @@ fn step(
             &(u32::from_le_bytes(bytes) | peers as u32).to_le_bytes(),
         );
     }
-    *previous = Some(role);
-    if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
-        // CPU lock covers this vCPU’s mask. Record an actual VM run, after exit.
-        let addr = channel::TEST_REPORT + 160 + id * 4;
-        let mut bytes = [0; 4];
-        RAM[1].read(addr, &mut bytes);
-        let seen = u32::from_le_bytes(bytes);
-        if seen & (1 << core) == 0 {
-            RAM[1].write(addr, &(seen | (1 << core)).to_le_bytes());
-        }
-    }
-    if role.linux_abi()
-        && ring3
-        && reason == 0
-        && vmx::read(fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0306
-    {
+    if syscall_exit && ring3 && !reflect {
         let rip = usize::try_from(vmx::read(fields::GUEST_RIP)?).ok()?;
         if threads.wait(|_| ram.is_syscall(rip)) {
-            if super::identity::handles(cpu.regs.gpr[0]) {
-                return vmx::reflect_invalid_opcode();
-            }
             let next = rip.checked_add(2)? as u64;
             cpu.regs.gpr[2] = next; // RCX and R11 are clobbered by Linux SYSCALL.
             cpu.regs.gpr[10] = vmx::read(fields::GUEST_RFLAGS)?;
