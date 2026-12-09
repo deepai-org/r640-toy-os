@@ -236,7 +236,11 @@ impl Files {
         if TEMP_FILES == 0 || dir as u32 != AT_FDCWD { return None; }
         let name = path.strip_prefix(b"/tmp/")?;
         if name.is_empty() || name.contains(&b'/') || name == b"." || name == b".." { return None; }
-        if flags & (0x40 | 0x80) != 0xc0 { return Some(-95); }
+        const O_CREAT: u64 = 0x40;
+        const O_EXCL: u64 = 0x80;
+        // Ordinary lookups of absent temporary files use the normal open path (ENOENT).
+        if flags & O_CREAT == 0 && self.temporary_index(name).is_none() { return None; }
+        if flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL { return Some(-95); }
         if flags & !(0xc0 | 0x80000 | 0x20000 | 0x8000 | 2) != 0 { return Some(-22); }
         if self.temporary_index(name).is_some() { return Some(-17); }
         let Some(fd) = self.handles[self.process].iter().position(Option::is_none) else { return Some(-24) };
@@ -814,6 +818,10 @@ fn unlinked_temporary_inode_and_cursor_survive_fork() {
     let mut files = Files::new();
     let cwd = u64::from(AT_FDCWD);
     let name = b"/tmp/heartbeat";
+    // Importers probe optional source files under HOME using O_RDONLY | O_CLOEXEC.
+    let read_flags = 0x80000;
+    assert_eq!(files.create_temp(cwd, name, read_flags, 0), None);
+    assert_eq!(files.open(cwd, name, read_flags), -2);
     let flags = 0x20000 | 0xc2;
     let fd = files.create_temp(cwd, name, flags, 0o600).unwrap() as u64;
     assert_eq!(fd, FILE_FD);
