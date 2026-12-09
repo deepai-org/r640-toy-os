@@ -390,7 +390,8 @@ impl Manager {
                 // The grant bounds the slot within its VM. Retired VMCS backing stays reserved.
                 let primary = slot == 0;
                 let eligible = if primary {
-                    (matches!(ROLES[vm], Role::App | Role::Web) || ROLES[vm].linux_abi()) && affinity(id) != 0 && QUANTA[vm].load(Relaxed) != 0
+                    // The DMA owner needs a VT-d domain installed before bus mastering.
+                    ROLES[vm] != Role::Nic && affinity(id) != 0 && QUANTA[vm].load(Relaxed) != 0
                 } else { self.created[QUEUE_BASES[vm]] };
                 if !eligible || *self.created.get(id)? {
                     u32::MAX

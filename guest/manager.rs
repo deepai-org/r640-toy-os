@@ -17,6 +17,14 @@ fn grant_reply(mailbox: u32, vm: u32, slot: u32) {
     assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, grant).eax, 0);
 }
 
+fn create_suspended(vm: u32) {
+    let create = abi::CREATE_VM + abi::NAMESPACE_BASE + vm;
+    assert_eq!(__cpuid_count(abi::REMAINING_COUNT + vm, 0).eax, 0);
+    assert_eq!(__cpuid_count(create, vm).eax, 0);
+    #[cfg(linux_diagnostic)]
+    assert_eq!(__cpuid_count(create, vm).eax, u32::MAX);
+}
+
 pub fn run() -> ! {
     let sql_test = crate::link::channel::SQL_RECOVERY_TEST;
     let shell = option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti");
@@ -34,7 +42,7 @@ pub fn run() -> ! {
         // thread per VM. Other workloads use the configured scheduling policy.
         let count = if slot == 4 && sql_test { 1 } else { capacity.min(policy::VCPUS[slot]) };
         counts[slot] = count;
-        let initial = if slot == 4 || (slot == 0 && !sql_test) { 0 } else { count };
+        let initial = if matches!(slot, 1 | 4) || (slot == 0 && !sql_test) { 0 } else { count };
         for (op, value) in [(abi::SET_AFFINITY, mask), (abi::SET_QUANTUM, quantum), (abi::SET_COUNT, initial)] {
             assert_eq!(__cpuid_count(op + slot as u32, value).eax, 0);
         }
@@ -77,16 +85,13 @@ pub fn run() -> ! {
         grant_reply(crate::link::channel::THREAD_SLOTS as u32 - 1, 3, 0);
     }
     __cpuid_count(abi::READY, 0);
+    create_suspended(1);
+    assert_eq!(__cpuid_count(abi::RESUME + 1, 0).eax, 0);
     if !sql_test && counts[0] != 0 {
-        let create_app = abi::CREATE_VM + abi::NAMESPACE_BASE;
-        assert_eq!(__cpuid_count(abi::REMAINING_COUNT, 0).eax, 0);
-        assert_eq!(__cpuid_count(create_app, 0).eax, 0);
-        #[cfg(linux_diagnostic)]
-        assert_eq!(__cpuid_count(create_app, 0).eax, u32::MAX);
+        create_suspended(0);
         assert_eq!(__cpuid_count(abi::RESUME, 0).eax, 0);
     }
-    assert_eq!(__cpuid_count(abi::REMAINING_COUNT + 4, 0).eax, 0);
-    assert_eq!(__cpuid_count(abi::CREATE_VM + abi::NAMESPACE_BASE + 4, 4).eax, 0);
+    create_suspended(4);
     grant_reply(0, 4, 0);
     #[cfg(linux_diagnostic)]
     {
