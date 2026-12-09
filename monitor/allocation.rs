@@ -9,6 +9,7 @@ use super::{
 pub enum RuntimeRequest {
     Wait,
     Count(usize),
+    ExitStatus(usize),
     Create { vm: usize, slot: usize },
     Activate { vm: usize, slot: usize, enabled: bool },
     Page { vm: usize, index: usize, writable: Option<bool> },
@@ -31,6 +32,7 @@ impl RuntimeRequest {
             (SUSPEND | RESUME, Right::Schedule { vm, vcpus, .. }) if (value as usize) < vcpus =>
                 Some(Self::Activate { vm, slot: value as usize, enabled: op & !255 == RESUME }),
             (WAIT, Right::Wait) => Some(Self::Wait),
+            (EXIT_STATUS, Right::Schedule { vm, .. }) => Some(Self::ExitStatus(vm)),
             (REMAINING_COUNT, Right::Schedule { vm, .. }) => Some(Self::Count(vm)),
             (SET_QUANTUM, Right::Schedule { vm, .. }) if value != 0 =>
                 Some(Self::Quantum { vm, ticks: value }),
@@ -181,6 +183,8 @@ mod tests {
         caps.install(2, Right::Schedule { vm: 4, vcpus: 2, cores: 3 }).unwrap();
         caps.install(0, Right::Wait).unwrap();
         assert_eq!(RuntimeRequest::decode(&caps, WAIT, 0), Some(RuntimeRequest::Wait));
+        assert_eq!(RuntimeRequest::decode(&caps, EXIT_STATUS | 2, 0), Some(RuntimeRequest::ExitStatus(4)));
+        assert_eq!(RuntimeRequest::decode(&caps, EXIT_STATUS, 0), None);
         assert_eq!(RuntimeRequest::decode(&caps, REMAINING_COUNT | 2, 0), Some(RuntimeRequest::Count(4)));
         assert_eq!(RuntimeRequest::decode(&caps, SET_QUANTUM | 2, 17), Some(RuntimeRequest::Quantum { vm: 4, ticks: 17 }));
         for (op, value) in [(WAIT | 2, 0), (SET_QUANTUM, 17), (SET_QUANTUM | 2, 0),

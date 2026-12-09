@@ -36,9 +36,9 @@ static SHELL_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::
 static RECOVERY_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
     super::threads::Threads::with_endpoint(2, 1),
 );
-// The initializer, interrupted writer and recovery reader each own a new
-// process image. Only the kernel guest and its RAM filesystem survive.
-static SQL_STAGE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+// A workload exit publishes its status before its final vCPU retires.
+static EXIT_CODES: [core::sync::atomic::AtomicU32; ROLES.len()] =
+    [const { core::sync::atomic::AtomicU32::new(u32::MAX) }; ROLES.len()];
 static TRANSLATIONS: [super::rendezvous::Rendezvous; 5] = [const { super::rendezvous::Rendezvous::new() }; 5];
 static LINUX_PAGES: super::memory::LinuxPages = super::memory::LinuxPages::new();
 static SHELL_PAGES: [super::memory::LinuxPages; (SSH || SQL_RECOVERY_TEST) as usize] =
@@ -174,12 +174,9 @@ fn run_core(
         let crash = if SQL_RECOVERY_TEST {
             memory::socket_endpoint(3)?.peer.injected_crash.load(core::sync::atomic::Ordering::Acquire)
         } else { 0 };
-        if SQL_RECOVERY_TEST {
-            match SQL_STAGE.load(core::sync::atomic::Ordering::Acquire) {
-                0 => { candidates[0] = 0; candidates[3] = 0; }
-                1 if !(channel::SQL_CONTENTION && crash == 2) => candidates[0] = 0,
-                _ => {}
-            }
+        if SQL_RECOVERY_TEST && channel::SQL_CONTENTION && crash != 2
+            && REMAINING[3].load(core::sync::atomic::Ordering::Acquire) != 0 {
+            candidates[0] = 0;
         }
         let ready = super::runqueue::eligible(&QUEUE_BASES, candidates, |vm, id| {
             (vm == MANAGER_BANK || ADMISSION[id].runnable())
@@ -403,6 +400,7 @@ impl Manager {
                     u32::MAX
                 } else { BELLS.tick(); 0 }
             }
+            Some(RuntimeRequest::ExitStatus(vm)) => EXIT_CODES[vm].load(core::sync::atomic::Ordering::Acquire),
             Some(RuntimeRequest::Count(vm)) =>
                 REMAINING.get(vm)?.load(core::sync::atomic::Ordering::Acquire),
             Some(RuntimeRequest::Quantum { vm, ticks }) => {
@@ -548,7 +546,6 @@ fn step(
     if SQL_RECOVERY_TEST && role == Role::SqlWriter &&
         memory::socket_endpoint(3)?.peer.injected_crash.load(core::sync::atomic::Ordering::Acquire) == 1 {
         cpu.alive = false;
-        SQL_STAGE.store(2, core::sync::atomic::Ordering::Release);
         return Some(());
     }
     let threads = if role == Role::SqlRecovery { &RECOVERY_THREADS } else if shell { &SHELL_THREADS } else { &THREADS };
@@ -707,6 +704,7 @@ fn step(
                         CLOCK_SLOTS.fetch_and(!(1 << endpoint), Relaxed);
                         FUTEX_STATE[vcpu].store(FUTEX_IDLE, Relaxed);
                     }
+                    EXIT_CODES[id.min(LINUX_ID)].store(u32::from(arg as u8), core::sync::atomic::Ordering::Release);
                     group.retire_group();
                     if !shell {
                         LIVE_THREADS.store(0, core::sync::atomic::Ordering::Release);
@@ -716,9 +714,6 @@ fn step(
             })?;
             if matches!(nr, 9 | 10 | 11 | 12 | 28) {
                 check_tables(id.min(LINUX_ID));
-            }
-            if SQL_RECOVERY_TEST && role == Role::Linux && !alive && arg == 0 {
-                SQL_STAGE.store(1, core::sync::atomic::Ordering::Release);
             }
             if !alive {
                 cpu.alive = false;

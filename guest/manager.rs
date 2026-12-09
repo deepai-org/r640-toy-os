@@ -24,6 +24,10 @@ pub fn run() -> ! {
     assert_eq!(__cpuid_count(abi::SUSPEND + 4, 0).eax, 0);
     let sql_test = cfg!(linux_diagnostic) && option_env!("LINUX_EXECUTABLE") == Some("sqlite3")
         && matches!(option_env!("LINUX_MODE"), Some("sqlite-file" | "sqlite-contention"));
+    let mut writer_held = sql_test;
+    let mut reader_held = sql_test && option_env!("LINUX_MODE") == Some("sqlite-file");
+    if writer_held { assert_eq!(__cpuid_count(abi::SUSPEND + 3, 0).eax, 0); }
+    if reader_held { assert_eq!(__cpuid_count(abi::SUSPEND, 0).eax, 0); }
     for vm in [0, 3] {
         if sql_test || vm == 3 && option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") { continue; }
         // Install wait in the receiver and the matching signal in the kernel service.
@@ -54,7 +58,7 @@ pub fn run() -> ! {
     }
     assert_eq!(__cpuid_count(abi::RESUME + 4, 0).eax, 0);
     #[cfg(linux_diagnostic)]
-    {
+    if !sql_test {
         // Exercise admission on a real provisioned vCPU before the manager parks.
         assert_eq!(__cpuid_count(abi::SUSPEND, 0).eax, 0);
         assert_eq!(__cpuid_count(abi::RESUME, 1).eax, u32::MAX);
@@ -62,6 +66,15 @@ pub fn run() -> ! {
     }
     loop {
         assert_eq!(__cpuid_count(abi::WAIT + abi::WAIT_SLOT, 0).eax, 0);
+        if writer_held && __cpuid_count(abi::REMAINING_COUNT + 4, 0).eax == 0
+            && __cpuid_count(abi::EXIT_STATUS + 4, 0).eax == 0 {
+            assert_eq!(__cpuid_count(abi::RESUME + 3, 0).eax, 0);
+            writer_held = false;
+        }
+        if reader_held && !writer_held && __cpuid_count(abi::REMAINING_COUNT + 3, 0).eax == 0 {
+            assert_eq!(__cpuid_count(abi::RESUME, 0).eax, 0);
+            reader_held = false;
+        }
         // Keep each VM's aggregate time quantum when its provisioned vCPUs retire.
         // Signals can coalesce, so read the current count under each grant.
         for (slot, &quantum) in policy::QUANTA.iter().enumerate() {
