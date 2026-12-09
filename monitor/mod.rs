@@ -259,9 +259,9 @@ static REMAINING: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
 static QUANTA: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
-struct Manager { parked: [bool; ROLES.len()], dma_size: usize, arguments: [u32; ROLES.len()], created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::DEVICE_SLOT + 1 }> }
+struct Manager { dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::DEVICE_SLOT + 1 }> }
 static MANAGER: super::lock::Lock<Manager> =
-    super::lock::Lock::new(Manager { parked: [false; ROLES.len()], dma_size: 0, arguments: [0; ROLES.len()], created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
+    super::lock::Lock::new(Manager { dma_size: 0, created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
 impl Manager {
     fn configure(&mut self, hw: &vmx::Hardware, capacities: [usize; 5]) -> Option<()> {
@@ -306,8 +306,6 @@ impl Manager {
                 for (placement, mask) in PLACEMENT.iter().zip(allocation.masks) {
                     placement.store(mask, core::sync::atomic::Ordering::Release);
                 }
-                self.arguments = allocation.arguments;
-                self.parked = allocation.parked;
                 return Some(());
             }
             let value = self.cpu.regs.gpr[2] as u32;
@@ -364,7 +362,7 @@ impl Manager {
             Some(RuntimeRequest::Page { vm, .. }) if !self.created[QUEUE_BASES[vm]] => u32::MAX,
             Some(RuntimeRequest::Page { vm, index, writable }) =>
                 change_grant(vm, index, writable).map_or(u32::MAX, |()| 0),
-            Some(RuntimeRequest::Create { vm, slot }) => {
+            Some(RuntimeRequest::Create { vm, slot, argument, parked }) => {
                 let id = QUEUE_BASES.get(vm)?.checked_add(slot)?;
                 // The grant bounds the slot within its VM. Retired VMCS backing stays reserved.
                 let primary = slot == 0;
@@ -376,14 +374,14 @@ impl Manager {
                 } else {
                     let _closed = TRANSLATIONS[vm].stop(crate::smp::kick);
                     let pointer = if primary {
-                        let (size, pointer) = initialize_image(vm, self.arguments[vm])?;
+                        let (size, pointer) = initialize_image(vm, u32::from(argument))?;
                         if ROLES[vm] == Role::Nic { self.dma_size = size; }
                         if vm == LINUX_ID { THREADS.wait(|threads| threads.limit_before_start(1))?; }
                         pointer
                     } else { EPTS[vm].wait(|ept| ept.pointer()) };
                     init_vcpu(hw, vm, id, pointer, QUANTA[vm].load(Relaxed))?;
                     self.cpu.select()?; // VMCS initialization selected the new vCPU.
-                    if primary && self.parked[vm] { BELLS.wait(id); }
+                    if parked { BELLS.wait(id); }
                     ADMISSION[id].provision(false, primary)?;
                     self.created[id] = true;
                     let count = REMAINING[vm].fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;

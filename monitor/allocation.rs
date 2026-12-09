@@ -10,7 +10,7 @@ pub enum RuntimeRequest {
     Wait,
     Count(usize),
     ExitStatus(usize),
-    Create { vm: usize, slot: usize },
+    Create { vm: usize, slot: usize, argument: u16, parked: bool },
     Activate { vm: usize, slot: usize, enabled: bool },
     Page { vm: usize, index: usize, writable: Option<bool> },
     Quantum { vm: usize, ticks: u32 },
@@ -28,10 +28,10 @@ impl RuntimeRequest {
         }
         match (op & !255, space.get(u64::from(op & 255))?) {
             (CREATE_VM, Right::Namespace(vm))
-                if matches!(space.get(u64::from(value)), Some(Right::Schedule { vm: owner, vcpus: 1.., .. }) if owner == vm) =>
-                Some(Self::Create { vm, slot: 0 }),
+                if value & !(CREATE_PARKED | 0x00ff_ffff) == 0 && matches!(space.get(u64::from(value as u8)), Some(Right::Schedule { vm: owner, vcpus: 1.., .. }) if owner == vm) =>
+                Some(Self::Create { vm, slot: 0, argument: (value >> 8) as u16, parked: value & CREATE_PARKED != 0 }),
             (CREATE_VCPU, Right::Schedule { vm, vcpus, .. }) if value > 0 && (value as usize) < vcpus =>
-                Some(Self::Create { vm, slot: value as usize }),
+                Some(Self::Create { vm, slot: value as usize, argument: 0, parked: false }),
             (SUSPEND | RESUME, Right::Schedule { vm, vcpus, .. }) if (value as usize) < vcpus =>
                 Some(Self::Activate { vm, slot: value as usize, enabled: op & !255 == RESUME }),
             (WAIT, Right::Wait) => Some(Self::Wait),
@@ -91,16 +91,12 @@ impl Admission {
 }
 
 pub struct Allocation<const N: usize> {
-    pub arguments: [u32; N],
-    pub parked: [bool; N],
     pub masks: [u32; N],
     pub quanta: [u32; N],
 }
 impl<const N: usize> Allocation<N> {
     pub fn new() -> Self {
         Self {
-            arguments: [0; N],
-            parked: [false; N],
             masks: [0; N],
             quanta: [0; N],
         }
@@ -115,16 +111,10 @@ impl<const N: usize> Allocation<N> {
         value: u32,
     ) -> Option<u32> {
         let right = space.get(u64::from(op & 255))?;
-        if op & !255 == SET_BOOT_ARGUMENT {
-            let Right::Namespace(vm) = right else { return None };
-            *self.arguments.get_mut(vm)? = value;
-            return Some(0);
-        }
         let Right::Schedule { vm, vcpus, cores } = right else {
             return None;
         };
         match op & !255 {
-            START_PARKED if value == 0 => *self.parked.get_mut(vm)? = true,
             CAPACITY => return vcpus.try_into().ok(),
             SET_AFFINITY if value != 0 && value & !cores == 0 => *self.masks.get_mut(vm)? = value,
             SET_QUANTUM if value != 0 => *self.quanta.get_mut(vm)? = value,
@@ -170,7 +160,7 @@ mod tests {
         caps.install(0, Right::Namespace(1)).unwrap();
         caps.install(1, Right::Schedule { vm: 1, vcpus: 1, cores: 1 }).unwrap();
         caps.install(2, Right::Schedule { vm: 2, vcpus: 1, cores: 1 }).unwrap();
-        assert_eq!(RuntimeRequest::decode(&caps, CREATE_VM, 1), Some(RuntimeRequest::Create { vm: 1, slot: 0 }));
+        assert_eq!(RuntimeRequest::decode(&caps, CREATE_VM, 1), Some(RuntimeRequest::Create { vm: 1, slot: 0, argument: 0, parked: false }));
         for (op, value) in [(CREATE_VM, 2), (CREATE_VM | 1, 1), (CREATE_VM, u32::MAX)] {
             assert_eq!(RuntimeRequest::decode(&caps, op, value), None);
         }
@@ -212,22 +202,22 @@ mod tests {
         let mut caps = Space::<2>::new();
         caps.install(1, Right::Schedule { vm: 4, vcpus: 3, cores: 1 }).unwrap();
         assert_eq!(RuntimeRequest::decode(&caps, CREATE_VCPU | 1, 2),
-            Some(RuntimeRequest::Create { vm: 4, slot: 2 }));
+            Some(RuntimeRequest::Create { vm: 4, slot: 2, argument: 0, parked: false }));
         for (op, slot) in [(CREATE_VCPU, 1), (CREATE_VCPU | 1, 0),
                            (CREATE_VCPU | 1, 3), (CREATE_VCPU | 1, u32::MAX)] {
             assert_eq!(RuntimeRequest::decode(&caps, op, slot), None);
         }
     }
     #[test]
-    fn boot_argument_targets_only_the_held_namespace() {
+    fn creation_options_require_matching_grants_and_reject_reserved_bits() {
         let mut caps = Space::<3>::new();
         caps.install(0, Right::Namespace(1)).unwrap();
-        caps.install(1, Right::Schedule { vm: 0, vcpus: 1, cores: 1 }).unwrap();
-        let mut config = Allocation::<2>::new();
-        assert_eq!(config.request(&caps, SET_BOOT_ARGUMENT | 1, 42), None);
-        assert_eq!(config.request(&caps, SET_BOOT_ARGUMENT, u32::MAX), Some(0));
-        assert_eq!(config.arguments, [0, u32::MAX]);
-        assert_eq!(RuntimeRequest::decode(&caps, SET_BOOT_ARGUMENT, 0), None);
+        caps.install(1, Right::Schedule { vm: 1, vcpus: 1, cores: 1 }).unwrap();
+        let operand = create_operand(1, u16::MAX, true);
+        assert_eq!(RuntimeRequest::decode(&caps, CREATE_VM, operand),
+            Some(RuntimeRequest::Create { vm: 1, slot: 0, argument: u16::MAX, parked: true }));
+        assert_eq!(RuntimeRequest::decode(&caps, CREATE_VM, operand | (1 << 24)), None);
+        assert_eq!(RuntimeRequest::decode(&caps, CREATE_VM, create_operand(2, 5, true)), None);
     }
     #[test]
     fn retirement_of_a_suspended_slot_cannot_be_cancelled_by_a_resume() {
@@ -340,12 +330,6 @@ mod tests {
         .unwrap();
         caps.install(0, Right::Wait).unwrap();
         let mut config = Allocation::<1>::new();
-        assert_eq!(config.parked, [false]);
-        assert_eq!(config.request(&caps, START_PARKED, 0), None);
-        assert_eq!(config.request(&caps, START_PARKED | 2, 1), None);
-        assert_eq!(config.parked, [false]);
-        assert_eq!(config.request(&caps, START_PARKED | 2, 0), Some(0));
-        assert_eq!(config.parked, [true]);
         assert_eq!(config.request(&caps, CAPACITY | 2, 0), Some(3));
         assert!(!config.ready());
         assert_eq!(config.request(&caps, CREATE_VM | 2, 0), None);

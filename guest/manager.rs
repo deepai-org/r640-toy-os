@@ -17,12 +17,14 @@ fn grant_reply(mailbox: u32, vm: u32, slot: u32) {
     assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, grant).eax, 0);
 }
 
-fn create_suspended(vm: u32) {
+fn create_suspended(vm: u8, argument: u64, parked: bool) {
+    let operand = abi::create_operand(vm, u16::try_from(argument).unwrap(), parked);
+    let vm = u32::from(vm);
     let create = abi::CREATE_VM + abi::NAMESPACE_BASE + vm;
     assert_eq!(__cpuid_count(abi::REMAINING_COUNT + vm, 0).eax, 0);
-    assert_eq!(__cpuid_count(create, vm).eax, 0);
+    assert_eq!(__cpuid_count(create, operand).eax, 0);
     #[cfg(linux_diagnostic)]
-    assert_eq!(__cpuid_count(create, vm).eax, u32::MAX);
+    assert_eq!(__cpuid_count(create, operand).eax, u32::MAX);
 }
 
 pub fn run() -> ! {
@@ -46,18 +48,9 @@ pub fn run() -> ! {
             assert_eq!(__cpuid_count(op + slot as u32, value).eax, 0);
         }
     }
-    let variants: &[(u32, u64)] = if sql_test {
-        &[(0, boot::SQL_RECOVERY), (3, boot::SQL_WRITER)]
-    } else if option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") {
-        &[(3, boot::SHELL)]
-    } else { &[] };
-    for &(vm, variant) in variants {
-        assert_eq!(__cpuid_count(abi::SET_BOOT_ARGUMENT + abi::NAMESPACE_BASE + vm, variant as u32).eax, 0);
-    }
     let mut writer_held = sql_test;
     let mut reader_held = sql_test && option_env!("LINUX_MODE") == Some("sqlite-file");
     if sql_test && !reader_held {
-        assert_eq!(__cpuid_count(abi::START_PARKED, 0).eax, 0);
         let signal = (abi::SIGNAL_BASE << 8) | crate::link::channel::CONTENTION_READER_SIGNAL;
         assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, signal).eax, 0);
     }
@@ -78,27 +71,31 @@ pub fn run() -> ! {
     }
     __cpuid_count(abi::READY, 0);
     // Establish auxiliary VMs and their reply channels before any service runs.
-    for vm in [0, 3] {
-        if counts[vm] != 0 { create_suspended(vm as u32); }
+    if counts[0] != 0 {
+        create_suspended(0, if sql_test { boot::SQL_RECOVERY } else { boot::MAIN }, sql_test && !reader_held);
+    }
+    if counts[3] != 0 {
+        let variant = if sql_test { boot::SQL_WRITER } else if shell { boot::SHELL } else { boot::MAIN };
+        create_suspended(3, variant, false);
     }
     if sql_test { grant_reply(2, 0, 0); }
     if sql_test || shell { grant_reply(crate::link::channel::THREAD_SLOTS as u32 - 1, 3, 0); }
     if counts[2] != 0 {
         #[cfg(linux_diagnostic)]
         assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE + 2, abi::DEVICE_SLOT as u32).eax, u32::MAX);
-        create_suspended(2);
+        create_suspended(2, boot::MAIN, false);
         #[cfg(linux_diagnostic)]
         assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE, abi::DEVICE_SLOT as u32).eax, u32::MAX);
         assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE + 2, abi::DEVICE_SLOT as u32).eax, 0);
         assert_eq!(__cpuid_count(abi::RESUME + 2, 0).eax, 0);
     }
-    create_suspended(1);
+    create_suspended(1, boot::MAIN, false);
     assert_eq!(__cpuid_count(abi::RESUME + 1, 0).eax, 0);
     if counts[3] != 0 && !writer_held { assert_eq!(__cpuid_count(abi::RESUME + 3, 0).eax, 0); }
     if counts[0] != 0 && !reader_held {
         assert_eq!(__cpuid_count(abi::RESUME, 0).eax, 0);
     }
-    create_suspended(4);
+    create_suspended(4, boot::MAIN, false);
     grant_reply(0, 4, 0);
     #[cfg(linux_diagnostic)]
     {

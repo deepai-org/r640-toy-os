@@ -24,8 +24,6 @@ pub const SUSPEND: u32 = 0x4000_7e00;
 pub const RESUME: u32 = 0x4000_7f00;
 pub const CREATE_VCPU: u32 = 0x4000_8000;
 pub const RETIRE_BASE: u32 = 40;
-pub const SET_BOOT_ARGUMENT: u32 = 0x4000_8400;
-pub const START_PARKED: u32 = 0x4000_8200;
 pub const EXIT_STATUS: u32 = 0x4000_8100;
 pub const BIND_REPLY: u32 = 0x4000_8500;
 pub const MAILBOX_BASE: u32 = 45;
@@ -33,3 +31,10 @@ pub const UNBIND_REPLY: u32 = 0x4000_8600;
 pub const CREATE_VM: u32 = 0x4000_8700;
 pub const ASSIGN_DEVICE: u32 = 0x4000_8800;
 pub const DEVICE_SLOT: usize = 49;
+
+// CREATE_VM packs the scheduling handle, workload argument and initial wait
+// bit into ECX. Bits 24..30 are reserved and must be zero.
+pub const CREATE_PARKED: u32 = 1 << 31;
+pub const fn create_operand(handle: u8, argument: u16, parked: bool) -> u32 {
+    handle as u32 | ((argument as u32) << 8) | if parked { CREATE_PARKED } else { 0 }
+}
