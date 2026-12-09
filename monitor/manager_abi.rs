@@ -26,5 +26,6 @@ pub const SUSPEND: u32 = 0x4000_7e00;
 pub const RESUME: u32 = 0x4000_7f00;
 pub const CREATE_VCPU: u32 = 0x4000_8000;
 pub const RETIRE_BASE: u32 = 40;
+pub const SET_BOOT_ARGUMENT: u32 = 0x4000_8400;
 pub const START_PARKED: u32 = 0x4000_8200;
 pub const EXIT_STATUS: u32 = 0x4000_8100;

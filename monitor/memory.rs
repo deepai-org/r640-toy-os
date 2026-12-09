@@ -849,15 +849,10 @@ impl Ept {
                     ram.5.store(heap, Relaxed);
                 }
             }
-            let variant = match role {
-                Role::Linux => 0, Role::Shell => 1, Role::SqlWriter => 2,
-                Role::SqlRecovery => 3, _ => return None,
-            };
             for (i, value) in [phdr_address?, usize::from(u16_at(elf, 56)?),
                 interpreter_base, application_entry].into_iter().enumerate() {
                 ram.word(BOOT_INFO + core::mem::offset_of!(boot::Boot, image) + i * 8, value as u64);
             }
-            ram.word(BOOT_INFO + core::mem::offset_of!(boot::Boot, variant), variant);
             let shape = BOOT_INFO + core::mem::offset_of!(boot::Boot, paging);
             ram.word(shape, (ram.limit() / STACK_TOP) as u64);
             ram.word(shape + 8, if NODE { (jit::BASE / STACK_TOP) as u64 } else { 0 });

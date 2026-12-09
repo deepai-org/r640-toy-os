@@ -75,6 +75,7 @@ impl Admission {
 pub enum Start { Runnable, Suspended, Waiting }
 
 pub struct Allocation<const N: usize> {
+    pub arguments: [u32; N],
     pub counts: [usize; N],
     pub start: [Start; N],
     pub masks: [u32; N],
@@ -83,6 +84,7 @@ pub struct Allocation<const N: usize> {
 impl<const N: usize> Allocation<N> {
     pub fn new() -> Self {
         Self {
+            arguments: [0; N],
             counts: [0; N],
             start: [Start::Runnable; N],
             masks: [0; N],
@@ -98,7 +100,13 @@ impl<const N: usize> Allocation<N> {
         op: u32,
         value: u32,
     ) -> Option<u32> {
-        let Right::Schedule { vm, vcpus, cores } = space.get(u64::from(op & 255))? else {
+        let right = space.get(u64::from(op & 255))?;
+        if op & !255 == SET_BOOT_ARGUMENT {
+            let Right::Namespace(vm) = right else { return None };
+            *self.arguments.get_mut(vm)? = value;
+            return Some(0);
+        }
+        let Right::Schedule { vm, vcpus, cores } = right else {
             return None;
         };
         match op & !255 {
@@ -144,6 +152,17 @@ mod tests {
                            (CREATE_VCPU | 1, 3), (CREATE_VCPU | 1, u32::MAX)] {
             assert_eq!(RuntimeRequest::decode(&caps, op, slot), None);
         }
+    }
+    #[test]
+    fn boot_argument_targets_only_the_held_namespace() {
+        let mut caps = Space::<3>::new();
+        caps.install(0, Right::Namespace(1)).unwrap();
+        caps.install(1, Right::Schedule { vm: 0, vcpus: 1, cores: 1 }).unwrap();
+        let mut config = Allocation::<2>::new();
+        assert_eq!(config.request(&caps, SET_BOOT_ARGUMENT | 1, 42), None);
+        assert_eq!(config.request(&caps, SET_BOOT_ARGUMENT, u32::MAX), Some(0));
+        assert_eq!(config.arguments, [0, u32::MAX]);
+        assert_eq!(RuntimeRequest::decode(&caps, SET_BOOT_ARGUMENT, 0), None);
     }
     #[test]
     fn retirement_of_a_suspended_slot_cannot_be_cancelled_by_a_resume() {

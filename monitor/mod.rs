@@ -482,6 +482,8 @@ impl Monitor {
             let (size, pointer) = EPTS[i].wait(initialize)?;
             check_tables(i);
             if role.linux_abi() {
+                RAM[i].write(memory::BOOT_INFO + core::mem::offset_of!(memory::boot::Boot, variant),
+                    &u64::from(allocation.arguments[i]).to_le_bytes()).then_some(())?;
                 for word in 0..2 {
                     RAM[i].write(
                         memory::BOOT_INFO + core::mem::offset_of!(memory::boot::Boot, entropy) + 8 * word,

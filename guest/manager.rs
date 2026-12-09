@@ -4,6 +4,9 @@
 mod abi;
 #[path = "policy.rs"]
 mod policy;
+#[allow(dead_code)]
+#[path = "../linux/shim/boot.rs"]
+mod boot;
 use core::arch::x86_64::__cpuid_count;
 
 pub fn run() -> ! {
@@ -24,6 +27,14 @@ pub fn run() -> ! {
     assert_eq!(__cpuid_count(abi::SUSPEND + 4, 0).eax, 0);
     let sql_test = cfg!(linux_diagnostic) && option_env!("LINUX_EXECUTABLE") == Some("sqlite3")
         && matches!(option_env!("LINUX_MODE"), Some("sqlite-file" | "sqlite-contention"));
+    let variants: &[(u32, u64)] = if sql_test {
+        &[(0, boot::SQL_RECOVERY), (3, boot::SQL_WRITER)]
+    } else if option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") {
+        &[(3, boot::SHELL)]
+    } else { &[] };
+    for &(vm, variant) in variants {
+        assert_eq!(__cpuid_count(abi::SET_BOOT_ARGUMENT + abi::NAMESPACE_BASE + vm, variant as u32).eax, 0);
+    }
     let mut writer_held = sql_test;
     let mut reader_held = sql_test && option_env!("LINUX_MODE") == Some("sqlite-file");
     if sql_test && !reader_held {

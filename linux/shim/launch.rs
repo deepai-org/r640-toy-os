@@ -33,10 +33,7 @@ pub fn prepare(
     header: &mut [u64; 48],
 ) -> Option<()> {
     // The shim chooses argv and envp for the supplied executable variant.
-    const MAIN: u64 = 0;
-    const SHELL: u64 = 1;
-    const SQL_WRITER: u64 = 2;
-    const SQL_RECOVERY: u64 = 3;
+    use super::boot::{MAIN, SHELL, SQL_RECOVERY, SQL_WRITER};
     let role = boot.variant;
     let args: &[&[u8]] = if role == MAIN && !workload::ARGS.is_empty() {
         workload::ARGS
