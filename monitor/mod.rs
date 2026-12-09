@@ -386,7 +386,7 @@ impl Manager {
             Some(RuntimeRequest::Create { vm, slot }) => {
                 let id = QUEUE_BASES.get(vm)?.checked_add(slot)?;
                 // The grant bounds the slot within its VM. Retired VMCS backing stays reserved.
-                if *self.created.get(id)? {
+                if !self.created[QUEUE_BASES[vm]] || *self.created.get(id)? {
                     u32::MAX
                 } else {
                     let _closed = TRANSLATIONS[vm].stop(crate::smp::kick);
@@ -486,9 +486,10 @@ impl Monitor {
         let limit = channel::primary_socket_capacity(&ROLES);
         let allocation = MANAGER.wait(|manager| manager.configure(&hw, [1, 1, 1, 1, limit]))?;
         let linux_count = allocation.counts[LINUX_ID];
-        THREADS.wait(|threads| threads.limit_before_start(linux_count))?;
+        if linux_count != 0 { THREADS.wait(|threads| threads.limit_before_start(linux_count))?; }
         let mut dma_size = 0;
         for (i, role) in ROLES.into_iter().enumerate() {
+            if allocation.counts[i] == 0 { continue; }
             let initialize = |ept: &mut Ept| Some((ept.init(&RAM[i], role, IMAGES[i])?, ept.pointer()));
             let (size, pointer) = EPTS[i].wait(initialize)?;
             check_tables(i);
@@ -515,23 +516,26 @@ impl Monitor {
             }
         }
         // Bootstrap layout for the I350 driver: rings, eight RX pages, eight TX pages.
-        let mut access = [vtd::Access::Read; 17];
-        access[0] = vtd::Access::ReadWrite;
-        let remapper = platform::remapping_registers()?;
-        let rx = if vtd::supports_write_only(&remapper)? { vtd::Access::Write } else { vtd::Access::ReadWrite };
-        access[1..9].fill(rx);
-        self.domain.install(
-            remapper,
-            platform::nic_bdf(),
-            memory::DMA,
-            RAM[2].dma_pages(memory::DMA, dma_size)?,
-            &access,
-        )?;
+        if dma_size != 0 {
+            let mut access = [vtd::Access::Read; 17];
+            access[0] = vtd::Access::ReadWrite;
+            let remapper = platform::remapping_registers()?;
+            let rx = if vtd::supports_write_only(&remapper)? { vtd::Access::Write } else { vtd::Access::ReadWrite };
+            access[1..9].fill(rx);
+            self.domain.install(
+                remapper,
+                platform::nic_bdf(),
+                memory::DMA,
+                RAM[2].dma_pages(memory::DMA, dma_size)?,
+                &access,
+            )?;
+        }
         if crate::smp::enabled() {
             for index in 1..super::CORES {
                 crate::smp::launch(index)?;
             }
         }
+        if dma_size == 0 { return serve_core(0, &hw, None); }
         platform::command(true);
         let mut device = nic::Device::open(bar)?;
         serve_core(0, &hw, Some(&mut device))

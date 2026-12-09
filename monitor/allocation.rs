@@ -93,6 +93,7 @@ pub enum Start { Runnable, Suspended, Waiting }
 pub struct Allocation<const N: usize> {
     pub arguments: [u32; N],
     pub counts: [usize; N],
+    configured: [bool; N],
     pub start: [Start; N],
     pub masks: [u32; N],
     pub quanta: [u32; N],
@@ -102,13 +103,14 @@ impl<const N: usize> Allocation<N> {
         Self {
             arguments: [0; N],
             counts: [0; N],
+            configured: [false; N],
             start: [Start::Runnable; N],
             masks: [0; N],
             quanta: [0; N],
         }
     }
     pub fn ready(&self) -> bool {
-        !self.counts.contains(&0) && !self.masks.contains(&0) && !self.quanta.contains(&0)
+        (0..N).all(|i| self.configured[i] && (self.counts[i] == 0 || (self.masks[i] != 0 && self.quanta[i] != 0)))
     }
     pub fn request<const S: usize>(
         &mut self,
@@ -129,8 +131,9 @@ impl<const N: usize> Allocation<N> {
             SUSPEND if value == 0 => *self.start.get_mut(vm)? = Start::Suspended,
             START_PARKED if value == 0 => *self.start.get_mut(vm)? = Start::Waiting,
             CAPACITY => return vcpus.try_into().ok(),
-            SET_COUNT if (1..=vcpus).contains(&(value as usize)) => {
-                *self.counts.get_mut(vm)? = value as usize
+            SET_COUNT if value as usize <= vcpus => {
+                *self.counts.get_mut(vm)? = value as usize;
+                self.configured[vm] = true
             }
             SET_AFFINITY if value != 0 && value & !cores == 0 => *self.masks.get_mut(vm)? = value,
             SET_QUANTUM if value != 0 => *self.quanta.get_mut(vm)? = value,
@@ -342,6 +345,9 @@ mod tests {
         assert_eq!(config.request(&caps, START_PARKED | 2, 0), Some(0));
         assert_eq!(config.start, [Start::Waiting]);
         assert_eq!(config.request(&caps, CAPACITY | 2, 0), Some(3));
+        assert!(!config.ready());
+        assert_eq!(config.request(&caps, SET_COUNT | 2, 0), Some(0));
+        assert!(config.ready());
         for count in 1..=3 {
             assert_eq!(config.request(&caps, SET_COUNT | 2, count), Some(0));
             assert_eq!(config.counts, [count as usize]);
@@ -350,7 +356,6 @@ mod tests {
             (SET_COUNT, 2),
             (SET_COUNT | 1, 2),
             (SET_COUNT | 2, 4),
-            (SET_COUNT | 2, 0),
         ] {
             assert_eq!(config.request(&caps, op, val), None);
             assert_eq!(config.counts, [3]);

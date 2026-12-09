@@ -19,6 +19,9 @@ fn grant_reply(mailbox: u32, vm: u32, slot: u32) {
 
 pub fn run() -> ! {
     let sql_test = crate::link::channel::SQL_RECOVERY_TEST;
+    let shell = option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti");
+    assert!(!sql_test || policy::VCPUS[0] > 0);
+    assert!(!(sql_test || shell) || policy::VCPUS[3] > 0);
     let mut counts = [0; policy::QUANTA.len()];
     for (slot, &quantum) in policy::QUANTA.iter().enumerate() {
         let mask = match option_env!("SMP") {
@@ -58,13 +61,13 @@ pub fn run() -> ! {
     }
     if reader_held { assert_eq!(__cpuid_count(abi::SUSPEND, 0).eax, 0); }
     for vm in [0, 3] {
-        if sql_test || vm == 3 && option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") { continue; }
+        if counts[vm as usize] == 0 || sql_test || vm == 3 && shell { continue; }
         // Install wait in the receiver and the matching signal in the kernel service.
         assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + vm, abi::WAIT_SLOT << 8).eax, 0);
         let signal = ((abi::SIGNAL_BASE + vm) << 8) | vm;
         assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, signal).eax, 0);
     }
-    if cfg!(linux_diagnostic) && !sql_test {
+    if cfg!(linux_diagnostic) && !sql_test && counts[0] != 0 {
         let operand = abi::PAGE_BASE << 8 | 1;
         assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE, operand).eax, 0);
     }
@@ -94,7 +97,7 @@ pub fn run() -> ! {
     }
     assert_eq!(__cpuid_count(abi::RESUME + 4, 0).eax, 0);
     #[cfg(linux_diagnostic)]
-    if !sql_test {
+    if !sql_test && counts[0] != 0 {
         // Exercise admission on a real provisioned vCPU before the manager parks.
         assert_eq!(__cpuid_count(abi::SUSPEND, 0).eax, 0);
         assert_eq!(__cpuid_count(abi::RESUME, 1).eax, u32::MAX);

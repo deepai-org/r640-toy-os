@@ -11,8 +11,10 @@ pub const QUANTA: [u32; 5] = settings(option_env!("VM_QUANTA"), [64000; 5]);
 const _: () = {
     let mut i = 0;
     while i < 5 {
-        assert!(VCPUS[i] > 0 && MASKS[i] > 0 && MASKS[i] <= ALL && QUANTA[i] > 0);
+        assert!(MASKS[i] > 0 && MASKS[i] <= ALL && QUANTA[i] > 0);
         i += 1;
     }
+    // The packaged Linux service needs the kernel, NIC and main workload.
+    assert!(VCPUS[1] > 0 && VCPUS[2] > 0 && VCPUS[4] > 0);
     assert!(MASKS[2] == 1); // NIC MMIO handle belongs to the boot core.
 };
