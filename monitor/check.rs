@@ -555,19 +555,22 @@ mod vmx {
     }
     #[derive(Clone, Copy)]
     pub struct UserState {
+        cr3: u64,
         pub rsp: u64,
         pub fs: u64,
     }
     impl UserState {
         pub const fn new() -> Self {
-            Self { rsp: 0, fs: 0 }
+            Self { cr3: 0, rsp: 0, fs: 0 }
         }
         pub fn restore(&self) -> Option<()> {
+            CURRENT_CR3.set(self.cr3);
             Some(())
         }
     }
+    std::thread_local!(pub static CURRENT_CR3: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
     pub fn user_state() -> Option<UserState> {
-        Some(UserState::new())
+        Some(UserState { cr3: CURRENT_CR3.get(), ..UserState::new() })
     }
 
     pub fn linux_fs(_: u64) -> Option<()> {
@@ -631,16 +634,19 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
     regs.gpr[9] = sp - 16;
     assert_eq!(pool.call(&RAM, &mut regs), Some((-22i64) as u64));
     regs.gpr[7] = sp - 128;
+    vmx::CURRENT_CR3.set(0x34000);
     assert_eq!(pool.call(&RAM, &mut regs), Some(2));
     assert_eq!(pool.live_mask(), 0b11);
     let mut parent_generation = 1;
     let mut child_generation = 0;
     let mut child = vmx::Registers::new();
+    vmx::CURRENT_CR3.set(memory::BOOT_ROOT as u64);
     assert_eq!(
         pool.prepare(1, &mut child_generation, &RAM, &mut child),
         Some(true)
     );
     assert_eq!(child_generation, 2);
+    assert_eq!(vmx::CURRENT_CR3.get(), 0x34000);
     assert_eq!(child.gpr[0], 0);
     child.gpr[0] = 202;
     child.gpr[5] = sp - 16;

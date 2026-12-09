@@ -19,6 +19,7 @@ pub const STACK_TOP: usize = 0x20_0000;
 pub mod shim_paging;
 #[path = "../linux/shim/boot.rs"]
 pub mod boot;
+pub const BOOT_ROOT: usize = PAGE;
 const BOOT_LEAF: usize = shim_paging::PROCESS_ROOT + shim_paging::DIRECTORY_PAGES * PAGE;
 pub const SHIM_ENTRY: usize = 0x80000;
 pub const SHIM_STACK_TOP: usize = SHIM_ENTRY + 2 * PAGE;
@@ -662,7 +663,7 @@ impl Ept {
         }
         // Guest CR3, PDPT and PD. Pre-set accessed/dirty bits so the processor
         // need not write the read-only stage-one tables. EPT sets final rights.
-        ram.word(0x1000, 0x2000 | 0x27);
+        ram.word(BOOT_ROOT, 0x2000 | 0x27);
         ram.word(0x2000, 0x3000 | 0x27);
         if role.linux_abi() {
             ram.word(0x3000, BOOT_LEAF as u64 | 0x27);
@@ -681,7 +682,7 @@ impl Ept {
             let access = if addr >= ENTRY { GuestPage::Write } else { GuestPage::Supervisor };
             ram.word(0x6000 + addr / PAGE * 8, access.encode(addr));
         }
-        self.map(ram, 0x1000, 0x6000 + ram.limit() / STACK_TOP * PAGE, Perms::Read)?;
+        self.map(ram, BOOT_ROOT, 0x6000 + ram.limit() / STACK_TOP * PAGE, Perms::Read)?;
         if NODE && role.linux_abi() {
             let high = ram.3?;
             self.map(ram, JIT_PT, JIT_PT + PAGE, Perms::Read)?;

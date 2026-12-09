@@ -273,7 +273,6 @@ mod vmcs {
             &mut self,
             hw: &Hardware,
             ept: u64,
-            initial_cr3: u64,
             entry: Entry,
             quantum: u32,
         ) -> Option<()> {
@@ -375,7 +374,7 @@ mod vmcs {
             );
             for (f, v) in [
                 (GUEST_CR0, guest_cr0),
-                (GUEST_CR3, initial_cr3),
+                (GUEST_CR3, super::super::memory::BOOT_ROOT as u64),
                 (GUEST_CR4, guest_cr4),
                 (CR0_SHADOW, guest_cr0),
                 (CR4_SHADOW, guest_cr4 & !(1 << 13)),
@@ -416,6 +415,7 @@ mod vmcs {
     }
     #[derive(Clone, Copy)]
     pub struct UserState {
+        cr3: u64,
         rip: u64,
         pub rsp: u64,
         flags: u64,
@@ -426,6 +426,7 @@ mod vmcs {
     impl UserState {
         pub const fn new() -> Self {
             Self {
+                cr3: 0,
                 rip: 0,
                 rsp: 0,
                 flags: 0,
@@ -436,6 +437,7 @@ mod vmcs {
         }
         pub fn restore(&self) -> Option<()> {
             for (field, value) in [
+                (GUEST_CR3, self.cr3),
                 (GUEST_RIP, self.rip),
                 (GUEST_RSP, self.rsp),
                 (GUEST_RFLAGS, self.flags),
@@ -450,6 +452,7 @@ mod vmcs {
     }
     pub fn user_state() -> Option<UserState> {
         Some(UserState {
+            cr3: read(GUEST_CR3)?,
             rip: read(GUEST_RIP)?,
             rsp: read(GUEST_RSP)?,
             flags: read(GUEST_RFLAGS)?,
