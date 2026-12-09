@@ -13,10 +13,11 @@ pub fn initialize(out: &mut [u64; STACK_WORDS], boot: &[u64; BOOT_WORDS]) -> Opt
     let args = boot.get(HEADER_WORDS..HEADER_WORDS.checked_add(argc)?)?;
     let env_slots = usize::from(env != 0);
     let vector = 3 + args.len() + env_slots;
+    let user_id = u64::from(super::identity::USER_ID);
     let aux = [
         [3, phdr], [4, 56], [5, phnum], [6, 4096], [7, interpreter],
-        [9, entry], [25, random], [11, 65534], [12, 65534],
-        [13, 65534], [14, 65534], [0, 0],
+        [9, entry], [25, random], [11, user_id], [12, user_id],
+        [13, user_id], [14, user_id], [0, 0],
     ];
     if vector + aux.len() * 2 > out.len() { return None; }
     out[0] = argc as u64;

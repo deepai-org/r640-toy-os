@@ -6,6 +6,9 @@ mod allocation;
 #[allow(dead_code)] // The monitor uses the page layout; guests use the accessors.
 mod channel;
 mod fields;
+#[allow(dead_code)]
+#[path = "../linux/shim/identity.rs"]
+mod identity;
 mod interrupt;
 mod jit;
 mod linux;

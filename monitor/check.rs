@@ -3,6 +3,8 @@
 mod acpi;
 #[path = "../linux/shim/stack.rs"]
 mod stack;
+#[path = "../linux/shim/identity.rs"]
+mod identity;
 use memory::boot;
 #[path = "../linux/shim/launch.rs"]
 mod launch;

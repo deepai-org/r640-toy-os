@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![no_std]
 mod boot;
+mod identity;
 core::arch::global_asm!(include_str!("entry.S"), process_root = const paging::PROCESS_ROOT, user_sp = const boot::INITIAL_SP, shape = const core::mem::offset_of!(boot::Boot, paging), options(att_syntax));
 
 mod paging;
@@ -16,4 +17,9 @@ mod launch;
 #[no_mangle]
 pub extern "C" fn initial_stack(out: &mut launch::InitialStack, boot: &boot::Boot) -> u64 {
     out.initialize(boot).and_then(|()| boot.first_pc()).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn identity_syscall(real: u32, effective: u32, saved: u32, nr: u64) -> i64 {
+    identity::dispatch(real, effective, saved, nr)
 }

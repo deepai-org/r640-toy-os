@@ -662,7 +662,7 @@ fn step(
     {
         let rip = usize::try_from(vmx::read(fields::GUEST_RIP)?).ok()?;
         if threads.wait(|_| ram.is_syscall(rip)) {
-            if matches!(cpu.regs.gpr[0], 39 | 102 | 104 | 107 | 108) {
+            if super::identity::handles(cpu.regs.gpr[0]) {
                 return vmx::reflect_invalid_opcode();
             }
             let next = rip.checked_add(2)? as u64;

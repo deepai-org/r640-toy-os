@@ -38,11 +38,25 @@ shim_start:
 .org 128
 .global shim_identity
 shim_identity:
-    cmp $39, %rax
-    mov $65534, %eax
-    jne 1f
-    mov $1, %eax
-1:
+    /* Preserve syscall arguments across the SysV Rust call. Hardware pushed
+     * five words on the aligned RSP0 stack, so one more word aligns CALL. */
+    push %rdi
+    push %rsi
+    push %rdx
+    push %r8
+    push %r9
+    push %r10
+    sub $8, %rsp
+    cld
+    mov %rax, %rcx
+    call identity_syscall
+    add $8, %rsp
+    pop %r10
+    pop %r9
+    pop %r8
+    pop %rdx
+    pop %rsi
+    pop %rdi
     mov (%rsp), %rcx
     add $2, %rcx
     mov %rcx, (%rsp)
