@@ -146,8 +146,6 @@ impl Threads {
         let g = &regs.gpr;
         let (a, b, c, d, e, f) = (g[5], g[4], g[3], g[9], g[7], g[8]);
         Some(match g[0] {
-            39 => 1, // One Linux process, with main thread ID 1.
-            102 | 104 | 107 | 108 => 65534,
             // This VM has one unprivileged identity. Linux permits setting a
             // real, effective or saved ID to itself, or leaving it unchanged.
             117 | 119 if [a, b, c].iter().all(|&id| matches!(id as u32, 65534 | u32::MAX)) => 0,

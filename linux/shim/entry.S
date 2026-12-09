@@ -31,3 +31,21 @@ shim_start:
     iretq
 .Linvalid:
     ud2
+
+/* The monitor reflects a native SYSCALL #UD for identity queries.
+ * The interrupt gate switches to this vCPU's RSP0. RCX and R11 are
+ * the only syscall-clobbered registers besides the result in RAX. */
+.org 128
+.global shim_identity
+shim_identity:
+    cmp $39, %rax
+    mov $65534, %eax
+    jne 1f
+    mov $1, %eax
+1:
+    mov (%rsp), %rcx
+    add $2, %rcx
+    mov %rcx, (%rsp)
+    andq $-65537, 16(%rsp) /* discard RF added by fault delivery */
+    mov 16(%rsp), %r11
+    iretq

@@ -244,7 +244,7 @@ impl Cpu {
     }
 }
 
-pub use vmcs::{advance, linux_fs, resume_syscall, user_state, UserState};
+pub use vmcs::{advance, reflect_invalid_opcode, linux_fs, resume_syscall, user_state, UserState};
 mod vmcs {
     use super::*;
     fn write(field: u64, val: u64) -> Option<()> {
@@ -273,10 +273,11 @@ mod vmcs {
             &mut self,
             hw: &Hardware,
             ept: u64,
-            slot: usize,
+            shim_slot: Option<usize>,
             entry: Entry,
             quantum: u32,
         ) -> Option<()> {
+            let slot = shim_slot.unwrap_or(0);
             let supervisor = matches!(entry, Entry::Supervisor(_));
             let start = match entry {
                 Entry::User(pc_sp) | Entry::Supervisor(pc_sp) => pc_sp,
@@ -384,9 +385,9 @@ mod vmcs {
                 (GUEST_RIP, start.0),
                 (GUEST_RFLAGS, 2),
                 (GUEST_GDTR_BASE, GDT as u64),
-                (GUEST_IDTR_BASE, 0),
+                (GUEST_IDTR_BASE, if shim_slot.is_some() { super::super::memory::SHIM_IDT as u64 } else { 0 }),
                 (GUEST_GDTR_LIMIT, (tss_selector(slot) + 15) as u64),
-                (GUEST_IDTR_LIMIT, 0),
+                (GUEST_IDTR_LIMIT, if shim_slot.is_some() { (16 * (super::super::memory::UD_VECTOR + 1) - 1) as u64 } else { 0 }),
                 (GUEST_INTERRUPTIBILITY, 0),
                 (GUEST_ACTIVITY, 0),
                 (GUEST_SYSENTER_CS, 0),
@@ -461,6 +462,9 @@ mod vmcs {
             gs: read(GUEST_ES_BASE + 10)?,
             interruptibility: read(GUEST_INTERRUPTIBILITY)?,
         })
+    }
+    pub fn reflect_invalid_opcode() -> Option<()> {
+        write(ENTRY_INTERRUPTION_INFO, 0x8000_0306)
     }
     pub fn linux_fs(base: u64) -> Option<()> {
         write(GUEST_ES_BASE + 2 * 4, base)

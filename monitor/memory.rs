@@ -28,6 +28,8 @@ struct SharedCode([u8; 5 * PAGE]);
 static SHIM: SharedCode = SharedCode(*include_bytes!(env!("SHIM_IMAGE")));
 
 pub const GDT: usize = 0x4000;
+pub const SHIM_IDT: usize = GDT + 1024;
+pub const UD_VECTOR: usize = 6;
 const TSS: usize = 0x5000;
 const TSS_BYTES: usize = 104;
 const TSS_STRIDE: usize = 128;
@@ -722,6 +724,13 @@ impl Ept {
         .enumerate()
         {
             ram.word(GDT + i * 8, desc);
+        }
+        if role.linux_abi() {
+            let handler = (SHIM_ENTRY + 128) as u64;
+            // 64-bit interrupt gate, ring-0 code selector, IST zero (use RSP0).
+            let gate = (handler & 0xffff) | (8 << 16) | (0x8e << 40) | ((handler >> 16) << 48);
+            ram.word(SHIM_IDT + UD_VECTOR * 16, gate);
+            ram.word(SHIM_IDT + UD_VECTOR * 16 + 8, 0);
         }
         for slot in 0..context_count(role) {
             let base = tss_address(slot);

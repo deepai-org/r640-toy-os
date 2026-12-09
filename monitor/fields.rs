@@ -7,6 +7,7 @@ pub const CPU_CONTROLS: u64 = 0x4002;
 pub const SECONDARY_CONTROLS: u64 = 0x401e;
 pub const EXIT_CONTROLS: u64 = 0x400c;
 pub const ENTRY_CONTROLS: u64 = 0x4012;
+pub const ENTRY_INTERRUPTION_INFO: u64 = 0x4016;
 pub const EXCEPTION_BITMAP: u64 = 0x4004;
 pub const EPT_POINTER: u64 = 0x201a;
 pub const GUEST_VMCS_LINK: u64 = 0x2800;
