@@ -384,26 +384,19 @@ impl Process {
                     None
                 }
             }
-            PRLIMIT64 if a == 0 && b == 7 && c != 0 && gpr[9] == 0 => {
-                if !ram.user_range(c as usize, 16, false) {
-                    Some(14)
-                } else {
-                    let mut limits = [0; 16];
-                    ram.read(c as usize, &mut limits);
-                    // The descriptor table has a fixed ceiling. Accept reasserting it.
-                    gpr[0] = if word(&limits, 0) == Some(48) && word(&limits, 1) == Some(48) {
-                        0
-                    } else { (-1i64) as u64 };
-                    return Some(true);
-                }
-            }
-            PRLIMIT64 if a == 0 && matches!(b, 3 | 7) && c == 0 => {
+            PRLIMIT64 if c != 0 || gpr[9] != 0 => {
                 let dst = gpr[9] as usize;
-                if !ram.user_range(dst, 16, true) {
+                if (c != 0 && !ram.user_range(c as usize, RLIMIT_BYTES, false))
+                    || (dst != 0 && !ram.user_range(dst, RLIMIT_BYTES, true)) {
                     Some(14)
                 } else {
-                    args = [nr, 0, b, 0];
-                    expected = Reply::Fixed { dst, len: 16 };
+                    if c != 0 {
+                        size += RLIMIT_BYTES;
+                        ram.read(c as usize, &mut packet[HEADER..size]);
+                    }
+                    if dst != 0 { expected = Reply::Fixed { dst, len: RLIMIT_BYTES }; }
+                    // Only the kernel guest interprets the resource and limit values.
+                    args = [nr, a, b, u64::from(dst != 0)];
                     None
                 }
             }
@@ -1010,6 +1003,28 @@ mod tests {
         assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
         assert_eq!(regs[0] as i64, -90);
         assert_eq!(kernel.receive(&mut send), Received::Empty);
+        // The source and destination can alias. Snapshot the request before
+        // sending, and retain the output pointer only in the monitor.
+        let limits = [48u8; RLIMIT_BYTES];
+        MAPPED.write(dst, &limits);
+        let mut regs = [0; 15];
+        regs[0] = PRLIMIT64;
+        regs[4] = 7;
+        regs[3] = dst as u64;
+        regs[9] = dst as u64;
+        assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+        let mut request = [0; HEADER + RLIMIT_BYTES];
+        assert_eq!(kernel.receive(&mut request), Received::Message(request.len()));
+        assert_eq!(word(&request, 3), Some(1));
+        assert_eq!(&request[HEADER..], &limits);
+        let mut reply = [0; 8 + RLIMIT_BYTES];
+        reply[8..].fill(13);
+        assert!(kernel.send(&reply));
+        assert!(process.ready(&MAPPED, &mut regs[0]));
+        assert_eq!(regs[0], 0);
+        let mut old = [0; RLIMIT_BYTES];
+        assert!(MAPPED.read(dst, &mut old));
+        assert_eq!(old, [13; RLIMIT_BYTES]);
         MAPPED.write(dst, &[0; 4]);
         for nr in (0..=1024).chain([0x4000_0000, u64::MAX]) {
             let mut process = Process::new(0);

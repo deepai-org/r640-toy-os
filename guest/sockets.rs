@@ -663,17 +663,16 @@ impl Sockets {
                 copied = 2;
                 2
             }
-            PRLIMIT64 => {
-                let (soft, hard) = if b == 7 {
-                    (48u64, 48u64)
-                } else {
-                    (512 * 1024, u64::MAX)
-                };
-                self.reply[8..16].copy_from_slice(&soft.to_le_bytes());
-                self.reply[16..24].copy_from_slice(&hard.to_le_bytes());
-                copied = 16;
-                0
-            }
+            PRLIMIT64 => match resource_limit(fd, b, c, body) {
+                Ok(Some(limits)) => {
+                    self.reply[8..16].copy_from_slice(&limits[0].to_le_bytes());
+                    self.reply[16..24].copy_from_slice(&limits[1].to_le_bytes());
+                    copied = RLIMIT_BYTES;
+                    0
+                }
+                Ok(None) => 0,
+                Err(errno) => errno,
+            },
             FCNTL => {
                 let flag = if fd >= crate::files::FILE_FD {
                     self.files.cloexec(fd)
@@ -997,4 +996,35 @@ impl Sockets {
         self.call_len = 0;
         frame
     }
+}
+
+fn resource_limit(pid: u64, resource: u64, want_old: u64, new: &[u8]) -> Result<Option<[u64; 2]>, i64> {
+    const STACK: u64 = 3;
+    const NOFILE: u64 = 7;
+    if pid != 0 || want_old > 1 { return Err(-38); }
+    let limits = match resource {
+        STACK => [512 * 1024, u64::MAX],
+        NOFILE => [48, 48],
+        _ => return Err(-38),
+    };
+    if !new.is_empty() {
+        if new.len() != RLIMIT_BYTES { return Err(-22); }
+        if resource != NOFILE { return Err(-38); }
+        if word(new, 0) != Some(limits[0]) || word(new, 1) != Some(limits[1]) { return Err(-1); }
+    }
+    Ok((want_old == 1).then_some(limits))
+}
+
+#[cfg(test)]
+#[test]
+fn fixed_descriptor_limit_is_identical_for_read_and_write() {
+    let limits = resource_limit(0, 7, 1, &[]).unwrap().unwrap();
+    let mut bytes = [0; RLIMIT_BYTES];
+    for (dst, value) in bytes.chunks_exact_mut(8).zip(limits) { dst.copy_from_slice(&value.to_le_bytes()); }
+    assert_eq!(resource_limit(0, 7, 0, &bytes), Ok(None));
+    assert_eq!(resource_limit(0, 7, 1, &bytes), Ok(Some(limits)));
+    bytes[0] ^= 1;
+    assert_eq!(resource_limit(0, 7, 1, &bytes), Err(-1));
+    assert_eq!(resource_limit(0, 7, 0, &bytes[..8]), Err(-22));
+    assert_eq!(resource_limit(1, 7, 1, &[]), Err(-38));
 }
