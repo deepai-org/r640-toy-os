@@ -34,6 +34,8 @@ if needs_interpreter(program):
         rows.append((guest, str(root / source)))
 if len(dict(rows)) != len(rows):
     raise ValueError("duplicate guest path")
+# Keep descendants contiguous so getdents64 can group direct subdirectories.
+rows.sort()
 output.write_text("pub const FILES: &[(&str, &[u8])] = &[\n" + "".join(
     f"    ({json.dumps(name)}, include_bytes!({json.dumps(path)})),\n"
     for name, path in rows) + "];\n" +

@@ -38,6 +38,7 @@ const AT_FDCWD: u32 = (-100i32) as u32;
 const AT_EMPTY_PATH: u64 = 0x1000;
 #[derive(Clone, Copy, PartialEq)]
 enum Node {
+    PackageDirectory(usize, usize),
     Temporary(usize),
     TmpDir,
     Root,
@@ -65,11 +66,11 @@ enum Node {
 }
 impl Node {
     fn lookup(path: &[u8]) -> Option<Self> {
+        if path == b"/etc/passwd" { return Some(Self::Passwd); }
         if option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") {
             match path {
                 b"/auth" => return Some(Self::AuthDir),
                 b"/auth/authorized_keys" => return Some(Self::Authorized),
-                b"/etc/passwd" => return Some(Self::Passwd),
                 b"/etc/shells" => return Some(Self::Shells),
                 b"/usr/local/crosware/etc/dropbear/dropbear_ed25519_host_key" => {
                     return Some(Self::Host)
@@ -110,6 +111,7 @@ impl Node {
     fn inode(self) -> u64 {
         match self {
             Self::Temporary(i) => 32 + i as u64,
+            Self::PackageDirectory(i, len) => ((i as u64 + 1) << 32) | len as u64,
             Self::TmpDir => 31,
             Self::ContentionScript => 24,
             Self::TlsIdentity => 25,
@@ -142,7 +144,8 @@ impl Node {
             Self::ContentionScript => Some(include_bytes!("../workloads/server_binaries/contend.sql")),
             Self::Authorized => Some(include_bytes!(env!("AUTHORIZED_KEYS"))),
             Self::Shells => Some(b"/bin/bash\n"),
-            Self::Passwd => Some(b"toy:x:65534:65534:Toy user:/auth:/bin/bash\n"),
+            Self::Passwd if option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") => Some(b"toy:x:65534:65534:Toy user:/auth:/bin/bash\n"),
+            Self::Passwd => Some(b"toy:x:65534:65534:Toy user:/tmp:/bin/sh\n"),
             Self::Null => Some(b""),
             Self::Hello => Some(HELLO),
             Self::ProxyConfig => Some(include_bytes!("../workloads/server_binaries/haproxy.cfg")),
@@ -260,7 +263,9 @@ impl Files {
         if dir as u32 != AT_FDCWD {
             return -2;
         }
-        let Some(node) = Node::lookup(path) else {
+        let mut scratch = [0; 256];
+        let normalized = Self::package_path(path, &mut scratch).unwrap_or(path);
+        let Some(node) = Node::lookup(path).or_else(|| Self::package_directory(normalized)) else {
             return -2;
         };
         // These virtual files cannot become a controlling terminal, so O_NOCTTY is a no-op.
@@ -581,6 +586,7 @@ impl Files {
                 (Node::Root, b".."),
                 (Node::Hello, b"hello.txt"),
             ],
+            Node::PackageDirectory(..) => &[],
             Node::TmpDir => return Err(-95),
             Node::Temporary(_) | Node::Null
             | Node::TlsIdentity | Node::TlsCa | Node::ContentionScript
@@ -601,7 +607,32 @@ impl Files {
             | Node::Executable => return Err(-20),
         };
         let mut used = 0;
-        for &(node, name) in &children[h.pos..] {
+        let directory: Option<&[u8]> = match h.node {
+            Node::PackageDirectory(i, len) => Some(&package::PACKAGE_META[i].0.as_bytes()[..len]),
+            Node::Root => Some(b""), Node::Www => Some(b"/www"), Node::Lib => Some(b"/lib"),
+            _ => None,
+        };
+        let mut last_dir = None;
+        let packaged = package::PACKAGE_META.iter().enumerate().filter_map(|(i, (path, _))| {
+            let prefix = directory?;
+            let rest = path.as_bytes().strip_prefix(prefix)?.strip_prefix(b"/")?;
+            let (name, inode, kind) = if let Some(end) = rest.iter().position(|&b| b == b'/') {
+                let name = &rest[..end];
+                if last_dir == Some(name) { return None; }
+                last_dir = Some(name);
+                (name, Node::PackageDirectory(i, prefix.len() + 1 + end).inode(), 4)
+            } else { (rest, i as u64 + 1, 8) };
+            if children.iter().any(|(_, n)| *n == name) { return None; }
+            Some((name, inode, kind))
+        });
+        let dots = directory.into_iter().filter(|_| matches!(h.node, Node::PackageDirectory(..)))
+            .flat_map(|path| {
+                let parent = path.iter().rposition(|&b| b == b'/').and_then(|end| Self::package_directory(&path[..end])).unwrap_or(Node::Root);
+                [(b".".as_slice(), h.node.inode(), 4), (b"..".as_slice(), parent.inode(), 4)]
+            });
+        let entries = children.iter().map(|&(node, name)| (name, node.inode(),
+            if node.mode() & 0o170000 == 0o040000 { 4 } else { 8 }));
+        for (name, inode, kind) in entries.chain(dots).chain(packaged).skip(h.pos) {
             // linux_dirent64, including a NUL name and alignment padding.
             let n = (19 + name.len() + 1).next_multiple_of(8);
             let Some(entry) = out.get_mut(used..used + n) else {
@@ -612,14 +643,10 @@ impl Files {
                 }
             };
             entry.fill(0);
-            entry[..8].copy_from_slice(&node.inode().to_ne_bytes());
+            entry[..8].copy_from_slice(&inode.to_ne_bytes());
             entry[8..16].copy_from_slice(&((h.pos + 1) as i64).to_ne_bytes());
             entry[16..18].copy_from_slice(&(n as u16).to_ne_bytes());
-            entry[18] = if node.mode() & 0o170000 == 0o100000 {
-                8
-            } else {
-                4
-            };
+            entry[18] = kind;
             entry[19..19 + name.len()].copy_from_slice(name);
             used += n;
             h.pos += 1;
@@ -627,6 +654,12 @@ impl Files {
         self.position(h.description, h.pos);
         Ok(used)
     }
+    fn package_directory(path: &[u8]) -> Option<Node> {
+        let directory = path.strip_suffix(b"/").unwrap_or(path);
+        if directory.is_empty() { return None; }
+        Self::packaged_child(directory).map(|i| Node::PackageDirectory(i, directory.len()))
+    }
+
     fn packaged_child(directory: &[u8]) -> Option<usize> {
         package::PACKAGE_META.iter().position(|(name, _)| {
             name.as_bytes().strip_prefix(directory).is_some_and(|suffix| suffix.starts_with(b"/"))
@@ -671,11 +704,8 @@ impl Files {
             }
             let directory = path.strip_suffix(b"/").unwrap_or(path);
             if !directory.is_empty() && Node::lookup(path).is_none() {
-                if let Some(index) = Self::packaged_child(directory) {
-                    // A child can identify multiple ancestors. Include the prefix length
-                    // so each read-only directory gets a distinct inode on this device.
-                    let inode = ((index as u64) << 32) | directory.len() as u64;
-                    return Self::write_stat(out, 4, inode, 0o40555, 0);
+                if let Some(node) = Self::package_directory(directory) {
+                    return Self::write_stat(out, 4, node.inode(), 0o40555, 0);
                 }
             }
         }
@@ -695,6 +725,9 @@ impl Files {
             } else {
                 return -2;
             };
+            if let Node::PackageDirectory(..) = node {
+                return Self::write_stat(out, 4, node.inode(), node.mode(), 0);
+            }
             if let Node::Temporary(i) = node {
                 let file = &self.temporary[i];
                 let result = Self::write_stat(out, 0, node.inode(), 0o100000 | file.mode, file.contents().len() as u64);
@@ -802,7 +835,26 @@ fn stat_reports_implicit_packaged_directories_at_component_boundaries() {
     for bad in [format!("{path}/../{leaf}"), format!("{parent}/missing-component/../{leaf}")] {
         assert_eq!(Files::package_open(cwd, bad.as_bytes(), 0), None);
     }
-    let files = Files::new();
+    let mut files = Files::new();
+    let fd = files.open(cwd, parent.as_bytes(), 0x10000);
+    assert!(fd >= FILE_FD as i64);
+    let mut names = std::collections::BTreeSet::new();
+    let mut entries = [0u8; 320];
+    loop {
+        let n = files.entries(fd as u64, &mut entries).unwrap();
+        if n == 0 { break; }
+        let mut offset = 0;
+        while offset < n {
+            let record = &entries[offset..n];
+            let len = u16::from_le_bytes(record[16..18].try_into().unwrap()) as usize;
+            let name = record[19..len].split(|&b| b == 0).next().unwrap();
+            assert!(names.insert(name.to_vec()));
+            offset += len;
+        }
+    }
+    assert!(names.contains(b".".as_slice()) && names.contains(b"..".as_slice()));
+    assert!(names.contains(leaf.as_bytes()));
+    assert_eq!(files.close(fd as u64), 0);
     let mut stat = [0; 144];
     for name in [parent.to_string(), format!("{parent}/")] {
         assert_eq!(files.stat(u64::from(AT_FDCWD), name.as_bytes(), 0x100, &mut stat), 0);
