@@ -146,7 +146,8 @@ fn run_core(
     hw: &vmx::Hardware,
     core: usize,
     affinity_slots: [usize; 6],
-    mut run: impl FnMut(usize, &mut Option<Role>) -> Option<bool>,
+    mut nic: NicSlot,
+    mut run: impl FnMut(usize, &mut Option<Role>, Option<&mut nic::Device>) -> Option<bool>,
 ) -> Option<()> {
     let mut cursor = 0;
     let mut previous = None;
@@ -169,14 +170,14 @@ fn run_core(
             cursor = banked + 1;
             let vm = banked / usize::BITS as usize;
             if vm == MANAGER_BANK {
-                if MANAGER.wait(|manager| manager.step(hw, previous != Some(Role::Manager))).is_some() {
+                if MANAGER.wait(|manager| manager.step(hw, previous != Some(Role::Manager), &mut nic)).is_some() {
                     turn.yield_now();
                 }
                 previous = Some(Role::Manager);
                 continue;
             }
             let id = QUEUE_BASES[vm] + banked % usize::BITS as usize;
-            match run(id, &mut previous) {
+            match run(id, &mut previous, nic.device.as_mut()) {
                 Some(true) => turn.yield_now(),
                 retired => {
                     ADMISSION[id].retire();
@@ -216,14 +217,14 @@ static CPUS: [super::lock::Lock<vmx::Cpu>; VCPUS] =
 fn affinity(id: usize) -> usize {
     PLACEMENT[id.min(LINUX_ID)].load(core::sync::atomic::Ordering::Acquire) as usize
 }
-fn serve_core(core: usize, hw: &vmx::Hardware, mut device: Option<&mut nic::Device>) -> Option<()> {
+fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
     // One generation per EPT on this logical processor. The cache stays
     // on the core when a pooled VMCS moves to another processor.
     let mut ept_seen = [u64::MAX; ROLES.len()];
     let eligible = super::runqueue::eligible(&QUEUE_BASES, QUEUE_SLOTS, |vm, id| {
         if vm == MANAGER_BANK { core == 0 } else { affinity(id) & (1 << core) != 0 }
     });
-    run_core(hw, core, eligible, |id, previous| {
+    run_core(hw, core, eligible, nic, |id, previous, device| {
         CPUS[id].with(|cpu| {
             // A queue claim grants execution time. The storage lock independently
             // protects the VMCS and its registers from concurrent mutable access.
@@ -237,7 +238,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, mut device: Option<&mut nic::Devi
                 cpu.needs_attach = false;
             }
             cpu.set_quantum(QUANTA[id.min(LINUX_ID)].load(core::sync::atomic::Ordering::Acquire));
-            let result = step(cpu, id, device.as_deref_mut(), previous, core, &mut ept_seen[id.min(LINUX_ID)]);
+            let result = step(cpu, id, device, previous, core, &mut ept_seen[id.min(LINUX_ID)]);
             if migrates {
                 cpu.detach()?;
             }
@@ -258,9 +259,9 @@ static REMAINING: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
 static QUANTA: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
-struct Manager { arguments: [u32; ROLES.len()], created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::DEVICE_SLOT + 1 }> }
+struct Manager { dma_size: usize, arguments: [u32; ROLES.len()], created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::DEVICE_SLOT + 1 }> }
 static MANAGER: super::lock::Lock<Manager> =
-    super::lock::Lock::new(Manager { arguments: [0; ROLES.len()], created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
+    super::lock::Lock::new(Manager { dma_size: 0, arguments: [0; ROLES.len()], created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
 impl Manager {
     fn configure(&mut self, hw: &vmx::Hardware, capacities: [usize; 5]) -> Option<Allocation<5>> {
@@ -357,7 +358,7 @@ impl Manager {
     }
     // The manager stays on the boot core. Its VMCS remains active on that
     // core and run() selects it again after other vCPUs have used the CPU.
-    fn step(&mut self, hw: &vmx::Hardware, changed: bool) -> Option<()> {
+    fn step(&mut self, hw: &vmx::Hardware, changed: bool, nic: &mut NicSlot) -> Option<()> {
         use super::manager_abi::*;
         match self.cpu.run(changed)? {
             (52, true) => return Some(()),
@@ -384,15 +385,15 @@ impl Manager {
                 // The grant bounds the slot within its VM. Retired VMCS backing stays reserved.
                 let primary = slot == 0;
                 let eligible = if primary {
-                    // The DMA owner needs a VT-d domain installed before bus mastering.
-                    ROLES[vm] != Role::Nic && affinity(id) != 0 && QUANTA[vm].load(Relaxed) != 0
+                    affinity(id) != 0 && QUANTA[vm].load(Relaxed) != 0
                 } else { self.created[QUEUE_BASES[vm]] };
                 if !eligible || *self.created.get(id)? {
                     u32::MAX
                 } else {
                     let _closed = TRANSLATIONS[vm].stop(crate::smp::kick);
                     let pointer = if primary {
-                        let (_, pointer) = initialize_image(vm, self.arguments[vm])?;
+                        let (size, pointer) = initialize_image(vm, self.arguments[vm])?;
+                        if ROLES[vm] == Role::Nic { self.dma_size = size; }
                         if vm == LINUX_ID { THREADS.wait(|threads| threads.limit_before_start(1))?; }
                         pointer
                     } else { EPTS[vm].wait(|ept| ept.pointer()) };
@@ -426,8 +427,12 @@ impl Manager {
                 match self.authority.get(ns) {
                     Some(Right::Namespace(vm)) if ROLES[vm] == Role::Nic && REMAINING[vm].load(Relaxed) != 0 =>
                         CAPS[vm].wait(|dest| {
-                            super::capability::assign_device(&mut self.authority, ns, value as usize, vm, dest)?;
-                            // The BSP enters the scheduler only after installing this NIC's DMA domain.
+                            let mut issuer = self.authority;
+                            let mut target = *dest;
+                            super::capability::assign_device(&mut issuer, ns, value as usize, vm, &mut target)?;
+                            nic.prepare(&RAM[vm], self.dma_size)?;
+                            self.authority = issuer;
+                            *dest = target;
                             platform::command(platform::DeviceAccess::Dma);
                             Some(())
                         }).map_or(u32::MAX, |()| 0),
@@ -491,10 +496,32 @@ fn init_vcpu(hw: &vmx::Hardware, i: usize, id: usize, pointer: u64, quantum: u32
         Some(())
     })?
 }
+// Only the boot core receives the BAR. Keep the DMA tables permanently pinned,
+// including after a partially completed VT-d activation.
+static NIC_DOMAIN: super::lock::Lock<vtd::Domain> = super::lock::Lock::new(vtd::Domain::new());
+#[derive(Default)]
+struct NicSlot { bar: Option<crate::mmio::Mmio>, device: Option<nic::Device> }
+impl NicSlot {
+    fn prepare(&mut self, ram: &Ram, dma_size: usize) -> Option<()> {
+        let bar = self.bar.take()?; // Hardware setup is one-shot even on failure.
+        let pages = ram.dma_pages(memory::DMA, dma_size)?;
+        let remapper = platform::remapping_registers()?;
+        // Descriptor rings, eight RX pages, then eight TX pages.
+        let mut access = [vtd::Access::Read; 17];
+        access[0] = vtd::Access::ReadWrite;
+        let rx = if vtd::supports_write_only(&remapper)? { vtd::Access::Write } else { vtd::Access::ReadWrite };
+        access[1..9].fill(rx);
+        NIC_DOMAIN.wait(|domain| domain.install(remapper, platform::nic_bdf(), memory::DMA, pages, &access))?;
+        platform::command(platform::DeviceAccess::Registers);
+        self.device = nic::Device::open(bar);
+        if self.device.is_none() { platform::command(platform::DeviceAccess::Disabled); }
+        self.device.as_ref().map(|_| ())
+    }
+}
+
 struct Monitor {
     vmxon: Table,
     tss: vmx::HostTss,
-    domain: vtd::Domain,
 }
 // Leave room in the former EFI map for page alignment and nested monitor calls.
 pub const BOOT_STACK_BYTES: usize = 2 * core::mem::size_of::<Monitor>() + 64 * 1024;
@@ -503,7 +530,6 @@ pub fn run() -> ! {
     let mut monitor = Monitor {
         vmxon: Table::empty(),
         tss: vmx::HostTss::new(),
-        domain: vtd::Domain::new(),
     };
     monitor.start();
     platform::command(platform::DeviceAccess::Disabled);
@@ -522,12 +548,11 @@ impl Monitor {
         let allocation = MANAGER.wait(|manager| manager.configure(&hw, [1, 1, 1, 1, limit]))?;
         let linux_count = allocation.counts[LINUX_ID];
         if linux_count != 0 { THREADS.wait(|threads| threads.limit_before_start(linux_count))?; }
-        let mut dma_size = 0;
         for (i, role) in ROLES.into_iter().enumerate() {
             if allocation.counts[i] == 0 { continue; }
             let (size, pointer) = initialize_image(i, allocation.arguments[i])?;
             if role == Role::Nic {
-                dma_size = size;
+                MANAGER.wait(|manager| manager.dma_size = size);
             }
             for id in i..i + allocation.counts[i] {
                 init_vcpu(&hw, i, id, pointer, allocation.quanta[i], false)?;
@@ -538,30 +563,12 @@ impl Monitor {
                 if DIAGNOSTIC { RAM[1].write(channel::TEST_REPORT + channel::REPORT_VCPUS + i, &[(id - i + 1) as u8]); }
             }
         }
-        // Bootstrap layout for the I350 driver: rings, eight RX pages, eight TX pages.
-        if dma_size != 0 {
-            let mut access = [vtd::Access::Read; 17];
-            access[0] = vtd::Access::ReadWrite;
-            let remapper = platform::remapping_registers()?;
-            let rx = if vtd::supports_write_only(&remapper)? { vtd::Access::Write } else { vtd::Access::ReadWrite };
-            access[1..9].fill(rx);
-            self.domain.install(
-                remapper,
-                platform::nic_bdf(),
-                memory::DMA,
-                RAM[2].dma_pages(memory::DMA, dma_size)?,
-                &access,
-            )?;
-        }
         if crate::smp::enabled() {
             for index in 1..super::CORES {
                 crate::smp::launch(index)?;
             }
         }
-        if dma_size == 0 { return serve_core(0, &hw, None); }
-        platform::command(platform::DeviceAccess::Registers);
-        let mut device = nic::Device::open(bar)?;
-        serve_core(0, &hw, Some(&mut device))
+        serve_core(0, &hw, NicSlot { bar: Some(bar), device: None })
     }
 }
 
@@ -989,7 +996,7 @@ pub fn ap(index: usize) -> ! {
             }
         }
         crate::smp::ready(index);
-        let _ = serve_core(index, &hw, None);
+        let _ = serve_core(index, &hw, NicSlot::default());
     }
     crate::cpu::halt(&(&vmxon, &tss))
 }

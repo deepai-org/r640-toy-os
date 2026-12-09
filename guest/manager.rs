@@ -42,12 +42,11 @@ pub fn run() -> ! {
         // thread per VM. Other workloads use the configured scheduling policy.
         let count = if slot == 4 && sql_test { 1 } else { capacity.min(policy::VCPUS[slot]) };
         counts[slot] = count;
-        let initial = if matches!(slot, 1 | 4) || (slot == 0 && !sql_test) { 0 } else { count };
+        let initial = if matches!(slot, 1 | 2 | 4) || (slot == 0 && !sql_test) { 0 } else { count };
         for (op, value) in [(abi::SET_AFFINITY, mask), (abi::SET_QUANTUM, quantum), (abi::SET_COUNT, initial)] {
             assert_eq!(__cpuid_count(op + slot as u32, value).eax, 0);
         }
     }
-    if counts[2] != 0 { assert_eq!(__cpuid_count(abi::SUSPEND + 2, 0).eax, 0); }
     let variants: &[(u32, u64)] = if sql_test {
         &[(0, boot::SQL_RECOVERY), (3, boot::SQL_WRITER)]
     } else if option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") {
@@ -87,6 +86,9 @@ pub fn run() -> ! {
     }
     __cpuid_count(abi::READY, 0);
     if counts[2] != 0 {
+        #[cfg(linux_diagnostic)]
+        assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE + 2, abi::DEVICE_SLOT as u32).eax, u32::MAX);
+        create_suspended(2);
         #[cfg(linux_diagnostic)]
         assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE, abi::DEVICE_SLOT as u32).eax, u32::MAX);
         assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE + 2, abi::DEVICE_SLOT as u32).eax, 0);
