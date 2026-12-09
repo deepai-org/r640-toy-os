@@ -69,8 +69,10 @@ pub fn run() -> ! {
         replies &= replies - 1;
     }
     __cpuid_count(abi::READY, 0);
-    for slot in 1..counts[4] {
+    for slot in (1..counts[4]).rev() {
         assert_eq!(__cpuid_count(abi::CREATE_VCPU + 4, slot).eax, 0);
+        #[cfg(linux_diagnostic)]
+        assert_eq!(__cpuid_count(abi::CREATE_VCPU + 4, slot).eax, u32::MAX);
         let source = abi::REPLY_BASE + slot;
         let destination = crate::link::channel::SOCKET_BELL_BASE + slot;
         assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, source << 8 | destination).eax, 0);

@@ -29,10 +29,10 @@ mod vtd;
 use memory::{Ept, Ram, DMA, ENTRY, PAGE, STACK_TOP};
 
 #[test]
-fn additional_thread_slots_become_available_in_provisioning_order() {
+fn additional_thread_slots_can_be_admitted_in_any_order() {
     let mut threads = threads::Threads::new();
     threads.limit_before_start(1).unwrap();
-    assert_eq!(threads.admit_slot(2), None);
+    assert_eq!(threads.admit_slot(2), Some(()));
     assert_eq!(threads.admit_slot(1), Some(()));
     assert_eq!(threads.admit_slot(1), Some(()));
     assert_eq!(threads.admit_slot(2), Some(()));
@@ -637,6 +637,8 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
     )
     .unwrap();
     let mut pool = threads::Threads::new();
+    pool.limit_before_start(1).unwrap();
+    pool.admit_slot(2).unwrap();
     let mut regs = vmx::Registers::new();
     let sp = STACK_TOP as u64 - 4096;
     regs.gpr[0] = 56;
@@ -648,13 +650,13 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
     regs.gpr[7] = sp - 128;
     vmx::CURRENT_CR3.set(0x34000);
     assert_eq!(pool.call(&RAM, &mut regs), Some(2));
-    assert_eq!(pool.live_mask(), 0b11);
+    assert_eq!(pool.live_mask(), 0b101);
     let mut parent_generation = 1;
     let mut child_generation = 0;
     let mut child = vmx::Registers::new();
     vmx::CURRENT_CR3.set(memory::BOOT_ROOT as u64);
     assert_eq!(
-        pool.prepare(1, &mut child_generation, &RAM, &mut child),
+        pool.prepare(2, &mut child_generation, &RAM, &mut child),
         Some(true)
     );
     assert_eq!(child_generation, 2);
@@ -667,7 +669,7 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
     child.gpr[9] = 0;
     assert_eq!(pool.call(&RAM, &mut child), Some(0));
     assert_eq!(
-        pool.prepare(1, &mut child_generation, &RAM, &mut child),
+        pool.prepare(2, &mut child_generation, &RAM, &mut child),
         Some(false)
     );
     assert_eq!(
@@ -675,7 +677,7 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
         Some(true)
     );
     let mut tid = [0; 4];
-    assert!(RAM.read(memory::shim_context(1), &mut tid));
+    assert!(RAM.read(memory::shim_context(2), &mut tid));
     assert_eq!(u32::from_le_bytes(tid), child_generation);
     regs.gpr[0] = 202;
     regs.gpr[5] = sp - 16;
@@ -683,7 +685,7 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
     regs.gpr[3] = 1;
     assert_eq!(pool.call(&RAM, &mut regs), Some(1));
     assert_eq!(
-        pool.prepare(1, &mut child_generation, &RAM, &mut child),
+        pool.prepare(2, &mut child_generation, &RAM, &mut child),
         Some(true)
     );
     child.gpr[0] = 60;

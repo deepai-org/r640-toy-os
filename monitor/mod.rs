@@ -261,7 +261,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, mut device: Option<&mut nic::Devi
         })?
     })
 }
-static ACTIVE_VCPUS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 use super::allocation::Allocation;
 
 static PLACEMENT: [core::sync::atomic::AtomicU32; 5] =
@@ -273,9 +273,9 @@ static REMAINING: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
 static QUANTA: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
-struct Manager { cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::RETIRE_BASE as usize + ROLES.len() }> }
+struct Manager { created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::RETIRE_BASE as usize + ROLES.len() }> }
 static MANAGER: super::lock::Lock<Manager> =
-    super::lock::Lock::new(Manager { cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
+    super::lock::Lock::new(Manager { created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
 impl Manager {
     fn configure(&mut self, hw: &vmx::Hardware, capacities: [usize; 5]) -> Option<Allocation<5>> {
@@ -317,6 +317,10 @@ impl Manager {
                 }
                 for (placement, mask) in PLACEMENT.iter().zip(allocation.masks) {
                     placement.store(mask, core::sync::atomic::Ordering::Release);
+                }
+                for (vm, count) in allocation.counts.iter().copied().enumerate() {
+                    let base = QUEUE_BASES[vm];
+                    self.created.get_mut(base..base.checked_add(count)?)?.fill(true);
                 }
                 return Some(allocation);
             }
@@ -372,9 +376,9 @@ impl Manager {
             Some(RuntimeRequest::Page { vm, index, writable }) =>
                 change_grant(vm, index, writable).map_or(u32::MAX, |()| 0),
             Some(RuntimeRequest::Create { vm, slot }) => {
-                let id = vm.checked_add(slot)?;
-                // The packed bootstrap layout has spare slots only in its last VM.
-                if vm != LINUX_ID || id != ACTIVE_VCPUS.load(core::sync::atomic::Ordering::Acquire) {
+                let id = QUEUE_BASES.get(vm)?.checked_add(slot)?;
+                // The grant bounds the slot within its VM. Retired VMCS backing stays reserved.
+                if *self.created.get(id)? {
                     u32::MAX
                 } else {
                     let _closed = TRANSLATIONS[vm].stop(crate::smp::kick);
@@ -383,9 +387,9 @@ impl Manager {
                     self.cpu.select()?; // VMCS initialization selected the new vCPU.
                     self.authority.install(REPLY_BASE as usize + slot, Right::Reply { mailbox: slot, vcpu: id })?;
                     ADMISSION[id].provision(false, false)?;
-                    REMAINING[vm].fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-                    ACTIVE_VCPUS.store(id + 1, core::sync::atomic::Ordering::Release);
-                    if DIAGNOSTIC { RAM[1].write(channel::TEST_REPORT + channel::REPORT_VCPUS + vm, &[(slot + 1) as u8]); }
+                    self.created[id] = true;
+                    let count = REMAINING[vm].fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
+                    if DIAGNOSTIC { RAM[1].write(channel::TEST_REPORT + channel::REPORT_VCPUS + vm, &[count as u8]); }
                     0
                 }
             }
@@ -475,7 +479,6 @@ impl Monitor {
         let allocation = MANAGER.wait(|manager| manager.configure(&hw, [1, 1, 1, 1, limit]))?;
         let linux_count = allocation.counts[LINUX_ID];
         THREADS.wait(|threads| threads.limit_before_start(linux_count))?;
-        ACTIVE_VCPUS.store(LINUX_ID + linux_count, core::sync::atomic::Ordering::Release);
         let mut dma_size = 0;
         for (i, role) in ROLES.into_iter().enumerate() {
             let initialize = |ept: &mut Ept| Some((ept.init(&RAM[i], role, IMAGES[i])?, ept.pointer()));
@@ -929,7 +932,7 @@ pub fn ap(index: usize) -> ! {
     if let Some(hw) = vmx::Hardware::enable(&mut vmxon, &mut tss, gdt) {
         // Pinned APs load their VMCS once. Pooled vCPUs attach on each claim.
         for id in 0..VCPUS {
-            if id < ACTIVE_VCPUS.load(core::sync::atomic::Ordering::Acquire) && affinity(id) == 1 << index
+            if ADMISSION[id].provisioned() && affinity(id) == 1 << index
                 && CPUS[id].with(|cpu| cpu.attach(&hw)).flatten().is_none()
             {
                 crate::cpu::halt(&(&vmxon, &tss));

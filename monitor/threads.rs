@@ -40,7 +40,7 @@ pub struct Threads {
     slots: [Thread; MAX_THREADS],
     active: usize,
     next_id: u32,
-    slot_limit: usize,
+    admitted: [bool; MAX_THREADS],
     actions: [[u8; 32]; 64],
 }
 impl Threads {
@@ -51,23 +51,24 @@ impl Threads {
         let mut slots = [const { Thread::empty() }; MAX_THREADS];
         slots[0].syscall = super::linux::Process::new(endpoint);
         slots[0].id = 1;
+        let mut admitted = [false; MAX_THREADS];
+        let mut i = 0;
+        while i < slot_limit { admitted[i] = true; i += 1; }
         Self {
             slots,
             active: 0,
             next_id: 2,
-            slot_limit,
+            admitted,
             actions: [[0; 32]; 64],
         }
     }
     pub fn limit_before_start(&mut self, count: usize) -> Option<()> {
-        if !(1..=self.slot_limit).contains(&count) || self.live_mask() != 1 { return None; }
-        self.slot_limit = count;
+        if !(1..=self.admitted.iter().take_while(|&&v| v).count()).contains(&count) || self.live_mask() != 1 { return None; }
+        self.admitted[count..].fill(false);
         Some(())
     }
     pub fn admit_slot(&mut self, slot: usize) -> Option<()> {
-        if slot < self.slot_limit { return Some(()); }
-        if slot != self.slot_limit || slot >= self.slots.len() { return None; }
-        self.slot_limit += 1;
+        *self.admitted.get_mut(slot)? = true;
         Some(())
     }
     pub fn live_mask(&self) -> usize {
@@ -197,7 +198,7 @@ impl Threads {
                 {
                     return Some(EINVAL);
                 }
-                let Some(i) = self.slots[..self.slot_limit].iter().position(|t| t.id == 0) else {
+                let Some(i) = self.slots.iter().zip(self.admitted).position(|(t, admitted)| admitted && t.id == 0) else {
                     return Some(EAGAIN);
                 };
                 let id = self.next_id;
