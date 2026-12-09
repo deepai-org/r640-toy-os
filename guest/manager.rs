@@ -34,7 +34,8 @@ pub fn run() -> ! {
         // thread per VM. Other workloads use the configured scheduling policy.
         let count = if slot == 4 && sql_test { 1 } else { capacity.min(policy::VCPUS[slot]) };
         counts[slot] = count;
-        for (op, value) in [(abi::SET_AFFINITY, mask), (abi::SET_QUANTUM, quantum), (abi::SET_COUNT, if slot == 4 { 1 } else { count })] {
+        let initial = if slot == 0 && !sql_test { 0 } else if slot == 4 { 1 } else { count };
+        for (op, value) in [(abi::SET_AFFINITY, mask), (abi::SET_QUANTUM, quantum), (abi::SET_COUNT, initial)] {
             assert_eq!(__cpuid_count(op + slot as u32, value).eax, 0);
         }
     }
@@ -88,6 +89,14 @@ pub fn run() -> ! {
         grant_reply(crate::link::channel::THREAD_SLOTS as u32 - 1, 3, 0);
     }
     __cpuid_count(abi::READY, 0);
+    if !sql_test && counts[0] != 0 {
+        let create_app = abi::CREATE_VM + abi::NAMESPACE_BASE;
+        assert_eq!(__cpuid_count(abi::REMAINING_COUNT, 0).eax, 0);
+        assert_eq!(__cpuid_count(create_app, 0).eax, 0);
+        #[cfg(linux_diagnostic)]
+        assert_eq!(__cpuid_count(create_app, 0).eax, u32::MAX);
+        assert_eq!(__cpuid_count(abi::RESUME, 0).eax, 0);
+    }
     for slot in (1..counts[4]).rev() {
         assert_eq!(__cpuid_count(abi::CREATE_VCPU + 4, slot).eax, 0);
         #[cfg(linux_diagnostic)]

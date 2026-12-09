@@ -381,19 +381,28 @@ impl Manager {
         use super::allocation::RuntimeRequest;
         let result = match RuntimeRequest::decode(&self.authority, op, value) {
             Some(RuntimeRequest::Wait) => { BELLS.wait(MANAGER_VCPU); 0 }
+            Some(RuntimeRequest::Page { vm, .. }) if !self.created[QUEUE_BASES[vm]] => u32::MAX,
             Some(RuntimeRequest::Page { vm, index, writable }) =>
                 change_grant(vm, index, writable).map_or(u32::MAX, |()| 0),
             Some(RuntimeRequest::Create { vm, slot }) => {
                 let id = QUEUE_BASES.get(vm)?.checked_add(slot)?;
                 // The grant bounds the slot within its VM. Retired VMCS backing stays reserved.
-                if !self.created[QUEUE_BASES[vm]] || *self.created.get(id)? {
+                let primary = slot == 0;
+                let eligible = if primary {
+                    matches!(ROLES[vm], Role::App | Role::Web) && affinity(id) != 0 && QUANTA[vm].load(Relaxed) != 0
+                } else { self.created[QUEUE_BASES[vm]] };
+                if !eligible || *self.created.get(id)? {
                     u32::MAX
                 } else {
                     let _closed = TRANSLATIONS[vm].stop(crate::smp::kick);
-                    let pointer = EPTS[vm].wait(|ept| ept.pointer());
+                    let pointer = EPTS[vm].wait(|ept| {
+                        if primary { ept.init(&RAM[vm], ROLES[vm], IMAGES[vm])?; }
+                        Some(ept.pointer())
+                    })?;
+                    if primary { check_tables(vm); }
                     init_vcpu(hw, vm, id, pointer, QUANTA[vm].load(Relaxed), true)?;
                     self.cpu.select()?; // VMCS initialization selected the new vCPU.
-                    ADMISSION[id].provision(false, false)?;
+                    ADMISSION[id].provision(false, primary)?;
                     self.created[id] = true;
                     let count = REMAINING[vm].fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
                     if DIAGNOSTIC { RAM[1].write(channel::TEST_REPORT + channel::REPORT_VCPUS + vm, &[count as u8]); }

@@ -27,6 +27,9 @@ impl RuntimeRequest {
             }});
         }
         match (op & !255, space.get(u64::from(op & 255))?) {
+            (CREATE_VM, Right::Namespace(vm))
+                if matches!(space.get(u64::from(value)), Some(Right::Schedule { vm: owner, vcpus: 1.., .. }) if owner == vm) =>
+                Some(Self::Create { vm, slot: 0 }),
             (CREATE_VCPU, Right::Schedule { vm, vcpus, .. }) if value > 0 && (value as usize) < vcpus =>
                 Some(Self::Create { vm, slot: value as usize }),
             (SUSPEND | RESUME, Right::Schedule { vm, vcpus, .. }) if (value as usize) < vcpus =>
@@ -173,6 +176,17 @@ pub fn unbind_reply<const S: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn creating_a_vm_requires_its_namespace_and_matching_schedule() {
+        let mut caps = Space::<3>::new();
+        caps.install(0, Right::Namespace(1)).unwrap();
+        caps.install(1, Right::Schedule { vm: 1, vcpus: 1, cores: 1 }).unwrap();
+        caps.install(2, Right::Schedule { vm: 2, vcpus: 1, cores: 1 }).unwrap();
+        assert_eq!(RuntimeRequest::decode(&caps, CREATE_VM, 1), Some(RuntimeRequest::Create { vm: 1, slot: 0 }));
+        for (op, value) in [(CREATE_VM, 2), (CREATE_VM | 1, 1), (CREATE_VM, u32::MAX)] {
+            assert_eq!(RuntimeRequest::decode(&caps, op, value), None);
+        }
+    }
     #[test]
     fn creation_publishes_only_the_requested_initial_state() {
         let slot = Admission::new();
