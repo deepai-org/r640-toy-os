@@ -241,7 +241,9 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert_ne!(entry(0x3000), dirs[2][0]);
             assert_eq!(dirs[2][0], 0x6000 | 0x27);
             ept.check_isolation(&RAM[i], role);
-            let boot = boot::Boot { image: std::array::from_fn(|n| entry(handoff + 8 * n)), variant: entry(handoff + core::mem::offset_of!(boot::Boot, variant)), ..Default::default() };
+            let boot = boot::Boot { image: std::array::from_fn(|n| entry(handoff + 8 * n)), variant: entry(handoff + core::mem::offset_of!(boot::Boot, variant)),
+                interpreter_entry: entry(handoff + core::mem::offset_of!(boot::Boot, interpreter_entry)), ..Default::default() };
+            assert_eq!(boot.first_pc(), Some(RAM[i].start(role).0));
             let mut words = [0; stack::STACK_WORDS];
             let sp = RAM[i].start(role).1 as usize;
             let mut strings = [0; 7680];

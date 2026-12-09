@@ -180,7 +180,7 @@ impl Hardware {
 }
 pub enum Entry {
     User((u64, u64)),
-    Supervisor { pc_sp: (u64, u64), args: [u64; 2] },
+    Supervisor((u64, u64)),
 }
 
 pub struct Cpu {
@@ -277,14 +277,9 @@ mod vmcs {
             entry: Entry,
             quantum: u32,
         ) -> Option<()> {
-            let supervisor = matches!(entry, Entry::Supervisor { .. });
+            let supervisor = matches!(entry, Entry::Supervisor(_));
             let start = match entry {
-                Entry::User(pc_sp) => pc_sp,
-                Entry::Supervisor { pc_sp, args: [rdi, rsi] } => {
-                    self.regs.gpr[5] = rdi;
-                    self.regs.gpr[4] = rsi;
-                    pc_sp
-                }
+                Entry::User(pc_sp) | Entry::Supervisor(pc_sp) => pc_sp,
             };
             self.quantum = quantum;
             self.alive = true;

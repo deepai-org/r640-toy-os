@@ -125,7 +125,7 @@ pub struct Ram(
     pub(super) super::package::Descriptors,
     AtomicU64, // EPT generation for this VM, including native images
 );
-const LINUX_SP: usize = STACK_TOP - 8192;
+const LINUX_SP: usize = boot::INITIAL_SP;
 pub const BOOT_INFO: usize = SHIM_STACK_TOP - PAGE;
 pub fn socket_endpoint(slot: usize) -> Option<super::channel::Endpoint<'static>> {
     if slot >= super::channel::THREAD_SLOTS {
@@ -852,6 +852,9 @@ impl Ept {
             for (i, value) in [phdr_address?, usize::from(u16_at(elf, 56)?),
                 interpreter_base, application_entry].into_iter().enumerate() {
                 ram.word(BOOT_INFO + core::mem::offset_of!(boot::Boot, image) + i * 8, value as u64);
+            }
+            if interpreter.is_some() {
+                ram.word(BOOT_INFO + core::mem::offset_of!(boot::Boot, interpreter_entry), entry as u64);
             }
             let shape = BOOT_INFO + core::mem::offset_of!(boot::Boot, paging);
             ram.word(shape, (ram.limit() / STACK_TOP) as u64);

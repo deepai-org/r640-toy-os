@@ -423,11 +423,7 @@ fn init_vcpu(hw: &vmx::Hardware, i: usize, id: usize, pointer: u64, quantum: u32
             pointer,
             if role.linux_abi() && id != i { memory::shim_paging::PROCESS_ROOT as u64 } else { 0x1000 },
             if role.linux_abi() && id == i {
-                let (rip, rsp) = RAM[i].start(role);
-                vmx::Entry::Supervisor {
-                    pc_sp: (memory::SHIM_ENTRY as u64, memory::SHIM_STACK_TOP as u64),
-                    args: [rip, rsp],
-                }
+                vmx::Entry::Supervisor((memory::SHIM_ENTRY as u64, memory::SHIM_STACK_TOP as u64))
             } else { vmx::Entry::User(RAM[i].start(role)) },
             quantum,
         )?;
