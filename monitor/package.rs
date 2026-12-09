@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 use super::memory::{workload::FILES, Ram};
-use super::socket_abi::{PREAD, READ};
+use super::kernel_requests::{PREAD, READ};
 use super::channel::PackageSlots;
 
 pub fn syscall(ram: &Ram, slots: &PackageSlots, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>> {

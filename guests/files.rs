@@ -8,7 +8,7 @@ mod package { include!(env!("WORKLOAD_FILES")); }
 const SQLITE_FILES: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"sqlite3");
 const RAM_FILE_CAPACITY: usize = if SQLITE_FILES { 64 * 1024 } else { 0 };
 static DB_FILES: [ram_file::Storage<RAM_FILE_CAPACITY>; 2] = [const { ram_file::Storage::new() }; 2];
-const HELLO: &[u8] = include_bytes!("../linux/python/www/hello.txt");
+const HELLO: &[u8] = include_bytes!("../workloads/python/www/hello.txt");
 // Independent 4-byte words make skipped, reordered or duplicated chunks detectable.
 const TRANSFER: &[u8] = &{
     const SIZE: usize = if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"nginx") || matches!(env!("LINUX_MODE").as_bytes(), b"tls-server") { 128 * 1024 } else { 0 };
@@ -131,15 +131,15 @@ impl Node {
         match self {
             Self::TlsIdentity => Some(include_bytes!(env!("TLS_IDENTITY"))),
             Self::TlsCa => Some(include_bytes!(env!("TLS_CA"))),
-            Self::ContentionScript => Some(include_bytes!("../linux/server_workloads/contend.sql")),
+            Self::ContentionScript => Some(include_bytes!("../workloads/server_binaries/contend.sql")),
             Self::Authorized => Some(include_bytes!(env!("AUTHORIZED_KEYS"))),
             Self::Shells => Some(b"/bin/bash\n"),
             Self::Passwd => Some(b"toy:x:65534:65534:Toy user:/auth:/bin/bash\n"),
             Self::Null => Some(b""),
             Self::Hello => Some(HELLO),
-            Self::ProxyConfig => Some(include_bytes!("../linux/server_workloads/haproxy.cfg")),
+            Self::ProxyConfig => Some(include_bytes!("../workloads/server_binaries/haproxy.cfg")),
             Self::Transfer => Some(TRANSFER),
-            Self::NginxConfig => Some(include_bytes!("../linux/server_workloads/nginx.conf")),
+            Self::NginxConfig => Some(include_bytes!("../workloads/server_binaries/nginx.conf")),
             Self::Library => Some(&LIBRARY),
             _ => None,
         }

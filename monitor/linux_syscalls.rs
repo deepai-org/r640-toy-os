@@ -4,7 +4,7 @@ const MAP_FIXED: u64 = 0x10;
 use super::{
     channel::Received,
     memory::{socket_endpoint, Ram},
-    socket_abi::*,
+    kernel_requests::*,
     vmx,
 };
 

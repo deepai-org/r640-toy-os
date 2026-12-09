@@ -15,9 +15,9 @@ static MAILBOXES: [Mailbox; MAILBOX_COUNT] = [const { Mailbox::empty() }; MAILBO
 pub const DMA: usize = 0x18_0000;
 pub const STACK_TOP: usize = 0x20_0000;
 #[allow(dead_code)]
-#[path = "../linux/shim/paging.rs"]
+#[path = "../linux_compat/paging.rs"]
 pub mod shim_paging;
-#[path = "../linux/shim/boot.rs"]
+#[path = "../linux_compat/boot.rs"]
 pub mod boot;
 pub const BOOT_ROOT: usize = PAGE;
 const BOOT_LEAF: usize = shim_paging::PROCESS_ROOT + shim_paging::DIRECTORY_PAGES * PAGE;
@@ -688,7 +688,7 @@ impl Ept {
     // The caller holds this VM's translation rendezvous. The reserved frame
     // remains owned by this RAM even while unmapped, and has no DMA grant.
     pub fn set_grant(&self, ram: &Ram, index: usize, writable: Option<bool>) -> Option<()> {
-        use super::manager_abi::{PAGE_SLOTS, PAGE_WINDOW};
+        use super::resource_manager_calls::{PAGE_SLOTS, PAGE_WINDOW};
         if index >= PAGE_SLOTS { return None; }
         let address = PAGE_WINDOW + index * PAGE;
         let page = address / PAGE;
@@ -704,7 +704,7 @@ impl Ept {
         Some(())
     }
     fn map(&mut self, ram: &Ram, addr: usize, end: usize, perms: Perms) -> Option<()> {
-        use super::manager_abi::{PAGE_SLOTS, PAGE_WINDOW};
+        use super::resource_manager_calls::{PAGE_SLOTS, PAGE_WINDOW};
         if (addr < PAGE_WINDOW + PAGE_SLOTS * PAGE && end > PAGE_WINDOW)
             || addr % PAGE != 0
             || end > ram.limit()

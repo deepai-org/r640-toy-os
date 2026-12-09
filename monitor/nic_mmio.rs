@@ -21,7 +21,7 @@ const RING_LENGTH: usize = 0x08;
 const HEAD: usize = 0x10;
 const TAIL: usize = 0x18;
 const QUEUE_CONTROL: usize = 0x28;
-use super::nic_abi::RING_BYTES;
+use super::nic_driver_calls::RING_BYTES;
 const BUFFER: usize = 2048;
 const QUEUE_ENABLE: u32 = 1 << 25;
 const SRRCTL_ADVANCED_ONE_BUFFER: u32 = 1 << 25;
@@ -107,7 +107,7 @@ impl Device {
         })
     }
     pub fn call(&mut self, op: u32) -> Option<u64> {
-        use super::nic_abi::*;
+        use super::nic_driver_calls::*;
         if op == START && !self.started {
             let port = &self.port;
             port.regs

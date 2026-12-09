@@ -11,7 +11,7 @@ Build from the repository root. Use an output directory outside the build
 context. Set TOY_IPV4 to the guest IPv4 address in network byte order.
 
 ```sh
-docker buildx build -o type=local,dest=/tmp/r640-node linux/node
+docker buildx build -o type=local,dest=/tmp/r640-node workloads/node
 docker buildx build --build-context linux-payload=/tmp/r640-node \
   --build-arg LINUX_EXECUTABLE=node --build-arg TOY_IPV4=0xc0a801fd \
   -o type=local,dest=/tmp/r640-node-efi .
@@ -23,7 +23,7 @@ the served file, a missing file, and two overlapping HTTP connections.
 
 ```sh
 curl -i http://192.168.1.253:8080/hello.txt
-python3 linux/python/check-files.py 192.168.1.253 --overlap --node-version v22.23.5
+python3 workloads/python/check-files.py 192.168.1.253 --overlap --node-version v22.23.5
 ```
 
 The kernel sibling owns the bounded epoll, notification pipe and eventfd
@@ -36,7 +36,7 @@ and native addons require separate compatibility work.
 The file server exposes the executable name and size for the runtime’s self-open during bootstrap. Reading the ELF through that descriptor returns EOPNOTSUPP.
 
 For a quick payload test on the arm64 development VM, run
-`sudo linux/node/check-qemu.sh /tmp/r640-node/node`. It starts QEMU user
+`sudo workloads/node/check-qemu.sh /tmp/r640-node/node`. It starts QEMU user
 mode as UID 65534 in a temporary filesystem and a private loopback network,
 forces V8 to optimize a function, verifies its result and optimization status,
 then checks the file, 404, runtime version and overlapping clients.
@@ -83,7 +83,7 @@ The original PXE configuration was restored after the transfer.
 
 Build a `test-image` with the Node payload, `LINUX_DIAGNOSTIC=1` and
 `LINUX_MODE=jit-bench`. Once booted, run
-`python3 linux/node/measure-jit.py ADDRESS`. Each of three HTTP requests
+`python3 workloads/node/measure-jit.py ADDRESS`. Each of three HTTP requests
 forces V8 to optimize, execute and deoptimize a function 512 times. Every
 iteration verifies optimized status, and the client verifies the checksum.
 The monitor counts actual changes between writable and executable EPT leaves.
@@ -98,7 +98,7 @@ after mmap, mprotect, munmap, brk, madvise and handled JIT faults while it
 holds the translation rendezvous for the multivCPU Linux VM. Other Linux
 roles have a single vCPU. An assertion failure halts the checking core before
 the affected VM can resume. Read completed walks with
-`python3 tools/guest_status.py ADDRESS --jit`. The production build rejects
+`python3 diagnostics/guest_status.py ADDRESS --jit`. The production build rejects
 this option. The walker reads page tables in RAM; it cannot inspect a core's
 translation cache.
 

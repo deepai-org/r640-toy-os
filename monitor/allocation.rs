@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use super::{
     capability::{Right, Space},
-    manager_abi::*,
+    resource_manager_calls::*,
 };
 
 const REPLY_BASE: usize = 16;

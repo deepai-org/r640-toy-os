@@ -1,6 +1,6 @@
 # Static Linux workloads
 
-Run `linux/server_workloads/fetch.sh /tmp/toy-payloads` with curl, sha256sum and UPX on
+Run `workloads/server_binaries/fetch.sh /tmp/toy-payloads` with curl, sha256sum and UPX on
 the build host. The script verifies the published x86-64 ELF payloads before
 installing them. SQLite is distributed UPX-packed and unpacked before boot
 so its startup needs no executable anonymous mappings.
@@ -18,7 +18,7 @@ and maximum. The toy OS diagnostic report showed stdout `42\n` and exit
 status 0. SQLite also reported that the optional per-user startup file
 could not be located. The database is in memory.
 
-    python3 tools/guest_status.py 192.168.1.253
+    python3 diagnostics/guest_status.py 192.168.1.253
 
 On the same R640, the pinned nginx 1.31.6 binary served an HTTP 200 with
 the body `nginx on toy OS` over the LAN address on port 8080. The Bash image
@@ -67,7 +67,7 @@ Build with `LINUX_EXECUTABLE=redis-server` and set `LINUX_BIND` to the
 guest's LAN address. The startup arguments select port 8080, an 8 MiB Redis
 data limit, and in-memory operation with snapshots and AOF disabled.
 
-    python3 linux/server_workloads/check-server.py redis "$R640"
+    python3 workloads/server_binaries/check-server.py redis "$R640"
 
 On DV768M2, Redis 6.2.5 started its three background workers in a 64 MiB
 guest. A LAN client received PONG, stored a key, and read its exact value
@@ -88,8 +88,8 @@ The test configuration listens on port 8080 and uses the nginx upstream at
 own `TOY_IPV4`. Build the proxy with `LINUX_EXECUTABLE=haproxy` and its
 own address. Both machines must be able to reach each other over IPv4.
 
-    python3 linux/server_workloads/check-transfer.py 192.168.1.9
-    python3 linux/server_workloads/check-transfer.py 192.168.1.253
+    python3 workloads/server_binaries/check-transfer.py 192.168.1.9
+    python3 workloads/server_binaries/check-transfer.py 192.168.1.253
 
 The client sets a small receive window before connecting, reads 65,536 bytes,
 pauses for two seconds and verifies the entire 131,072-byte file against an
@@ -120,7 +120,7 @@ ordinary SQLite Unix VFS and runs an integrity check. Its observed output:
     recovered=17 count=12
     ok
 
-Read the output with `python3 tools/guest_status.py "$R640" --files --threads`.
+Read the output with `python3 diagnostics/guest_status.py "$R640" --files --threads`.
 This verifies process interruption and rollback while the RAM filesystem
 stays powered. Rebooting the machine discards both files.
 
@@ -132,12 +132,12 @@ can be collected from a diagnostic image built with `LINUX_DIAGNOSTIC=1`.
 
 | Executable | Mode | How to check the workload |
 |---|---|---|
-| `memcached` | Default, then `memcached-two` | Run `python3 linux/server_workloads/check-memcached.py HOST` for each image. Client B must finish while A's receive queue is stalled, then A must receive all sixteen 32 KiB values. |
-| `sqlite3` | `sqlite-contention` | Read `tools/guest_status.py HOST --files --threads`. The reader must print `before=17`, report a locked database (SQLite code 5), then print `committed=42` and `ok` from the same process. |
+| `memcached` | Default, then `memcached-two` | Run `python3 workloads/server_binaries/check-memcached.py HOST` for each image. Client B must finish while A's receive queue is stalled, then A must receive all sixteen 32 KiB values. |
+| `sqlite3` | `sqlite-contention` | Read `diagnostics/guest_status.py HOST --files --threads`. The reader must print `before=17`, report a locked database (SQLite code 5), then print `committed=42` and `ok` from the same process. |
 | `openssl` | `tls-server` | Boot on 192.168.1.9. The published OpenSSL CLI serves the 128 KiB fixture on port 8080 using `s_server -WWW`. |
-| `openssl` | `tls-client`, then `tls-client-wrong` | Boot on the other R640. Run `python3 linux/server_workloads/check-tls.py HOST` for the first image and repeat with `--wrong-hostname` for the second. |
+| `openssl` | `tls-client`, then `tls-client-wrong` | Boot on the other R640. Run `python3 workloads/server_binaries/check-tls.py HOST` for the first image and repeat with `--wrong-hostname` for the second. |
 
-Generate the TLS material with `linux/server_workloads/make-tls-fixture.sh NEW_DIRECTORY`.
+Generate the TLS material with `workloads/server_binaries/make-tls-fixture.sh NEW_DIRECTORY`.
 Pass `--secret id=tls_identity,src=NEW_DIRECTORY/identity.pem` to the server
 Docker build and `--secret id=tls_ca,src=NEW_DIRECTORY/ca.pem` to both client
 builds. The server image contains its temporary private key. Keep that image

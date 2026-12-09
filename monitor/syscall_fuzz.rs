@@ -4,7 +4,7 @@ use super::{
     channel::{Direction, Endpoint, Received, Role},
     linux_syscalls::Process,
     memory::{self, Ept, Ram, PAGE, STACK_TOP},
-    socket_abi::{HEADER, LIMIT},
+    kernel_requests::{HEADER, LIMIT},
     threads::Threads,
     vmx::Registers,
 };

@@ -159,7 +159,7 @@ impl Ept {
                 if role.linux_abi() && page >= ram.heap_end() {
                     assert_eq!(leaf, 0, "ordinary RAM beyond manager heap grant");
                 }
-                use super::super::manager_abi::{PAGE_SLOTS, PAGE_WINDOW};
+                use super::super::resource_manager_calls::{PAGE_SLOTS, PAGE_WINDOW};
                 if (PAGE_WINDOW..PAGE_WINDOW + PAGE_SLOTS * PAGE).contains(&gpa) {
                     let rights = ram.1[gpa / PAGE].load(Relaxed);
                     assert!(matches!(rights, 0 | 1 | 3));

@@ -103,16 +103,16 @@ pub fn prepare(
                     b"--max-old-space-size=12",
                     b"-e",
                     if option_env!("LINUX_DIAGNOSTIC") == Some("1") && option_env!("LINUX_MODE") == Some("jit-bench") {
-                        include_bytes!("../node/jit-bench.js")
+                        include_bytes!("../workloads/node/jit-bench.js")
                     } else if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
                         concat!(
-                            include_str!("../node/jit-check.js"),
+                            include_str!("../workloads/node/jit-check.js"),
                             "\n",
-                            include_str!("../node/http.js")
+                            include_str!("../workloads/node/http.js")
                         )
                         .as_bytes()
                     } else {
-                        include_bytes!("../node/http.js")
+                        include_bytes!("../workloads/node/http.js")
                     },
                 ],
                 Some("python") => match option_env!("LINUX_MODE") {
@@ -121,14 +121,14 @@ pub fn prepare(
                         b"-I",
                         b"-S",
                         b"-c",
-                        include_bytes!("../python/socket_http.py"),
+                        include_bytes!("../workloads/python/socket_http.py"),
                     ],
                     Some("file") => &[
                         b"/python",
                         b"-I",
                         b"-S",
                         b"-c",
-                        include_bytes!("../python/single-http.py"),
+                        include_bytes!("../workloads/python/single-http.py"),
                         env!("LINUX_BIND").as_bytes(),
                     ],
                     Some("threaded") => &[

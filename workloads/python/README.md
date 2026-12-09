@@ -3,11 +3,11 @@
 Build on the arm64 Docker development VM. The native CPython runs the
 build-time generators. GCC cross-compiles the static x86-64 Linux executable.
 
-    docker buildx build -f linux/python/Dockerfile --output type=local,dest=/tmp/toy-python linux/python
+    docker buildx build -f workloads/python/Dockerfile --output type=local,dest=/tmp/toy-python workloads/python
 
 On x86-64 Linux with strace and sudo, run:
 
-    linux/python/verify-linux.sh /tmp/toy-python/python /tmp/toy-python.trace
+    workloads/python/verify-linux.sh /tmp/toy-python/python /tmp/toy-python.trace
 
 The verifier runs the interpreter as UID and GID 65534 inside a fresh
 root containing only the executable. The frozen startup codecs allow the
@@ -39,7 +39,7 @@ The diagnostic kernel reports the Linux guest's first ENOSYS, exit status
 and the last 256 bytes of each standard output stream over the lab UDP port.
 Use only on an isolated lab network. Query it with:
 
-    python3 tools/guest_status.py SERVER_IP
+    python3 diagnostics/guest_status.py SERVER_IP
 
 The standalone process-break probe exited zero on R640 DV768M2 under the toy
 OS. The test separately verified a zeroed page after shrinking and growing
@@ -94,13 +94,13 @@ run. Each Linux thread slot now has its own IPC endpoint, so each can have one o
 
 To rebuild the stock CLI image for this server from the repository root:
 
-    docker buildx build -f linux/python/Dockerfile --target http-python \
-      -o type=local,dest=/tmp/toy-http-python linux/python
+    docker buildx build -f workloads/python/Dockerfile --target http-python \
+      -o type=local,dest=/tmp/toy-http-python workloads/python
     docker buildx build --build-context linux-payload=/tmp/toy-http-python \
       --build-arg LINUX_EXECUTABLE=python --build-arg LINUX_MODE=threaded \
       --build-arg LINUX_BIND=192.168.1.253 --build-arg TOY_IPV4=0xc0a801fd \
       -o type=local,dest=/tmp/toy-stock-server .
-    python3 linux/python/check-files.py 192.168.1.253 --overlap
+    python3 workloads/python/check-files.py 192.168.1.253 --overlap
 
 The shared-core probe on DV768M2 exited zero after checking a poll timeout,
 EAGAIN on nonblocking accept, and reading and changing the listener flags.
@@ -119,13 +119,13 @@ Python sources and encodings needed by this demo. The kernel sibling serves it
 read-only at `/lib/python312.zip`. The archive is packaged with the x86-64
 interpreter, so cross-platform Docker builders need amd64 emulation.
 
-    docker buildx build -f linux/python/upstream.Dockerfile \
-      -o type=local,dest=/tmp/toy-upstream-python linux/python
+    docker buildx build -f workloads/python/upstream.Dockerfile \
+      -o type=local,dest=/tmp/toy-upstream-python workloads/python
     docker buildx build --build-context linux-payload=/tmp/toy-upstream-python \
       --build-arg LINUX_EXECUTABLE=python --build-arg LINUX_MODE=threaded \
       --build-arg LINUX_BIND=192.168.1.253 --build-arg TOY_IPV4=0xc0a801fd \
       -o type=local,dest=/tmp/toy-upstream-efi .
-    python3 linux/python/check-files.py 192.168.1.253 --overlap
+    python3 workloads/python/check-files.py 192.168.1.253 --overlap
 
 The lab address and port belong to DV768M2. Both build commands run from
 the repository root. Run the last command after booting the EFI image.

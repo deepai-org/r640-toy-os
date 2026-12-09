@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-#[path = "../abi/manager_abi.rs"]
+#[path = "../monitor/resource_manager_calls.rs"]
 mod abi;
 #[path = "scheduling_policy.rs"]
 mod scheduling_policy;
 #[allow(dead_code)]
-#[path = "../linux/shim/boot.rs"]
+#[path = "../linux_compat/boot.rs"]
 mod boot;
 use core::arch::x86_64::__cpuid_count;
 

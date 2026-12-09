@@ -5,9 +5,10 @@ RUN rustup component add clippy && rustup target add x86_64-unknown-uefi x86_64-
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-COPY linux ./linux
-RUN linux/build_linux_payload.sh /tmp/linux
-COPY abi ./abi
+COPY workloads ./workloads
+COPY linux_compat ./linux_compat
+RUN workloads/musl_http_server/build_musl_http_server.sh /tmp/linux
+COPY ipc ./ipc
 COPY guests ./guests
 COPY monitor ./monitor
 COPY --from=linux-payload / /tmp/extra-linux/
@@ -29,7 +30,7 @@ ARG TOY_IPV4=0x0a00020f
 ENV SHIM_IMAGE=/tmp/linux/shim.bin
 ENV RUSTFLAGS="-C link-arg=/timestamp:0"
 RUN --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
-    export WORKLOAD_FILES=/tmp/workload-files.rs && python3 linux/ubuntu/package.py /tmp/extra-linux "$WORKLOAD_FILES" "$LINUX_EXECUTABLE" && \
+    export WORKLOAD_FILES=/tmp/workload-files.rs && python3 workloads/embed_workload_files.py /tmp/extra-linux "$WORKLOAD_FILES" "$LINUX_EXECUTABLE" && \
     export TLS_IDENTITY=/dev/null TLS_CA=/dev/null && \
     case "$LINUX_MODE" in tls-server) export TLS_IDENTITY=/run/secrets/tls_identity && test -s "$TLS_IDENTITY";; tls-client*) export TLS_CA=/run/secrets/tls_ca && test -s "$TLS_CA";; esac && \
     export SHELL_ELF=/tmp/shell.elf AUTHORIZED_KEYS=/tmp/authorized_keys && touch "$SHELL_ELF" "$AUTHORIZED_KEYS" && \
@@ -37,7 +38,7 @@ RUN --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
     export PYTHON_ZIP=/tmp/extra-linux/python312.zip && \
     if [ ! -f "$PYTHON_ZIP" ]; then touch "$PYTHON_ZIP"; fi && \
     if [ "$LINUX_EXECUTABLE" = node ]; then export NODE_FILE_SIZE=$(wc -c </tmp/extra-linux/node); fi && \
-    linux/build_linux_payload.sh /tmp/linux shim && TOY_IPV4=$TOY_IPV4 guests/build_guests.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
+    linux_compat/build_shim.sh /tmp/linux && TOY_IPV4=$TOY_IPV4 guests/build_guests.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
     if [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \
     for socket_mode in httpd dropbearmulti; do \
         LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \

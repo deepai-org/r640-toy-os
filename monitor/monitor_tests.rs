@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #[allow(dead_code)] // The host tests supply safe byte slices in place of firmware.
 mod acpi;
-#[path = "../linux/shim/stack.rs"]
+#[path = "../linux_compat/stack.rs"]
 mod stack;
-#[path = "../linux/shim/shim_syscalls.rs"]
+#[path = "../linux_compat/shim_syscalls.rs"]
 mod shim_syscalls;
 use memory::boot;
-#[path = "../linux/shim/launch.rs"]
+#[path = "../linux_compat/launch.rs"]
 mod launch;
 mod capability;
-#[path = "../abi/manager_abi.rs"]
-mod manager_abi;
+mod resource_manager_calls;
 mod allocation;
 #[allow(dead_code)]
-#[path = "../abi/channel.rs"]
+#[path = "../ipc/mailboxes.rs"]
 mod channel;
 mod lock;
 #[allow(dead_code)]
@@ -72,7 +71,7 @@ fn suspension_covers_a_core_that_observed_readiness_before_the_stop() {
 #[test]
 fn last_page_handle_revokes_the_live_ept_leaf() {
     use capability::{Right, Space, Transfer};
-    use manager_abi::PAGE_WINDOW;
+    use resource_manager_calls::PAGE_WINDOW;
     static RAM: Ram = Ram::new();
     let mut ept = Ept::new();
     let role = channel::Role::Manager;
@@ -99,7 +98,7 @@ fn last_page_handle_revokes_the_live_ept_leaf() {
 
 #[test]
 fn reserved_page_permissions_follow_the_grant_and_retain_private_contents() {
-    use manager_abi::{PAGE_SLOTS, PAGE_WINDOW};
+    use resource_manager_calls::{PAGE_SLOTS, PAGE_WINDOW};
     static RAM: Ram = Ram::new();
     let mut ept = Ept::new();
     let role = channel::Role::Manager;
@@ -520,11 +519,10 @@ fn concurrent_mailbox_preserves_sequence_and_payload() {
 }
 
 #[allow(dead_code)]
-#[path = "../abi/nic_abi.rs"]
-mod nic_abi;
+mod nic_driver_calls;
 #[test]
 fn nic_calls_only_select_existing_queue_tails() {
-    use nic_abi::*;
+    use nic_driver_calls::*;
     for i in 0..16 {
         assert_eq!(decode_tail(1 + i), Some((Queue::Rx, i)));
         assert_eq!(decode_tail(17 + i), Some((Queue::Tx, i)));
@@ -555,8 +553,8 @@ fn host_interrupts_are_distinguished_from_guest_faults() {
 }
 
 mod linux_syscalls;
-#[path = "../abi/socket_abi.rs"]
-mod socket_abi;
+#[path = "../guests/kernel_requests.rs"]
+mod kernel_requests;
 // Host tests run the production syscall dispatcher without entering VMX.
 mod threads;
 mod vmx {
@@ -616,14 +614,14 @@ fn immutable_file_checks_access_mode_offset_eof_and_missing_paths() {
     assert_eq!(files.open(cwd, path, 1), -30);
     assert_eq!(files.open(cwd, b"/www/missing.txt", 0), -2);
     assert_eq!(files.open(cwd, path, 0x80000), files::FILE_FD as i64);
-    let mut st = [0xff; socket_abi::STAT_BYTES];
+    let mut st = [0xff; kernel_requests::STAT_BYTES];
     assert_eq!(files.stat(files::FILE_FD, b"", 0x1000, &mut st), 0);
     assert_eq!(u32::from_le_bytes(st[24..28].try_into().unwrap()), 0o100444);
     let mut bytes = [0; 64];
     assert_eq!(files.read(files::FILE_FD, &mut bytes[..5]), Ok(5));
     let n = files.read(files::FILE_FD, &mut bytes[5..]).unwrap() + 5;
     assert_eq!(u64::from_le_bytes(st[48..56].try_into().unwrap()), n as u64);
-    assert_eq!(&bytes[..n], include_bytes!("../linux/python/www/hello.txt"));
+    assert_eq!(&bytes[..n], include_bytes!("../workloads/python/www/hello.txt"));
     assert_eq!(files.read(files::FILE_FD, &mut bytes), Ok(0));
     assert_eq!(files.close(files::FILE_FD), 0);
     assert_eq!(files.read(files::FILE_FD, &mut bytes), Err(-9));

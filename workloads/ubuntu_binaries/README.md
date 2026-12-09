@@ -4,14 +4,14 @@ The fixture extracts Ubuntu 24.04's amd64 grep and sed, their ELF interpreter
 and their shared objects. The binaries are copied directly from the pinned
 Ubuntu image. Build from the repository root:
 
-    docker buildx build --platform linux/amd64 --output type=local,dest=/tmp/ubuntu-payload linux/ubuntu
+    docker buildx build --platform linux/amd64 --output type=local,dest=/tmp/ubuntu-payload workloads/ubuntu_binaries
     docker buildx build --build-context linux-payload=/tmp/ubuntu-payload \
       --build-arg LINUX_EXECUTABLE=grep --build-arg LINUX_DIAGNOSTIC=1 \
       --target test-image --output type=local,dest=/tmp/ubuntu-grep .
 
 Use the same second command with `LINUX_EXECUTABLE=sed` and a separate output
 directory for sed. Set the usual network build arguments for a physical R640.
-Read the process output and exit status with `tools/guest_status.py HOST`.
+Read the process output and exit status with `diagnostics/guest_status.py HOST`.
 
 Each row of `files.list` gives an absolute guest path and the source filename
 in the payload directory. The executable supplies its interpreter path in
@@ -28,7 +28,7 @@ loader or libraries.
 
 The grep fixture uses a PCRE2 lookbehind to extract `R640` from the kernel
 guest's sample file. The sed fixture replaces `Python` with `Ubuntu` in that
-file. Save the status report and run `python3 linux/ubuntu/verify.py grep REPORT`
+file. Save the status report and run `python3 workloads/ubuntu_binaries/verify.py grep REPORT`
 (or `sed REPORT`) to check exact stdout, stderr and process exit status. For
 the negative control, remove the libpcre2 row from the staged payload's
 `files.list`, rebuild the grep image and run the verifier with `missing-pcre2`.
@@ -45,7 +45,7 @@ For the syscall benchmark, pass `--target syscall-benchmark` to the Ubuntu
 payload build above, then build the test image with `LINUX_EXECUTABLE=mawk`
 and that payload directory. Ubuntu's mawk opens, reads, validates and closes
 the same short file 20,000 times. Check stdout for 20000 and exit status 0.
-`tools/guest_status.py HOST --scheduler --sockets` reports first Linux entry
+`diagnostics/guest_status.py HOST --scheduler --sockets` reports first Linux entry
 to process exit in milliseconds, plus kernel call counts. This excludes PXE
 and firmware boot time.
 

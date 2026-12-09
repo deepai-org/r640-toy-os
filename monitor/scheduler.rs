@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-use super::{channel, vmcs_fields, interrupt, memory, nic_mmio, nic_abi, platform, vmx, vtd};
+use super::{channel, vmcs_fields, interrupt, memory, nic_mmio, nic_driver_calls, platform, vmx, vtd};
 use super::capability::{BankReservation, Right, Space};
 use channel::{Role, SQL_RECOVERY_TEST};
 use core::sync::atomic::Ordering::Relaxed;
@@ -250,7 +250,7 @@ static MANAGER: super::lock::Lock<Manager> =
 static MANAGER_RAM: Ram = Ram::new();
 impl Manager {
     fn configure(&mut self, hw: &vmx::Hardware, capacities: [usize; 5]) -> Option<()> {
-        use super::manager_abi::*;
+        use super::resource_manager_calls::*;
         self.authority.install(WAIT_SLOT as usize, Right::Wait)?;
         for (vm, vcpus) in capacities.into_iter().enumerate() {
             let cores = if ROLES[vm] == Role::Nic {
@@ -279,7 +279,7 @@ impl Manager {
         self.cpu.init(hw, self.ept.pointer(), None, vmx::Entry::User(MANAGER_RAM.start(Role::Manager)), 64000)
     }
     fn reply_binding(&mut self, op: u32, value: u32) -> Option<u32> {
-        if op & !255 == super::manager_abi::UNBIND_REPLY {
+        if op & !255 == super::resource_manager_calls::UNBIND_REPLY {
             if value != 0 { return None; }
             super::allocation::unbind_reply(&mut self.authority, op & 255, |right|
                 CAPS.iter().any(|caps| caps.wait(|space| space.contains(right))))?;
@@ -291,7 +291,7 @@ impl Manager {
     fn transfer(&self, op: u32, operand: u32) -> Option<u32> {
         let t = super::capability::Transfer::resolve(&self.authority, u64::from(op & 255), operand)?;
         let caps = CAPS.get(t.vm)?;
-        if op & !255 == super::manager_abi::REVOKE {
+        if op & !255 == super::resource_manager_calls::REVOKE {
             let _closed = t.is_page().then(|| TRANSLATIONS[t.vm].stop(crate::smp::kick));
             caps.wait(|space| t.revoke(space, |index|
                 EPTS[t.vm].wait(|ept| ept.set_grant(&RAM[t.vm], index, None))))?;
@@ -303,7 +303,7 @@ impl Manager {
     // The manager stays on the boot core. Its VMCS remains active on that
     // core and run() selects it again after other vCPUs have used the CPU.
     fn step(&mut self, hw: &vmx::Hardware, changed: bool, nic: &mut NicSlot) -> Option<()> {
-        use super::manager_abi::*;
+        use super::resource_manager_calls::*;
         match self.cpu.run(changed)? {
             (52, true) => return Some(()),
             (10, true) => (),
@@ -857,7 +857,7 @@ fn step(
     const CPUID_EXIT: u64 = 10;
     let caps = &CAPS[id.min(LINUX_ID)];
     if ring3 && reason == CPUID_EXIT {
-        use super::manager_abi::{MAP_READ, MAP_WRITE, UNMAP};
+        use super::resource_manager_calls::{MAP_READ, MAP_WRITE, UNMAP};
         let op = cpu.regs.gpr[0] as u32;
         if matches!(op & !255, MAP_READ | MAP_WRITE | UNMAP) {
             let vm = id.min(LINUX_ID);
@@ -925,7 +925,7 @@ fn step(
         cpu.regs.gpr[..4].copy_from_slice(&[eax, ebx, ecx, edx].map(u64::from));
         return vmx::advance();
     }
-    if ring3 && reason == CPUID_EXIT && cpu.regs.gpr[0] as u32 == nic_abi::LEAF && caps.wait(|space| space.get(0)) == Some(Right::Device)
+    if ring3 && reason == CPUID_EXIT && cpu.regs.gpr[0] as u32 == nic_driver_calls::LEAF && caps.wait(|space| space.get(0)) == Some(Right::Device)
     {
         if let Some(result) = device.and_then(|d| d.call(cpu.regs.gpr[2] as u32)) {
             cpu.regs.gpr[0] = u64::from(result as u32);

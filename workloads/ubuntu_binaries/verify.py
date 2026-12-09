@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check a tools/guest_status.py report for an Ubuntu workload."""
+"""Check a diagnostics/guest_status.py report for an Ubuntu workload."""
 import argparse
 import ast
 from pathlib import Path

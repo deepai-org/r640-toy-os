@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-#[path = "../abi/channel.rs"]
+#[path = "../ipc/mailboxes.rs"]
 #[allow(dead_code)]
 pub(crate) mod channel;
 use channel::{Direction, Endpoint, Page, MAX_FRAME};

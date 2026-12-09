@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 #![allow(dead_code)]
-#[path = "../abi/socket_abi.rs"]
+#[path = "kernel_requests.rs"]
 mod abi;
 mod events;
 mod files;
