@@ -22,7 +22,7 @@ pub extern "C" fn startup_stack_writable(table: &paging::LeafTable) -> bool {
 
 #[no_mangle]
 pub extern "C" fn initial_stack(out: &mut launch::InitialStack, boot: &boot::Boot, dispositions: &mut shim_syscalls::Dispositions, first: &mut shim_syscalls::ThreadContext) -> u64 {
-    *first = shim_syscalls::ThreadContext { tid: 1, ..Default::default() };
+    *first = shim_syscalls::ThreadContext { tid: 1, pid: 1, ..Default::default() };
     dispositions.fill(shim_syscalls::SignalAction::default());
     out.initialize(boot).and_then(|()| boot.first_pc()).unwrap_or(0)
 }

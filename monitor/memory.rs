@@ -23,6 +23,9 @@ pub const BOOT_ROOT: usize = PAGE;
 const BOOT_LEAF: usize = shim_paging::PROCESS_ROOT + shim_paging::DIRECTORY_PAGES * PAGE;
 // Reserve a 16-byte aligned header above the hardware interrupt frame.
 pub fn shim_context(slot: usize) -> usize { trap_stack_top(slot) - core::mem::size_of::<super::shim_syscalls::ThreadContext>() }
+pub fn process_ids_slot(slot: usize) -> usize {
+    shim_context(slot) + core::mem::offset_of!(super::shim_syscalls::ThreadContext, pid)
+}
 pub fn clear_tid_slot(slot: usize) -> usize {
     shim_context(slot) + core::mem::offset_of!(super::shim_syscalls::ThreadContext, clear_tid)
 }
@@ -63,7 +66,7 @@ const LIBRARY_BYTES: usize = include_bytes!(env!("PYTHON_ZIP")).len();
 pub(super) static JIT_PUBLISH: AtomicU64 = AtomicU64::new(0);
 pub(super) static JIT_REOPEN: AtomicU64 = AtomicU64::new(0);
 pub const NODE: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node");
-pub const LINUX_END: usize = if NODE || matches!(env!("LINUX_MODE").as_bytes(), b"python-web") {
+pub const LINUX_END: usize = if NODE || super::channel::PREFORK || matches!(env!("LINUX_MODE").as_bytes(), b"python-web") {
     128 << 20
 } else if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server" | b"haproxy" | b"memcached") {
     64 << 20
@@ -152,7 +155,7 @@ impl LinuxPages {
 }
 
 pub const MEMORY_BANKS: usize = 1 + super::channel::SQL_RECOVERY_TEST as usize
-    + (super::channel::SQL_RECOVERY_TEST || matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti")) as usize;
+    + (super::channel::SQL_RECOVERY_TEST || super::channel::PREFORK || matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti")) as usize;
 static BANK_CLAIMED: [AtomicBool; MEMORY_BANKS] = [const { AtomicBool::new(false) }; MEMORY_BANKS];
 static BANKS: [LinuxPages; MEMORY_BANKS] = [const { LinuxPages::new() }; MEMORY_BANKS];
 
@@ -355,6 +358,61 @@ impl Ram {
         } else {
             STACK_TOP
         }
+    }
+    /// Both tasks must be stopped, with the same ELF and independently initialized EPTs.
+    /// On failure the caller must keep the destination inactive.
+    pub(super) fn copy_process_image(&self, child: &Self) -> Option<()> {
+        let floor = self.4.load(Relaxed);
+        if NODE || floor < HIGH_BASE || floor != child.4.load(Relaxed)
+            || self.heap_end() != child.heap_end() || core::ptr::eq(self.high()?, child.high()?) {
+            return None;
+        }
+        let child_views = child.file_views()?;
+        self.file_views()?;
+        // These are the only user address ranges granted to an ELF task. Keep
+        // each VM's own supervisor structures, resource grants and EPT pointers.
+        let pages = (ENTRY..super::channel::BASE).step_by(PAGE)
+            .chain((STACK_TOP - LINUX_STACK_BYTES..STACK_TOP).step_by(PAGE))
+            .chain((HIGH_BASE..self.limit()).step_by(PAGE));
+        for addr in pages {
+            let index = addr / PAGE;
+            let flags = self.1[index].load(Relaxed);
+            let perms = flags & !ANONYMOUS;
+            let file_exec = flags == (ANONYMOUS | EXEC as u8 | READ as u8);
+            let pte = match perms {
+                0 => GuestPage::Absent,
+                1 => GuestPage::Read,
+                3 => GuestPage::Write,
+                5 if file_exec => GuestPage::FileExec,
+                5 => GuestPage::Read,
+                _ => return None,
+            };
+            if addr >= floor && addr < self.heap_end() {
+                child_views.protect(addr, OwnedPage::ram(child, addr)?, file_exec);
+            }
+            // PROT_NONE mappings still contain data visible after mprotect.
+            if flags != 0 {
+                self.copy_private_page(child, addr)?;
+            }
+            child.word(0x6000 + index * 8, pte.encode(addr));
+            child.1[index].store(flags, Relaxed);
+        }
+        // Both private CR3s use the same guest-physical directory layout.
+        for n in 0..shim_paging::DIRECTORY_PAGES {
+            self.copy_private_page(child, shim_paging::PROCESS_ROOT + n * PAGE)?;
+        }
+        self.copy_private_page(child, SIGNAL_ACTIONS)?;
+        child.5.store(self.5.load(Relaxed), Relaxed);
+        child.mapping_changed();
+        Some(())
+    }
+
+    fn copy_private_page(&self, child: &Self, addr: usize) -> Option<()> {
+        let source = self.backing(addr, PAGE)?;
+        for (target, value) in child.backing(addr, PAGE)?.iter().zip(source) {
+            target.store(value.load(Relaxed), Relaxed);
+        }
+        Some(())
     }
     pub fn set_heap_budget(&self, budget: HeapBudget) {
         self.7.store(budget.0, Relaxed);

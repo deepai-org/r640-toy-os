@@ -45,9 +45,11 @@ pub enum Role {
     Web,
     Linux,
     Shell,
+    ForkChild,
     SqlWriter,
     SqlRecovery,
 }
+pub const PREFORK: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"python-prefork"));
 pub const SQL_CONTENTION: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"sqlite-contention"));
 pub const SQL_RECOVERY_TEST: bool = (SQL_CONTENTION || matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"sqlite-file")))
     && matches!(option_env!("LINUX_EXECUTABLE"), Some(name) if matches!(name.as_bytes(), b"sqlite3"))
@@ -56,13 +58,13 @@ impl Role {
     pub const fn primary_socket_slot(self) -> Option<usize> {
         match self {
             Self::Linux => Some(0),
-            Self::Shell | Self::SqlWriter => Some(THREAD_SLOTS - 1),
+            Self::Shell | Self::SqlWriter | Self::ForkChild => Some(THREAD_SLOTS - 1),
             Self::SqlRecovery => Some(2),
             _ => None,
         }
     }
     pub fn linux_abi(self) -> bool {
-        matches!(self, Self::Linux | Self::Shell | Self::SqlWriter | Self::SqlRecovery)
+        matches!(self, Self::Linux | Self::Shell | Self::ForkChild | Self::SqlWriter | Self::SqlRecovery)
     }
 }
 // Secondary threads in the primary Linux VM use their local slot as their
@@ -195,6 +197,7 @@ pub struct Page {
     pub waiting_for_reply: AtomicU8,
     // Set on the request page before its Linux vCPU runs. Only the monitor writes it.
     pub file_table: AtomicU8,
+    pub fork_generation: AtomicU32, // published before parent or child returns to userspace
     pub packages: PackageSlots,
     pub monotonic_ms: AtomicU64, // Monitor-written while waiting for readiness or an outbound connection.
 }
@@ -210,6 +213,7 @@ impl Page {
             writer_closed: AtomicU8::new(0),
             waiting_for_reply: AtomicU8::new(0),
             file_table: AtomicU8::new(u8::MAX),
+            fork_generation: AtomicU32::new(0),
             packages: PackageSlots::new(),
             monotonic_ms: AtomicU64::new(0),
         }

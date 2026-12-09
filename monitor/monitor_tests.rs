@@ -898,3 +898,32 @@ fn publication_between_scheduler_park_and_mailbox_arm_cancels_sleep() {
     assert_eq!(client.receive(&mut data), Received::Message(8));
     assert_eq!(data, [7; 8]);
 }
+
+#[test]
+fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
+    if !matches!(env!("LINUX_MODE"), "python-web" | "python-prefork") { return; }
+    static SOURCE_BANK: memory::LinuxPages = memory::LinuxPages::new();
+    static TARGET_BANK: memory::LinuxPages = memory::LinuxPages::new();
+    static SOURCE: Ram = Ram::with_linux_pages(&SOURCE_BANK);
+    static TARGET: Ram = Ram::with_linux_pages(&TARGET_BANK);
+    let elf = include_bytes!(env!("LINUX_HTTPD"));
+    let mut parent = Ept::new();
+    let mut child = Ept::new();
+    parent.init(&SOURCE, channel::Role::Linux, elf).unwrap();
+    child.init(&TARGET, channel::Role::Linux, elf).unwrap();
+    let code = SOURCE.map_file(&[0xc3], 0, 0, PAGE, 5, false).unwrap();
+    let data = SOURCE.map_anonymous(PAGE, 3).unwrap();
+    assert!(SOURCE.write(data, b"parent"));
+    assert!(SOURCE.copy_process_image(&SOURCE).is_none());
+    SOURCE.copy_process_image(&TARGET).unwrap();
+    let mut bytes = [0; 6];
+    assert!(TARGET.read(data, &mut bytes));
+    assert_eq!(&bytes, b"parent");
+    assert!(TARGET.write(data, b"worker"));
+    assert!(SOURCE.read(data, &mut bytes));
+    assert_eq!(&bytes, b"parent");
+    assert_ne!(SOURCE.physical(code), TARGET.physical(code));
+    assert_eq!(child.permissions(code), 1);
+    assert_eq!(child.permissions(code + memory::LINUX_END), 5);
+    assert!(!TARGET.user_range(code, 1, true));
+}

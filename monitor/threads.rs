@@ -5,6 +5,8 @@ use super::{
     vmx::{self, Registers, UserState},
 };
 
+#[path = "child_processes.rs"]
+mod child_processes;
 use super::channel::THREAD_SLOTS as MAX_THREADS;
 const EFAULT: u64 = (-14i64) as u64;
 const EINVAL: u64 = (-22i64) as u64;
@@ -15,6 +17,7 @@ struct Wait {
     addr: usize,
     bits: u32,
     deadline: Option<(u64, u64)>,
+    timeout_result: i64,
 }
 struct Thread {
     id: u32,
@@ -38,6 +41,7 @@ pub struct Threads {
     slots: [Thread; MAX_THREADS],
     active: usize,
     next_id: u32,
+    children: child_processes::Children<MAX_THREADS>,
     admitted: [bool; MAX_THREADS],
 }
 impl Threads {
@@ -55,9 +59,56 @@ impl Threads {
             slots,
             active: 0,
             next_id: 2,
+            children: child_processes::Children::new(),
             admitted,
         }
     }
+    pub const fn child_group(endpoint: usize) -> Self {
+        let mut group = Self::with_endpoint(endpoint, 1);
+        group.slots[0].id = 0;
+        group
+    }
+
+    /// Called after advancing the parent's syscall RIP, with its peers stopped
+    /// and the destination group locked. Only publish the child after copying.
+    pub fn fork_into(&mut self, source: &Ram, child: &mut Self, dest: &Ram,
+                     regs: &Registers, child_tid: usize) -> Option<u64> {
+        if self.live_mask() != 1 || child.live_mask() != 0 { return Some(EAGAIN); }
+        if !source.user_range(child_tid, 4, true) { return Some(EFAULT); }
+        let pid = self.next_id;
+        let next = pid.checked_add(1).filter(|&n| n <= i32::MAX as u32)?;
+        let mailbox = super::memory::socket_endpoint(self.slots[self.active].syscall.endpoint_slot())?;
+        // Open descriptors backed by the monitor require shared file offsets
+        // across fork. Until those can be transferred, fail before cloning.
+        if (super::channel::PACKAGE_FD..super::channel::PACKAGE_FD + 8)
+            .any(|fd| mailbox.peer.packages.lookup(fd).is_some()) { return Some(EAGAIN); }
+        let state = vmx::user_state()?;
+        source.copy_process_image(dest)?;
+        let context = super::memory::shim_context(0);
+        let parent_pid = read64(source, super::memory::process_ids_slot(self.active)) as u32;
+        if parent_pid == 0 { return None; }
+        let ids = u64::from(pid) | (u64::from(parent_pid) << 32);
+        let mask = read64(source, super::memory::signal_mask_slot(self.active));
+        for (addr, value) in [(context, u64::from(pid)), (super::memory::process_ids_slot(0), ids),
+            (super::memory::clear_tid_slot(0), child_tid as u64), (super::memory::signal_mask_slot(0), mask)] {
+            dest.write(addr, &value.to_le_bytes()).then_some(())?;
+        }
+        dest.write(child_tid, &pid.to_le_bytes()).then_some(())?;
+        if self.children.start(0, pid as i32).is_none() { return Some(EAGAIN); }
+        let endpoint = child.slots[0].syscall.endpoint_slot();
+        let mut child_regs = regs.clone();
+        child_regs.gpr[0] = 0;
+        child.slots[0] = Thread { id: pid, wait: None, regs: child_regs, state,
+            syscall: super::linux_syscalls::Process::new(endpoint) };
+        mailbox.own.fork_generation.store(pid, core::sync::atomic::Ordering::Release);
+        self.next_id = next;
+        Some(u64::from(pid))
+    }
+
+    pub fn child_exited(&mut self, status: u8) {
+        self.children.exited(0, status);
+    }
+
     pub fn limit_before_start(&mut self, count: usize) -> Option<()> {
         if !(1..=self.admitted.iter().take_while(|&&v| v).count()).contains(&count) || self.live_mask() != 1 { return None; }
         self.admitted[count..].fill(false);
@@ -107,7 +158,7 @@ impl Threads {
                 return Some(false);
             }
             t.wait = None;
-            regs.gpr[0] = (-110i64) as u64;
+            regs.gpr[0] = w.timeout_result as u64;
         }
         Some(t.syscall.ready(ram, &mut regs.gpr[0]))
     }
@@ -141,6 +192,12 @@ impl Threads {
         let g = &regs.gpr;
         let (a, b, c, d, e, f) = (g[5], g[4], g[3], g[9], g[7], g[8]);
         Some(match g[0] {
+            61 if c == 1 && d == 0 && (a as i32 == -1 || a as i32 > 0) => {
+                self.children.try_wait(a as i32, |status| {
+                    b == 0 || (ram.user_range(b as usize, 4, true)
+                        && ram.write(b as usize, &status.to_le_bytes()))
+                }) as u64
+            }
             56 => {
                 // Linux pthread clone shares address space and descriptors; TLS and both
                 // TID pointers must be in this task's own writable pages.
@@ -166,6 +223,9 @@ impl Threads {
                 child.gpr[0] = 0;
                 ram.write(super::memory::shim_context(i), &u64::from(id).to_le_bytes()).then_some(())?;
                 ram.write(super::memory::clear_tid_slot(i), &d.to_le_bytes()).then_some(())?;
+                let mut ids = [0; 8];
+                ram.read(super::memory::process_ids_slot(self.active), &mut ids).then_some(())?;
+                ram.write(super::memory::process_ids_slot(i), &ids).then_some(())?;
                 let mask = read64(ram, super::memory::signal_mask_slot(self.active));
                 ram.write(super::memory::signal_mask_slot(i), &mask.to_ne_bytes()).then_some(())?;
                 self.slots[i] = Thread {
@@ -177,6 +237,23 @@ impl Threads {
                 };
                 ram.write(c as usize, &id.to_ne_bytes());
                 u64::from(id)
+            }
+            230 => {
+                // CLOCK_REALTIME or CLOCK_MONOTONIC, relative or TIMER_ABSTIME.
+                if a > 1 || b > 1 { return Some(EINVAL); }
+                if !ram.user_range(c as usize, 16, false) { return Some(EFAULT); }
+                let sec = read64(ram, c as usize);
+                let ns = read64(ram, c as usize + 8);
+                if sec > i64::MAX as u64 || ns >= 1_000_000_000 { return Some(EINVAL); }
+                let now = millis(a)?;
+                let duration = sec.saturating_mul(1000).saturating_add(ns.div_ceil(1_000_000));
+                let end = if b == 0 { now.saturating_add(duration) } else { duration };
+                if end > now {
+                    self.slots[self.active].wait = Some(Wait {
+                        addr: 0, bits: 0, deadline: Some((a, end)), timeout_result: 0,
+                    });
+                }
+                0
             }
             202 => {
                 if a % 4 != 0 || !ram.user_range(a as usize, 4, false) {
@@ -223,6 +300,7 @@ impl Threads {
                             addr: a as usize,
                             bits,
                             deadline,
+                            timeout_result: -110,
                         });
                         0
                     }

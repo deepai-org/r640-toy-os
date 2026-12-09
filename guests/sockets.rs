@@ -28,6 +28,7 @@ pub struct Sockets {
     console_aliases: [Option<(u64, bool)>; 8],
     closed_stdio: [u8; THREAD_SLOTS],
     package_cloexec: [u8; THREAD_SLOTS],
+    fork_generation: u32,
     stdio_flags: [u64; 3],
     shell_stdio_flags: [u64; 3],
     shell_io: crate::shell_io::ShellIo,
@@ -35,6 +36,7 @@ pub struct Sockets {
     local_mac: Option<[u8; 6]>,
     listener: Listener,
     listener_cloexec: bool,
+    listener_owners: u8,
     listener_nonblocking: bool,
     streams: [Stream; 3],
     slot: usize,
@@ -101,6 +103,7 @@ impl Sockets {
             console_aliases: [None; 8],
             closed_stdio: [0; THREAD_SLOTS],
             package_cloexec: [0; THREAD_SLOTS],
+            fork_generation: 0,
             stdio_flags: [0; 3],
             shell_stdio_flags: [0; 3],
             shell_io: crate::shell_io::ShellIo::new(),
@@ -112,6 +115,7 @@ impl Sockets {
                 Listener::Closed
             },
             listener_cloexec: false,
+            listener_owners: 0,
             listener_nonblocking: false,
             streams: core::array::from_fn(|_| Stream {
                 client: None,
@@ -273,6 +277,16 @@ impl Sockets {
         let outbound = (self.listener == Listener::Dialing && fd == LISTENER) || (fd == DIAL_FD && self.streams[DIAL_SLOT].client.is_some());
         let shell = SSH && self.slot == THREAD_SLOTS - 1;
         let process = usize::from(Link::socket_endpoint(self.slot).peer.file_table.load(core::sync::atomic::Ordering::Acquire));
+        if crate::link::channel::PREFORK {
+            let generation = Link::socket_endpoint(0).peer.fork_generation.load(core::sync::atomic::Ordering::Acquire);
+            if generation != self.fork_generation {
+                let worker = THREAD_SLOTS - 1;
+                self.files.inherit_descriptors(0, worker);
+                self.closed_stdio[worker] = self.closed_stdio[0];
+                self.listener_owners = (self.listener_owners & 1) | ((self.listener_owners & 1) << worker);
+                self.fork_generation = generation;
+            }
+        }
         self.files.select_process(process)?;
         let standard = (fd < 3).then(|| 1u8 << fd);
         let closed = standard.is_some_and(|bit| self.closed_stdio[process] & bit != 0);
@@ -297,7 +311,10 @@ impl Sockets {
         // The shell's mailbox is chosen by its own VMCS group. It cannot use
         // the SSH server's sockets, files, handles or control descriptors.
 
+        let owns_listener = self.listener_owners & (1 << process) != 0;
         let result: i64 = match nr {
+            BIND | LISTEN | ACCEPT | CLOSE | FCNTL | GETSOCKNAME | SETSOCKOPT
+                if crate::link::channel::PREFORK && fd == LISTENER && !owns_listener => -9,
             CLOSE | READ | WRITE | FCNTL | DUP | LSEEK if closed => -9,
             NEWFSTATAT if closed && body.is_empty() && c == 0x1000 => -9,
             CLOSE if standard.is_some() => {
@@ -760,6 +777,8 @@ impl Sockets {
                 self.files.write(fd, body).map_or_else(|e| e, |n| n as i64)
             }
             READLINK => crate::files::Files::readlink(body),
+            UTIMENSAT => self.files.update_file_time(fd, body),
+            UMASK => self.files.umask(fd as u32),
             LSEEK => {
                 let slots = &Link::socket_endpoint(process).own.packages;
                 if let Some((index, pos)) = slots.lookup(fd) {
@@ -792,7 +811,7 @@ impl Sockets {
                     fd as i64
                 }),
                 Some(Err(errno)) => errno,
-                None => self.files.open(fd, body, c),
+                None => self.files.create_temp(fd, body, c, b as u32).unwrap_or_else(|| self.files.open(fd, body, c)),
             },
             NEWFSTATAT => {
                 let out = &mut self.reply[8..8 + STAT_BYTES];
@@ -800,6 +819,8 @@ impl Sockets {
                     Some((index, _)) if body.is_empty() && c == 0x1000 =>
                         crate::files::Files::package_stat(index as u64, out),
                     Some(_) => -22,
+                    None if body.is_empty() && c == 0x1000 && fd >= crate::events::BASE =>
+                        self.events.pipe_inode(fd).map_or(-9, |inode| crate::files::Files::pipe_stat(inode, out)),
                     None => self.files.stat(fd, body, c, out),
                 };
                 if ret == 0 {
@@ -865,6 +886,7 @@ impl Sockets {
             }
             SOCKET if self.listener != Listener::Closed => -24,
             SOCKET => {
+                self.listener_owners = 1 << process;
                 self.listener = Listener::Created;
                 self.listener_nonblocking = b & SOCK_NONBLOCK != 0;
                 self.listener_cloexec = b & SOCK_CLOEXEC != 0;
@@ -924,7 +946,8 @@ impl Sockets {
                 0
             }
             CLOSE if fd == LISTENER && self.listener != Listener::Closed => {
-                self.listener = Listener::Closed;
+                self.listener_owners &= !(1 << process);
+                if self.listener_owners == 0 { self.listener = Listener::Closed; }
                 0
             }
             GETPEERNAME | GETSOCKNAME | CLOSE | READ | WRITE | SHUTDOWN

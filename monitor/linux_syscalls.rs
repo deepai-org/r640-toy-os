@@ -282,7 +282,7 @@ impl Process {
         // Normalize older x86-64 pathname syscalls used by static musl.
         let (nr, a, b, c, stat_flags) = match nr {
             22 => (PIPE2, a, 0, 0, 0),
-            2 => (OPENAT, -100i64 as u64, a, b, 0),
+            2 => (OPENAT, -100i64 as u64, a, b, c),
             READLINK | MKDIR | UNLINK | CHDIR => (nr, 0, a, 0, 0),
             4 | 6 => (NEWFSTATAT, -100i64 as u64, a, b, 0),
             _ => (nr, a, b, c, gpr[9]),
@@ -497,7 +497,15 @@ impl Process {
                 };
                 None
             }
-            FSYNC | FDATASYNC | FTRUNCATE | LSEEK => None,
+            UTIMENSAT if b == 0 && stat_flags == 0 && c != 0 => {
+                if ram.user_range(c as usize, 32, false) {
+                    ram.read(c as usize, &mut packet[HEADER..HEADER + 32]);
+                    size += 32;
+                    args = [nr, a, 0, 0];
+                    None
+                } else { Some(14) }
+            }
+            UMASK | FSYNC | FDATASYNC | FTRUNCATE | LSEEK => None,
             OPENAT | NEWFSTATAT | READLINK | MKDIR | UNLINK | CHDIR => {
                 if nr == NEWFSTATAT && !ram.user_range(c as usize, STAT_BYTES, true) {
                     Some(14)
@@ -515,7 +523,7 @@ impl Process {
                         ram.read(addr, &mut packet[HEADER + i..HEADER + i + 1]);
                         if packet[HEADER + i] == 0 {
                             size = HEADER + i;
-                            args[2] = 0;
+                            args[2] = if nr == OPENAT { stat_flags & 0o777 } else { 0 };
                             if nr == NEWFSTATAT {
                                 args[3] = stat_flags;
                                 expected = Reply::Fixed {
@@ -1036,6 +1044,7 @@ mod tests {
             let mut process = Process::new(0);
             let mut regs = [0; 15];
             regs[0] = nr;
+            if nr == 280 { regs[3] = dst as u64; }
             if nr == 49 {
                 regs[4] = dst as u64;
                 regs[3] = 16;
@@ -1049,16 +1058,16 @@ mod tests {
                 regs[3] = 4;
             }
             let alive = process.call(&MAPPED, &mut regs).unwrap();
-            let mut wire = [0; HEADER + 16];
+            let mut wire = [0; HEADER + 32];
             let received = kernel.receive(&mut wire);
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
                 0 | 1 | 3 | 8 | 17 | 18 | 19 | 20 | 23 | 32 | 270 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 72
-                | 74 | 75 | 77 | 79 | 217 | 288 | 290 | 291 => {
+                | 74 | 75 | 77 | 79 | 95 | 217 | 280 | 288 | 290 | 291 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
                         received,
-                        Received::Message(if nr == 49 { HEADER + 16 } else { HEADER })
+                        Received::Message(HEADER + match nr { 49 => 16, 280 => 32, _ => 0 })
                     );
                     assert_eq!(
                         word(&wire, 0),

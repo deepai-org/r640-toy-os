@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use super::{channel, vmcs_fields, interrupt, memory, nic_mmio, nic_driver_calls, platform, vmx, vtd};
 use super::capability::{BankReservation, Right, Space};
-use channel::{Role, SQL_RECOVERY_TEST};
+use channel::{Role, PREFORK, SQL_RECOVERY_TEST};
 use core::sync::atomic::Ordering::Relaxed;
 use memory::{Ept, Ram, Table};
 const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti");
@@ -10,7 +10,7 @@ const ROLES: [Role; 5] = [
     if SQL_RECOVERY_TEST { Role::SqlRecovery } else { Role::App },
     Role::Kernel,
     Role::Nic,
-    if SSH { Role::Shell } else if SQL_RECOVERY_TEST { Role::SqlWriter } else { Role::Web },
+    if PREFORK { Role::ForkChild } else if SSH { Role::Shell } else if SQL_RECOVERY_TEST { Role::SqlWriter } else { Role::Web },
     Role::Linux,
 ];
 const IMAGES: [&[u8]; 5] = [
@@ -19,7 +19,7 @@ const IMAGES: [&[u8]; 5] = [
     include_bytes!(concat!(env!("GUEST_DIR"), "/driver.elf")),
     if SSH {
         include_bytes!(env!("SHELL_ELF"))
-    } else if SQL_RECOVERY_TEST { include_bytes!(env!("LINUX_HTTPD")) } else {
+    } else if SQL_RECOVERY_TEST || PREFORK { include_bytes!(env!("LINUX_HTTPD")) } else {
         include_bytes!(concat!(env!("GUEST_DIR"), "/web.elf"))
     },
     include_bytes!(env!("LINUX_HTTPD")),
@@ -31,6 +31,9 @@ static THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::
 );
 static SHELL_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
     super::threads::Threads::with_endpoint(Role::Shell.primary_socket_slot().unwrap(), 1),
+);
+static FORK_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
+    super::threads::Threads::child_group(Role::ForkChild.primary_socket_slot().unwrap()),
 );
 static RECOVERY_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
     super::threads::Threads::with_endpoint(Role::SqlRecovery.primary_socket_slot().unwrap(), 1),
@@ -101,7 +104,7 @@ fn service_timers(ms: u64) {
     }
     for (id, state) in FUTEX_STATE.iter().enumerate() {
         if state.load(core::sync::atomic::Ordering::Acquire) != FUTEX_TIMED { continue; }
-        let group = if id >= LINUX_ID { &THREADS } else if id == 0 { &RECOVERY_THREADS } else { &SHELL_THREADS };
+        let group = if id >= LINUX_ID { &THREADS } else if id == 0 { &RECOVERY_THREADS } else if PREFORK { &FORK_THREADS } else { &SHELL_THREADS };
         group.with(|group| wake_finished_futex(group, id));
     }
     // Also release idle pool cores to reconsider affinity and queue transfers.
@@ -472,7 +475,7 @@ fn init_vcpu(hw: &vmx::Hardware, i: usize, id: usize, pointer: u64, quantum: u32
             hw,
             pointer,
             role.linux_abi().then_some(id - i),
-            if role.linux_abi() && id == i {
+            if role.linux_abi() && role != Role::ForkChild && id == i {
                 vmx::Entry::Supervisor((memory::SHIM_ENTRY as u64, memory::SHIM_STACK_TOP as u64))
             } else { vmx::Entry::User(RAM[i].start(role)) },
             quantum,
@@ -481,10 +484,10 @@ fn init_vcpu(hw: &vmx::Hardware, i: usize, id: usize, pointer: u64, quantum: u32
             let endpoint = memory::socket_endpoint(primary + (id - i))?;
             endpoint.own.file_table.store(primary as u8, core::sync::atomic::Ordering::Release);
         }
-        if role.linux_abi() && id == i {
+        if role.linux_abi() && role != Role::ForkChild && id == i {
             cpu.regs.gpr[5] = memory::shim_context(0) as u64;
         }
-        cpu.generation = if id == LINUX_ID || role.linux_abi() && id < LINUX_ID {
+        cpu.generation = if id == LINUX_ID || role.linux_abi() && role != Role::ForkChild && id < LINUX_ID {
             1
         } else {
             0
@@ -569,7 +572,7 @@ fn step(
     let role = ROLES[id.min(LINUX_ID)];
     let ram = &RAM[id.min(LINUX_ID)];
     let shell = role.linux_abi() && id < LINUX_ID;
-    let threads = if role == Role::SqlRecovery { &RECOVERY_THREADS } else if shell { &SHELL_THREADS } else { &THREADS };
+    let threads = if role == Role::ForkChild { &FORK_THREADS } else if role == Role::SqlRecovery { &RECOVERY_THREADS } else if shell { &SHELL_THREADS } else { &THREADS };
     let slot = id.saturating_sub(LINUX_ID);
     let changed_vm = *previous != Some(role);
     // Spin at most once per submitted syscall. This queue claim owns the
@@ -750,6 +753,11 @@ fn step(
                 if !group.select_live(slot, cpu.generation) {
                     return Some(false);
                 }
+                if PREFORK && role == Role::Linux && nr == 56 && arg == 0x0120_0011 && cpu.regs.gpr[4] == 0 {
+                    let ret = FORK_THREADS.wait(|child| group.fork_into(ram, child, &RAM[3], &cpu.regs, cpu.regs.gpr[9] as usize))?;
+                    cpu.regs.gpr[0] = ret;
+                    return Some(true);
+                }
                 if let Some(ret) = group.call(ram, &mut cpu.regs) {
                     cpu.regs.gpr[0] = ret;
                     if matches!(nr, 202 | 60) {
@@ -784,6 +792,10 @@ fn step(
             })?;
             if matches!(nr, 9 | 10 | 11 | 12 | 28) {
                 check_tables(id.min(LINUX_ID));
+            }
+            if !alive && role == Role::ForkChild {
+                THREADS.wait(|parent| parent.child_exited(arg as u8));
+                return Some(());
             }
             if !alive {
                 cpu.alive = false;
@@ -844,7 +856,7 @@ fn step(
     // ld.so samples RDTSC during startup. Keep the same millisecond precision
     // that this process sees through clock_gettime and withhold host TSC bits.
     const RDTSC_EXIT: u64 = 16;
-    if ring3 && role == Role::Linux && reason == RDTSC_EXIT && !memory::workload::FILES.is_empty() {
+    if ring3 && matches!(role, Role::Linux | Role::ForkChild) && reason == RDTSC_EXIT && !memory::workload::FILES.is_empty() {
         let (seconds, nanos) = crate::ticks::clock(1)?;
         let ticks = seconds.wrapping_mul(1_000_000_000).wrapping_add(nanos);
         cpu.regs.gpr[0] = ticks & u64::from(u32::MAX);
@@ -949,7 +961,7 @@ fn step(
         return vmx::advance();
     }
     if reason != TIMER_EXIT || !ring3 {
-        if option_env!("LINUX_DIAGNOSTIC") == Some("1") && role == Role::Linux {
+        if option_env!("LINUX_DIAGNOSTIC") == Some("1") && matches!(role, Role::Linux | Role::ForkChild) {
             let rsp = vmx::read(vmcs_fields::GUEST_RSP)?;
             for (i, value) in [
                 vmx::read(vmcs_fields::EXIT_QUALIFICATION)?,

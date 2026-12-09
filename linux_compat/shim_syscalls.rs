@@ -7,6 +7,8 @@ pub struct ThreadContext {
     pub tid: u64,
     pub clear_tid: u64,
     pub signal_mask: u64,
+    pub pid: u32,
+    pub parent_pid: u32,
 }
 
 // x86-64 kernel_sigaction: handler, flags, restorer, and one signal-mask word.
@@ -84,6 +86,7 @@ pub fn signal_mask(how: u64, input: u64, output: u64, size: u64, thread: &mut Th
 pub const RT_SIGACTION: u64 = 13;
 pub const RT_SIGPROCMASK: u64 = 14;
 const GETPID: u64 = 39;
+const GETPPID: u64 = 110;
 const GETUID: u64 = 102;
 const GETGID: u64 = 104;
 const GETEUID: u64 = 107;
@@ -97,14 +100,15 @@ pub const USER_ID: u32 = 65534;
 pub fn handles_syscall(nr: u64) -> bool {
     matches!(nr,
         TIME | CLOCK_GETTIME | RT_SIGACTION | RT_SIGPROCMASK
-        | GETPID | GETTID | SET_TID_ADDRESS
+        | GETPID | GETPPID | GETTID | SET_TID_ADDRESS
         | GETUID | GETGID | GETEUID | GETEGID | SETRESUID | SETRESGID
     )
 }
 
 pub fn process_identity(arg: u64, effective: u32, saved: u32, nr: u64, thread: &mut ThreadContext) -> i64 {
     match nr {
-        GETPID => 1,
+        GETPID => i64::from(thread.pid),
+        GETPPID => i64::from(thread.parent_pid),
         GETTID => thread.tid as i64,
         SET_TID_ADDRESS => {
             thread.clear_tid = arg;
@@ -138,13 +142,14 @@ fn changing_credentials_preserves_the_only_guest_identity() {
 #[test]
 fn sibling_threads_report_their_own_tid_and_the_same_pid() {
     for tid in [1, 2, 37] {
-        let mut thread = ThreadContext { tid, ..ThreadContext::default() };
+        let mut thread = ThreadContext { tid, pid: 7, parent_pid: 1, ..ThreadContext::default() };
         assert!(handles_syscall(218));
         assert_eq!(process_identity(0x123456789, 0, 0, 218, &mut thread), tid as i64);
         assert_eq!(thread.clear_tid, 0x123456789);
         assert!(handles_syscall(186));
         assert_eq!(process_identity(0, 0, 0, 186, &mut thread), tid as i64);
-        assert_eq!(process_identity(0, 0, 0, 39, &mut thread), 1);
+        assert_eq!(process_identity(0, 0, 0, GETPID, &mut thread), 7);
+        assert_eq!(process_identity(0, 0, 0, GETPPID, &mut thread), 1);
     }
 }
 

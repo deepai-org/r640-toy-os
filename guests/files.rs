@@ -3,6 +3,9 @@
 // Immutable filesystem. Each open descriptor has an independent cursor.
 #[path = "ram_file.rs"]
 mod ram_file;
+#[path = "temporary_file.rs"]
+mod temporary_file;
+const TEMP_FILES: usize = if matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"python-prefork")) { 4 } else { 0 };
 #[allow(dead_code)]
 mod package { include!(env!("WORKLOAD_FILES")); }
 const SQLITE_FILES: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"sqlite3");
@@ -35,6 +38,8 @@ const AT_FDCWD: u32 = (-100i32) as u32;
 const AT_EMPTY_PATH: u64 = 0x1000;
 #[derive(Clone, Copy, PartialEq)]
 enum Node {
+    Temporary(usize),
+    TmpDir,
     Root,
     Database,
     Journal,
@@ -84,6 +89,7 @@ impl Node {
             b"/contend.sql" if option_env!("LINUX_MODE") == Some("sqlite-contention") => Some(Self::ContentionScript),
             b"/db" if SQLITE_FILES => Some(Self::Database),
             b"/db-journal" if SQLITE_FILES => Some(Self::Journal),
+            b"/tmp" | b"/tmp/" if TEMP_FILES != 0 => Some(Self::TmpDir),
             b"/dev/null" => Some(Self::Null),
             b"/" => Some(Self::Root),
             b"/www" | b"/www/" => Some(Self::Www),
@@ -103,6 +109,8 @@ impl Node {
     }
     fn inode(self) -> u64 {
         match self {
+            Self::Temporary(i) => 32 + i as u64,
+            Self::TmpDir => 31,
             Self::ContentionScript => 24,
             Self::TlsIdentity => 25,
             Self::TlsCa => 26,
@@ -160,6 +168,7 @@ impl Node {
 }
 #[derive(Clone, Copy)]
 struct Open {
+    description: u8,
     node: Node,
     pos: usize,
     cloexec: bool,
@@ -168,6 +177,8 @@ struct Open {
 pub struct Files {
     handles: [[Option<Open>; 4]; 4],
     process: usize,
+    temporary: [temporary_file::TemporaryFile; TEMP_FILES],
+    masks: [u32; 4],
     pid: [u8; 32],
     pid_len: usize,
     db_lengths: [Option<usize>; 2],
@@ -181,6 +192,8 @@ impl Files {
         Self {
             handles: [[None; 4]; 4],
             process: 0,
+            temporary: [const { temporary_file::TemporaryFile::empty() }; TEMP_FILES],
+            masks: [0o022; 4],
             pid: [0; 32],
             pid_len: 0,
             db_lengths: [None; 2],
@@ -190,6 +203,10 @@ impl Files {
             key_lengths: [None; 2],
         }
     }
+    pub fn inherit_descriptors(&mut self, parent: usize, child: usize) {
+        self.handles[child] = self.handles[parent];
+        self.masks[child] = self.masks[parent];
+    }
     pub fn select_process(&mut self, process: usize) -> Option<()> {
         self.handles.get(process)?;
         self.process = process;
@@ -198,6 +215,43 @@ impl Files {
     fn index(fd: u64) -> usize {
         fd.wrapping_sub(FILE_FD) as usize
     }
+    pub fn umask(&mut self, value: u32) -> i64 {
+        core::mem::replace(&mut self.masks[self.process], value & 0o777) as i64
+    }
+
+    fn free_description(&self) -> Option<u8> {
+        (0..16).find(|id| !self.handles.iter().flatten().flatten().any(|h| h.description == *id))
+    }
+    fn position(&mut self, description: u8, pos: usize) {
+        for h in self.handles.iter_mut().flatten().flatten() {
+            if h.description == description { h.pos = pos; }
+        }
+    }
+    fn temporary_index(&self, name: &[u8]) -> Option<usize> {
+        if name.is_empty() { return None; }
+        self.temporary.iter().position(|file| file.name() == name)
+    }
+
+    pub fn create_temp(&mut self, dir: u64, path: &[u8], flags: u64, mode: u32) -> Option<i64> {
+        if TEMP_FILES == 0 || dir as u32 != AT_FDCWD { return None; }
+        let name = path.strip_prefix(b"/tmp/")?;
+        if name.is_empty() || name.contains(&b'/') || name == b"." || name == b".." { return None; }
+        if flags & (0x40 | 0x80) != 0xc0 { return Some(-95); }
+        if flags & !(0xc0 | 0x80000 | 0x20000 | 0x8000 | 2) != 0 { return Some(-22); }
+        if self.temporary_index(name).is_some() { return Some(-17); }
+        let Some(fd) = self.handles[self.process].iter().position(Option::is_none) else { return Some(-24) };
+        let Some(index) = self.temporary.iter().enumerate().position(|(i, file)| file.name().is_empty()
+            && !self.handles.iter().flatten().flatten().any(|h| h.node == Node::Temporary(i))) else { return Some(-28) };
+        let Some(description) = self.free_description() else { return Some(-24); };
+        if let Err(e) = self.temporary[index].create(name, mode & !self.masks[self.process] & 0o777) {
+            return Some(e);
+        }
+        self.handles[self.process][fd] = Some(Open {
+            description, node: Node::Temporary(index), pos: 0, writable: flags & 2 != 0, cloexec: flags & 0x80000 != 0,
+        });
+        Some((FILE_FD + fd as u64) as i64)
+    }
+
     pub fn open(&mut self, dir: u64, path: &[u8], flags: u64) -> i64 {
         if dir as u32 != AT_FDCWD {
             return -2;
@@ -244,6 +298,7 @@ impl Files {
         let Some(i) = self.handles[self.process].iter().position(Option::is_none) else {
             return -24;
         };
+        let Some(description) = self.free_description() else { return -24; };
         if node == Node::Pid && flags & 0x200 != 0 {
             self.pid_len = 0;
             self.pid.fill(0);
@@ -256,7 +311,7 @@ impl Files {
             if flags & 0x200 != 0 { *len = 0; }
         }
         self.handles[self.process][i] = Some(Open {
-            node,
+            description, node,
             writable: matches!(flags & 3, 1 | 2),
             pos: 0,
             cloexec: flags & 0x80000 != 0,
@@ -288,15 +343,20 @@ impl Files {
         Some(&mut self.handle(fd).ok()?.cloexec)
     }
     pub fn read(&mut self, fd: u64, out: &mut [u8]) -> Result<usize, i64> {
-        let pos = self.handle(fd)?.pos;
-        let n = self.pread(fd, pos as u64, out)?;
-        self.handle(fd)?.pos += n;
+        let h = *self.handle(fd)?;
+        let n = self.pread(fd, h.pos as u64, out)?;
+        self.position(h.description, h.pos + n);
         Ok(n)
     }
     pub fn write(&mut self, fd: u64, bytes: &[u8]) -> Result<usize, i64> {
         let h = *self.handle(fd)?;
         if !h.writable {
             return Err(-9);
+        }
+        if let Node::Temporary(i) = h.node {
+            self.temporary[i].write(h.pos, bytes)?;
+            self.position(h.description, h.pos + bytes.len());
+            return Ok(bytes.len());
         }
         if h.node == Node::Null {
             return Ok(bytes.len());
@@ -315,7 +375,7 @@ impl Files {
             .ok_or(-27)?
             .copy_from_slice(bytes);
         self.key_lengths[k] = Some(self.key_lengths[k].unwrap_or(0).max(end));
-        self.handle(fd)?.pos = end;
+        self.position(h.description, end);
         Ok(bytes.len())
     }
     pub fn pread(&mut self, fd: u64, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
@@ -326,7 +386,7 @@ impl Files {
         if let Some(k) = node.db_index() {
             return Ok(DB_FILES[k].read(self.db_lengths[k].ok_or(-2)?, offset as usize, out));
         }
-        let bytes = if matches!(node, Node::Host | Node::TempHost) {
+        let bytes = if let Node::Temporary(i) = node { self.temporary[i].contents() } else if matches!(node, Node::Host | Node::TempHost) {
             let k = usize::from(node == Node::TempHost);
             &self.keys[k][..self.key_lengths[k].ok_or(-2)?]
         } else if node == Node::Executable {
@@ -453,18 +513,31 @@ impl Files {
         DB_FILES[k].resize(length, len as usize).err().unwrap_or(0)
     }
     pub fn unlink(&mut self, path: &[u8]) -> i64 {
+        if let Some(i) = path.strip_prefix(b"/tmp/").and_then(|name| self.temporary_index(name)) {
+            self.temporary[i].unlink();
+            return 0;
+        }
         let Some(node) = Node::lookup(path) else { return -2 };
         let Some(k) = node.db_index() else { return -30 };
         if self.handles.iter().flatten().flatten().any(|h| h.node == node) { return -16; }
         if self.db_lengths[k].take().is_some() { 0 } else { -2 }
     }
+    pub fn update_file_time(&mut self, fd: u64, times: &[u8]) -> i64 {
+        let Ok(times) = <&[u8; 32]>::try_from(times) else { return -22 };
+        let Ok(handle) = self.handle(fd) else { return -9 };
+        let Node::Temporary(index) = handle.node else { return -95 };
+        let seconds = i64::from_ne_bytes(times[16..24].try_into().unwrap());
+        let nanos = i64::from_ne_bytes(times[24..32].try_into().unwrap());
+        if !(0..1_000_000_000).contains(&nanos) { return -22; }
+        self.temporary[index].modified = [seconds, nanos];
+        0
+    }
+
     pub fn seek(&mut self, fd: u64, offset: i64, whence: u64) -> i64 {
-        let h = match self.handle(fd) {
-            Ok(h) => h,
-            Err(e) => return e,
-        };
-        let Some(file) = h.node.contents() else {
-            return -22;
+        let h = match self.handle(fd) { Ok(h) => *h, Err(e) => return e };
+        let file = match h.node {
+            Node::Temporary(i) => self.temporary[i].contents(),
+            other => match other.contents() { Some(bytes) => bytes, None => return -22 },
         };
         let base = match whence {
             0 => 0,
@@ -475,11 +548,11 @@ impl Files {
         let Some(pos) = (base as i64).checked_add(offset).filter(|p| *p >= 0) else {
             return -22;
         };
-        h.pos = pos as usize;
+        self.position(h.description, pos as usize);
         pos
     }
     pub fn entries(&mut self, fd: u64, out: &mut [u8]) -> Result<usize, i64> {
-        let h = self.handle(fd)?;
+        let mut h = *self.handle(fd)?;
         let children: &[(Node, &[u8])] = match h.node {
             Node::Lib => &[
                 (Node::Lib, b"."),
@@ -504,7 +577,8 @@ impl Files {
                 (Node::Root, b".."),
                 (Node::Hello, b"hello.txt"),
             ],
-            Node::Null
+            Node::TmpDir => return Err(-95),
+            Node::Temporary(_) | Node::Null
             | Node::TlsIdentity | Node::TlsCa | Node::ContentionScript
             | Node::AuthDir
             | Node::Authorized
@@ -546,6 +620,7 @@ impl Files {
             used += n;
             h.pos += 1;
         }
+        self.position(h.description, h.pos);
         Ok(used)
     }
     pub fn stat(&self, dir: u64, path: &[u8], flags: u64, out: &mut [u8]) -> i64 {
@@ -563,13 +638,20 @@ impl Files {
                 };
                 h.node
             } else if dir as u32 == AT_FDCWD && flags == 0 {
-                let Some(n) = Node::lookup(path) else {
+                let Some(n) = path.strip_prefix(b"/tmp/").and_then(|name| self.temporary_index(name)).map(Node::Temporary).or_else(|| Node::lookup(path)) else {
                     return -2;
                 };
                 n
             } else {
                 return -2;
             };
+            if let Node::Temporary(i) = node {
+                let file = &self.temporary[i];
+                let result = Self::write_stat(out, 0, node.inode(), 0o100000 | file.mode, file.contents().len() as u64);
+                out[88..96].copy_from_slice(&file.modified[0].to_ne_bytes());
+                out[96..104].copy_from_slice(&file.modified[1].to_ne_bytes());
+                return result;
+            }
             (
                 node.inode(),
                 node.mode(),
@@ -604,6 +686,10 @@ impl Files {
         let next = base.checked_add(offset).ok_or(-75)?;
         if next < 0 { return Err(-22); }
         u32::try_from(next).map_err(|_| -75)
+    }
+
+    pub fn pipe_stat(inode: u64, out: &mut [u8]) -> i64 {
+        Self::write_stat(out, 3, inode, 0o010600, 0)
     }
 
     pub fn package_stat(index: u64, out: &mut [u8]) -> i64 {
@@ -647,4 +733,36 @@ fn packaged_stat_preserves_the_linux_record_layout() {
         assert_eq!(Files::package_seek_position(index, u32::MAX, 1, 1), Err(-75));
     }
     assert_eq!(Files::package_stat(package::FILES.len() as u64, &mut record), -9);
+}
+
+#[test]
+fn unlinked_temporary_inode_and_cursor_survive_fork() {
+    if TEMP_FILES == 0 { return; }
+    let mut files = Files::new();
+    let cwd = u64::from(AT_FDCWD);
+    let name = b"/tmp/heartbeat";
+    let flags = 0x20000 | 0xc2;
+    let fd = files.create_temp(cwd, name, flags, 0o600).unwrap() as u64;
+    assert_eq!(fd, FILE_FD);
+    assert_eq!(files.create_temp(cwd, name, flags, 0o600), Some(-17));
+    files.write(fd, b"abc").unwrap();
+    assert_eq!(files.unlink(name), 0);
+    assert_eq!(files.unlink(name), -2);
+    files.inherit_descriptors(0, 3);
+    files.select_process(3).unwrap();
+    assert_eq!(files.seek(fd, 0, 0), 0);
+    let mut buf = [0u8; 1];
+    assert_eq!(files.read(fd, &mut buf), Ok(1));
+    assert_eq!(&buf, b"a");
+    let mut times = [0; 32];
+    times[16..24].copy_from_slice(&19i64.to_le_bytes());
+    assert_eq!(files.update_file_time(fd, &times), 0);
+    assert_eq!(files.close(fd), 0);
+    files.select_process(0).unwrap();
+    assert_eq!(files.read(fd, &mut buf), Ok(1));
+    assert_eq!(&buf, b"b");
+    let mut stat = [0; 144];
+    assert_eq!(files.stat(fd, b"", AT_EMPTY_PATH, &mut stat), 0);
+    assert_eq!(&stat[88..96], &19i64.to_le_bytes());
+    assert_eq!(files.close(fd), 0);
 }

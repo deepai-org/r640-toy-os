@@ -26,11 +26,12 @@ enum Object {
 struct Descriptor {
     object: Object,
     flags: u64,
+    pipe_inode: Option<u64>,
 }
-pub struct Events([Option<Descriptor>; N]);
+pub struct Events([Option<Descriptor>; N], u64);
 impl Events {
     pub const fn new() -> Self {
-        Self([None; N])
+        Self([None; N], 1)
     }
     fn entry(&self, fd: u64) -> Option<&Descriptor> {
         self.0.get(fd.checked_sub(BASE)? as usize)?.as_ref()
@@ -40,7 +41,7 @@ impl Events {
     }
     fn add(&mut self, object: Object, flags: u64) -> Result<u64, i64> {
         let i = self.0.iter().position(Option::is_none).ok_or(-24i64)?;
-        self.0[i] = Some(Descriptor { object, flags });
+        self.0[i] = Some(Descriptor { object, flags, pipe_inode: None });
         Ok(BASE + i as u64)
     }
     pub fn create(&mut self, flags: u64) -> i64 {
@@ -61,6 +62,8 @@ impl Events {
         if flags & !(CLOEXEC | NONBLOCK) != 0 {
             return Err(-22);
         }
+        let inode = self.1;
+        let next = inode.checked_add(1).ok_or(-75i64)?;
         let r = self.add(
             Object::Reader {
                 buf: [0; 64],
@@ -75,8 +78,12 @@ impl Events {
                 return Err(e);
             }
         };
+        self.0[(r - BASE) as usize].as_mut().unwrap().pipe_inode = Some(inode);
+        self.0[(w - BASE) as usize].as_mut().unwrap().pipe_inode = Some(inode);
+        self.1 = next;
         Ok([r as i32, w as i32])
     }
+    pub fn pipe_inode(&self, fd: u64) -> Option<u64> { self.entry(fd)?.pipe_inode }
     pub fn close(&mut self, fd: u64) -> i64 {
         if self.entry(fd).is_none() {
             return -9;
@@ -298,4 +305,18 @@ impl Events {
         }
         n
     }
+}
+
+#[test]
+fn both_pipe_ends_identify_the_same_inode_across_descriptor_reuse() {
+    let mut events = Events::new();
+    let [r, w] = events.pipe(CLOEXEC).unwrap().map(|n| n as u64);
+    let inode = events.pipe_inode(w).unwrap();
+    assert_eq!(events.pipe_inode(r), Some(inode));
+    assert_eq!(events.close(r), 0);
+    assert_eq!(events.pipe_inode(r), None);
+    let [next, _] = events.pipe(0).unwrap();
+    assert_eq!(next as u64, r);
+    assert_ne!(events.pipe_inode(r), Some(inode));
+    assert_eq!(events.pipe_inode(w), Some(inode));
 }

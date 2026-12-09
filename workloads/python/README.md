@@ -139,3 +139,19 @@ On 2026-12-08, DV768M2 booted the production EFI image with SHA-256
 The overlap check passed from both the LAN and WireGuard. The live response
 reported `SimpleHTTP/0.6 Python/3.12.7` and the expected 35-byte body.
 The one-boot PXE configuration on wagmi was restored after image transfer.
+
+### Pre-fork Python workloads
+
+Build with `LINUX_EXECUTABLE=python` and `LINUX_MODE=python-prefork` to
+reserve a 128 MiB address space for the master and a separate one for a worker.
+Provide the amd64 interpreter, its original shared libraries, and the workload
+through the existing `linux-payload` build context. The workload's `python.argv`
+selects the entry point.
+
+The supported fork is the glibc child-TID form used by CPython's `os.fork()`.
+The parent must be single-threaded and have closed its packaged-file descriptors.
+The child inherits private memory contents, the signal mask, the listening
+socket, and temporary file handles. The parent can poll with
+`waitpid(-1, WNOHANG)` and reuse the worker slot after reaping it.
+[The fork probe](probes/fork.py) checks identities, exit status, parent memory
+and slot reuse.
