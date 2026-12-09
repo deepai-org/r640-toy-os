@@ -44,6 +44,13 @@ pub fn run() -> ! {
         replies &= replies - 1;
     }
     __cpuid_count(abi::READY, 0);
+    #[cfg(linux_diagnostic)]
+    {
+        // Exercise admission on a real provisioned vCPU before the manager parks.
+        assert_eq!(__cpuid_count(abi::SUSPEND, 0).eax, 0);
+        assert_eq!(__cpuid_count(abi::RESUME, 1).eax, u32::MAX);
+        assert_eq!(__cpuid_count(abi::RESUME, 0).eax, 0);
+    }
     loop {
         assert_eq!(__cpuid_count(abi::WAIT + abi::WAIT_SLOT, 0).eax, 0);
         // Keep each VM's aggregate time quantum when its provisioned vCPUs retire.

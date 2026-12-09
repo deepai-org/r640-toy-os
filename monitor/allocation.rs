@@ -9,6 +9,7 @@ use super::{
 pub enum RuntimeRequest {
     Wait,
     Count(usize),
+    Activate { vm: usize, slot: usize, enabled: bool },
     Page { vm: usize, index: usize, writable: Option<bool> },
     Quantum { vm: usize, ticks: u32 },
 }
@@ -24,12 +25,36 @@ impl RuntimeRequest {
             }});
         }
         match (op & !255, space.get(u64::from(op & 255))?) {
+            (SUSPEND | RESUME, Right::Schedule { vm, vcpus, .. }) if (value as usize) < vcpus =>
+                Some(Self::Activate { vm, slot: value as usize, enabled: op & !255 == RESUME }),
             (WAIT, Right::Wait) => Some(Self::Wait),
             (REMAINING_COUNT, Right::Schedule { vm, .. }) => Some(Self::Count(vm)),
             (SET_QUANTUM, Right::Schedule { vm, .. }) if value != 0 =>
                 Some(Self::Quantum { vm, ticks: value }),
             _ => None,
         }
+    }
+}
+
+// A slot starts vacant. Retirement is terminal until its VMCS is explicitly
+// provisioned again. Each transition is atomic with a simultaneous retirement.
+pub struct Admission(core::sync::atomic::AtomicU8);
+impl Admission {
+    const VACANT: u8 = 0;
+    const RUNNABLE: u8 = 1;
+    const SUSPENDED: u8 = 2;
+    pub const fn new() -> Self { Self(core::sync::atomic::AtomicU8::new(Self::VACANT)) }
+    pub fn provision(&self) -> Option<()> {
+        use core::sync::atomic::Ordering::*;
+        self.0.compare_exchange(Self::VACANT, Self::RUNNABLE, AcqRel, Acquire).ok().map(|_| ())
+    }
+    pub fn retire(&self) { self.0.store(Self::VACANT, core::sync::atomic::Ordering::Release); }
+    pub fn runnable(&self) -> bool { self.0.load(core::sync::atomic::Ordering::Acquire) == Self::RUNNABLE }
+    pub fn activate(&self, enabled: bool) -> Option<()> {
+        use core::sync::atomic::Ordering::*;
+        self.0.fetch_update(AcqRel, Acquire, |state| {
+            (state != Self::VACANT).then_some(if enabled { Self::RUNNABLE } else { Self::SUSPENDED })
+        }).ok().map(|_| ())
     }
 }
 
@@ -89,6 +114,26 @@ pub fn install_reply_sources<const S: usize, const M: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn suspension_cannot_activate_a_vacant_or_retired_slot() {
+        let slot = Admission::new();
+        assert_eq!(slot.activate(true), None);
+        slot.provision().unwrap();
+        assert!(slot.runnable());
+        slot.activate(false).unwrap();
+        assert!(!slot.runnable());
+        slot.activate(true).unwrap();
+        assert!(slot.runnable());
+        slot.retire();
+        assert_eq!(slot.activate(true), None);
+        assert!(!slot.runnable());
+        let mut caps = Space::<2>::new();
+        caps.install(1, Right::Schedule { vm: 4, vcpus: 2, cores: 1 }).unwrap();
+        assert_eq!(RuntimeRequest::decode(&caps, SUSPEND | 1, 1), Some(RuntimeRequest::Activate { vm: 4, slot: 1, enabled: false }));
+        assert_eq!(RuntimeRequest::decode(&caps, RESUME | 1, 2), None);
+        assert_eq!(RuntimeRequest::decode(&caps, SUSPEND, 0), None);
+    }
+
     #[test]
     fn a_mapping_requires_the_matching_namespace_and_owned_frame() {
         let mut caps = Space::<4>::new();

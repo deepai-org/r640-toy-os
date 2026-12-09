@@ -173,6 +173,8 @@ fn run_core(
         }
         let live = ((1 << LINUX_ID) - 1)
             | (LIVE_THREADS.load(core::sync::atomic::Ordering::Acquire) << LINUX_ID);
+        let live = ADMISSION.iter().enumerate().fold(live, |mask, (slot, state)|
+            if state.runnable() { mask } else { mask & !(1 << slot) });
         let sleeping = Doorbells::sleeping(before);
         // The diagnostic recovery fixture deliberately withholds the writer's
         // reply. Its crash notification must reach the parked writer too.
@@ -202,6 +204,7 @@ fn run_core(
             match run(id, &mut previous) {
                 Some(true) => turn.yield_now(),
                 retired => {
+                    ADMISSION[id].retire();
                     REMAINING[vm].fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
                     BELLS.ring(MANAGER_VCPU);
                     let role = ROLES[id.min(LINUX_ID)];
@@ -229,6 +232,8 @@ fn run_core(
         }
     }
 }
+static ADMISSION: [super::allocation::Admission; VCPUS] =
+    [const { super::allocation::Admission::new() }; VCPUS];
 static CPUS: [super::lock::Lock<vmx::Cpu>; VCPUS] =
     [const { super::lock::Lock::new(vmx::Cpu::new()) }; VCPUS];
 // Bit N permits execution on logical monitor core N. The NIC is served
@@ -374,6 +379,11 @@ impl Manager {
             Some(RuntimeRequest::Wait) => { BELLS.wait(MANAGER_VCPU); 0 }
             Some(RuntimeRequest::Page { vm, index, writable }) =>
                 change_grant(vm, index, writable).map_or(u32::MAX, |()| 0),
+            Some(RuntimeRequest::Activate { vm, slot, enabled }) => {
+                let _closed = TRANSLATIONS.get(vm)?.stop(crate::smp::kick);
+                let changed = ADMISSION.get(vm.checked_add(slot)?)?.activate(enabled);
+                if changed.is_some() { BELLS.tick(); 0 } else { u32::MAX }
+            }
             Some(RuntimeRequest::Count(vm)) =>
                 REMAINING.get(vm)?.load(core::sync::atomic::Ordering::Acquire),
             Some(RuntimeRequest::Quantum { vm, ticks }) => {
@@ -468,6 +478,7 @@ impl Monitor {
                     }
                     Some(())
                 })??;
+                ADMISSION[id].provision()?;
                 if DIAGNOSTIC { RAM[1].write(channel::TEST_REPORT + channel::REPORT_VCPUS + i, &[(id - i + 1) as u8]); }
             }
         }
@@ -532,6 +543,9 @@ fn step(
     }
     let translations = &TRANSLATIONS[id.min(LINUX_ID)];
     let Some(permit) = translations.enter(core) else { return Some(()); };
+    // A core can claim a turn just before the manager suspends this slot.
+    // Recheck under the same gate that serializes suspension with guest entry.
+    if !ADMISSION[id].runnable() { return Some(()); }
     cpu.select()?;
     if role.linux_abi() {
         if !threads.wait(|g| {

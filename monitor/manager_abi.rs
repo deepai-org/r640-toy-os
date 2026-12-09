@@ -22,3 +22,5 @@ pub const UNMAP: u32 = 0x4000_7d00;
 pub const PAGE_BASE: u32 = 20;
 pub const PAGE_SLOTS: usize = 4;
 pub const PAGE_WINDOW: usize = 0x1c0000;
+pub const SUSPEND: u32 = 0x4000_7e00;
+pub const RESUME: u32 = 0x4000_7f00;

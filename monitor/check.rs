@@ -26,6 +26,34 @@ mod vtd;
 use memory::{Ept, Ram, DMA, ENTRY, PAGE, STACK_TOP};
 
 #[test]
+fn suspension_covers_a_core_that_observed_readiness_before_the_stop() {
+    let slot = allocation::Admission::new();
+    let gate = rendezvous::Rendezvous::new();
+    slot.provision().unwrap();
+    let (claimed, observed) = std::sync::mpsc::channel();
+    let (resume_check, recheck) = std::sync::mpsc::channel();
+    std::thread::scope(|threads| {
+        let slot = &slot;
+        let gate = &gate;
+        threads.spawn(move || {
+            assert!(slot.runnable());
+            claimed.send(()).unwrap();
+            recheck.recv().unwrap();
+            let _permit = gate.enter(1).unwrap();
+            assert!(!slot.runnable());
+        });
+        observed.recv().unwrap();
+        let stopped = gate.stop(|_| unreachable!());
+        slot.activate(false).unwrap();
+        drop(stopped);
+        resume_check.send(()).unwrap();
+    });
+    slot.activate(true).unwrap();
+    let _permit = gate.enter(1).unwrap();
+    assert!(slot.runnable());
+}
+
+#[test]
 fn last_page_handle_revokes_the_live_ept_leaf() {
     use capability::{Right, Space, Transfer};
     use manager_abi::PAGE_WINDOW;
