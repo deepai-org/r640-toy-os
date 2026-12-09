@@ -252,6 +252,10 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert_eq!(boot.first_pc(), Some(RAM[i].start(role).0));
             let mut words = [0; stack::STACK_WORDS];
             let sp = RAM[i].start(role).1 as usize;
+            let low_table = std::array::from_fn(|n| entry(memory::shim_paging::FIRST_USER_TABLE + n * 8));
+            assert!(memory::shim_paging::writable_identity_range(
+                &low_table, sp, core::mem::size_of::<launch::InitialStack>()
+            ));
             let mut strings = [0; 7680];
             launch::prepare(&boot, sp + 512, (sp + 384) as u64, &mut strings, &mut words).expect("guest initial stack");
             assert!(RAM[i].write(sp + 512, &strings));
@@ -340,6 +344,10 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 && option_env!("LINUX_MODE") == Some("arithmetic")
             {
                 let sp = RAM[i].start(role).1 as usize;
+            let low_table = std::array::from_fn(|n| entry(memory::shim_paging::FIRST_USER_TABLE + n * 8));
+            assert!(memory::shim_paging::writable_identity_range(
+                &low_table, sp, core::mem::size_of::<launch::InitialStack>()
+            ));
                 let expected = ["/python", "-I", "-S", "-c", "print(6 * 7)"];
                 assert_eq!(sp % 16, 0);
                 assert_eq!(entry(sp), expected.len() as u64);

@@ -4,6 +4,23 @@
 // Guest physical address. Each workload EPT backs this page with its own RAM.
 pub const PROCESS_ROOT: usize = 0x85000;
 
+pub const FIRST_USER_TABLE: usize = 0x6000;
+pub type LeafTable = [u64; 512];
+
+// At startup the low directory links this single identity-mapped bank.
+// Require each user page to be present, writable, and backed by its own frame.
+pub fn writable_identity_range(table: &LeafTable, addr: usize, len: usize) -> bool {
+    let Some(last) = len.checked_sub(1).and_then(|n| addr.checked_add(n)) else {
+        return len == 0;
+    };
+    let first = addr / PAGE;
+    table.get(first..=last / PAGE).is_some_and(|entries|
+        entries.iter().enumerate().all(|(i, &pte)| {
+            const FRAME: u64 = 0x000f_ffff_ffff_f000;
+            pte & 7 == 7 && pte & FRAME == ((first + i) * PAGE) as u64
+        }))
+}
+
 pub const DIRECTORY_PAGES: usize = 3;
 const PAGE: usize = 4096;
 pub type Directories = [[u64; 512]; DIRECTORY_PAGES];
@@ -63,5 +80,20 @@ fn distinct_roots_link_private_leaves_and_reuse_clears_stale_links() {
         assert_eq!(dirs[1][0] & !4095, (root + 2 * PAGE) as u64);
         assert_eq!(dirs[2][1] & !4095, (first + PAGE) as u64);
         assert!(dirs[0][1..].iter().chain(&dirs[1][1..]).chain(&dirs[2][2..]).all(|&e| e == 0));
+    }
+}
+
+#[test]
+fn startup_buffer_requires_every_page_to_be_writable_user_memory() {
+    let mut pt = [0; 512];
+    pt[510] = 510 * PAGE as u64 | 0x67;
+    pt[511] = 511 * PAGE as u64 | 0x67;
+    let addr = 511 * PAGE - 1;
+    assert!(writable_identity_range(&pt, addr, 2));
+    assert!(!writable_identity_range(&pt, usize::MAX, 2));
+    assert!(!writable_identity_range(&pt, 512 * PAGE - 1, 2));
+    for invalid in [0, 511 * PAGE as u64 | 0x65, 511 * PAGE as u64 | 0x63, pt[510]] {
+        pt[511] = invalid;
+        assert!(!writable_identity_range(&pt, addr, 2));
     }
 }

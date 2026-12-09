@@ -10,6 +10,10 @@ shim_start:
     test %rax, %rax
     jz .Linvalid
     mov %rax, %cr3
+    mov ${first_table}, %edi
+    call startup_stack_writable
+    test %al, %al
+    jz .Linvalid
     mov ${user_sp}, %edi
     leaq -4096(%rsp), %rsi
     call initial_stack
