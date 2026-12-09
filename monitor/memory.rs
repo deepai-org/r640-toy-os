@@ -63,7 +63,7 @@ const LIBRARY_BYTES: usize = include_bytes!(env!("PYTHON_ZIP")).len();
 pub(super) static JIT_PUBLISH: AtomicU64 = AtomicU64::new(0);
 pub(super) static JIT_REOPEN: AtomicU64 = AtomicU64::new(0);
 pub const NODE: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node");
-pub const LINUX_END: usize = if NODE {
+pub const LINUX_END: usize = if NODE || matches!(env!("LINUX_MODE").as_bytes(), b"python-web") {
     128 << 20
 } else if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server" | b"haproxy" | b"memcached") {
     64 << 20

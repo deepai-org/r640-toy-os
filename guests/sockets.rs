@@ -27,6 +27,7 @@ pub struct Sockets {
     events: crate::events::Events,
     console_aliases: [Option<(u64, bool)>; 8],
     closed_stdio: [u8; THREAD_SLOTS],
+    package_cloexec: [u8; THREAD_SLOTS],
     stdio_flags: [u64; 3],
     shell_stdio_flags: [u64; 3],
     shell_io: crate::shell_io::ShellIo,
@@ -99,6 +100,7 @@ impl Sockets {
             events: crate::events::Events::new(),
             console_aliases: [None; 8],
             closed_stdio: [0; THREAD_SLOTS],
+            package_cloexec: [0; THREAD_SLOTS],
             stdio_flags: [0; 3],
             shell_stdio_flags: [0; 3],
             shell_io: crate::shell_io::ShellIo::new(),
@@ -602,6 +604,18 @@ impl Sockets {
                 }
                 n
             }
+            FCNTL if Link::socket_endpoint(process).own.packages.lookup(fd).is_some() => {
+                let bit = 1u8 << (fd - crate::link::channel::PACKAGE_FD);
+                match b {
+                    1 => i64::from(self.package_cloexec[process] & bit != 0),
+                    2 if c <= 1 => {
+                        self.package_cloexec[process] = (self.package_cloexec[process] & !bit) | (c as u8 * bit);
+                        0
+                    }
+                    3 => 0x8000, // O_RDONLY | O_LARGEFILE on x86-64
+                    _ => -22,
+                }
+            }
             FCNTL if matches!(b,5|6) && body.len() == FLOCK_BYTES => {
                 let mut lock = <[u8; FLOCK_BYTES]>::try_from(body).ok()?;
                 let ret = self.files.record_lock(fd, b == 5, &mut lock);
@@ -746,7 +760,18 @@ impl Sockets {
                 self.files.write(fd, body).map_or_else(|e| e, |n| n as i64)
             }
             READLINK => crate::files::Files::readlink(body),
-            LSEEK => self.files.seek(fd, b as i64, c),
+            LSEEK => {
+                let slots = &Link::socket_endpoint(process).own.packages;
+                if let Some((index, pos)) = slots.lookup(fd) {
+                    match crate::files::Files::package_seek_position(index, pos, b as i64, c) {
+                        Ok(end) if slots.reposition(fd, index, pos, end).is_some() => i64::from(end),
+                        Ok(_) => -11,
+                        Err(err) => err,
+                    }
+                } else {
+                    self.files.seek(fd, b as i64, c)
+                }
+            }
             #[cfg(linux_diagnostic)]
             OPENAT | NEWFSTATAT if crate::link::channel::SQL_CONTENTION && self.slot == 3 && body == b"/hold" => {
                 // Withhold this reply so the writer stays alive holding its transaction.
@@ -757,7 +782,15 @@ impl Sockets {
                 return None;
             }
             OPENAT => match crate::files::Files::package_open(fd, body, c) {
-                Some(Ok(index)) => Link::socket_endpoint(process).own.packages.open(index).map_or(-24, |fd| fd as i64),
+                Some(Ok(index)) => Link::socket_endpoint(process).own.packages.open(index).map_or(-24, |fd| {
+                    let bit = 1u8 << (fd - crate::link::channel::PACKAGE_FD);
+                    if c & 0x80000 != 0 {
+                        self.package_cloexec[process] |= bit;
+                    } else {
+                        self.package_cloexec[process] &= !bit;
+                    }
+                    fd as i64
+                }),
                 Some(Err(errno)) => errno,
                 None => self.files.open(fd, body, c),
             },

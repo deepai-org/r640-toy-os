@@ -174,6 +174,9 @@ impl PackageSlots {
     }
     pub fn advance(&self, fd: u64, index: usize, pos: u32, count: usize) -> Option<()> {
         let end = pos.checked_add(u32::try_from(count).ok()?)?;
+        self.reposition(fd, index, pos, end)
+    }
+    pub fn reposition(&self, fd: u64, index: usize, pos: u32, end: u32) -> Option<()> {
         let tag = u64::from(u32::try_from(index.checked_add(1)?).ok()?) << 32;
         self.slot(fd)?.compare_exchange(tag | u64::from(pos), tag | u64::from(end),
             core::sync::atomic::Ordering::AcqRel, Relaxed).ok()?;

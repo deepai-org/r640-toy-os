@@ -549,6 +549,11 @@ impl Files {
         Ok(used)
     }
     pub fn stat(&self, dir: u64, path: &[u8], flags: u64, out: &mut [u8]) -> i64 {
+        if dir as u32 == AT_FDCWD && matches!(flags, 0 | 0x100) {
+            if let Some(index) = package::PACKAGE_META.iter().position(|(name, _)| name.as_bytes() == path) {
+                return Self::package_stat(index as u64, out);
+            }
+        }
         let (inode, mode, len) = if dir < 3 && path.is_empty() && flags == AT_EMPTY_PATH {
             (4 + dir, 0o10600, 0)
         } else {
@@ -589,6 +594,18 @@ impl Files {
         Some(if flags & !(0x80000 | 0x8000) == 0 { Ok(index as u64) } else { Err(-13) })
     }
 
+    pub fn package_seek_position(index: usize, pos: u32, offset: i64, whence: u64) -> Result<u32, i64> {
+        let base = match whence {
+            0 => 0,
+            1 => i64::from(pos),
+            2 => i64::try_from(package::PACKAGE_META.get(index).ok_or(-9)?.1).map_err(|_| -75)?,
+            _ => return Err(-22),
+        };
+        let next = base.checked_add(offset).ok_or(-75)?;
+        if next < 0 { return Err(-22); }
+        u32::try_from(next).map_err(|_| -75)
+    }
+
     pub fn package_stat(index: u64, out: &mut [u8]) -> i64 {
         let Some(&(_, len)) = package::PACKAGE_META.get(index as usize) else { return -9; };
         Self::write_stat(out, 2, index + 1, 0o100444, len)
@@ -623,6 +640,11 @@ fn packaged_stat_preserves_the_linux_record_layout() {
         expected[48..56].copy_from_slice(&(data.len() as u64).to_le_bytes());
         expected[56..64].copy_from_slice(&4096u64.to_le_bytes());
         assert_eq!(record, expected);
+        let end = u32::try_from(data.len()).unwrap();
+        assert_eq!(Files::package_seek_position(index, 0, 0, 2), Ok(end));
+        assert_eq!(Files::package_seek_position(index, 4, -3, 1), Ok(1));
+        assert_eq!(Files::package_seek_position(index, 0, -1, 0), Err(-22));
+        assert_eq!(Files::package_seek_position(index, u32::MAX, 1, 1), Err(-75));
     }
     assert_eq!(Files::package_stat(package::FILES.len() as u64, &mut record), -9);
 }
