@@ -8,34 +8,60 @@ pub const DIRECTORY_PAGES: usize = 3;
 const PAGE: usize = 4096;
 pub type Directories = [[u64; 512]; DIRECTORY_PAGES];
 
-// Each ordinary leaf table covers 2 MiB. The optional JIT slot uses a
-// separate leaf table. All of these addresses are guest physical.
-pub fn initialize(process: &mut Directories, banks: usize, jit_slot: usize) -> Option<()> {
-    let [pml4, pdpt, directory] = process;
+// The shim installs these tables while their CR3 is inactive. The caller
+// supplies guest-physical backing owned by this address space.
+pub fn initialize(process: &mut Directories, root: usize, shape: &[usize; 4]) -> Option<usize> {
     const FLAGS: u64 = 0x27;
-    const FIRST_LEAF: usize = 0x6000;
-    const JIT_LEAF: usize = 0x50000;
-    if banks == 0 || banks > (JIT_LEAF - FIRST_LEAF) / PAGE
-        || jit_slot != 0 && !(banks..directory.len()).contains(&jit_slot) {
-        return None;
+    let [first_leaf, banks, jit_leaf, jit_slot] = *shape;
+    fn pages(base: usize, count: usize) -> Option<core::ops::Range<usize>> {
+        let end = base.checked_add(count.checked_mul(PAGE)?)?;
+        (base != 0 && base % PAGE == 0 && count != 0 && end <= (1usize << 52)).then_some(base..end)
     }
-    let ordinary = directory.get_mut(..banks)?;
-    for (i, pde) in ordinary.iter_mut().enumerate() {
-        *pde = (FIRST_LEAF + i * PAGE) as u64 | FLAGS;
-    }
+    let overlaps = |a: &core::ops::Range<usize>, b: &core::ops::Range<usize>| a.start < b.end && b.start < a.end;
+    let directories = pages(root, DIRECTORY_PAGES)?;
+    let leaves = pages(first_leaf, banks)?;
+    if banks > 512 || overlaps(&directories, &leaves) { return None; }
     if jit_slot != 0 {
-        *directory.get_mut(jit_slot)? = JIT_LEAF as u64 | FLAGS;
+        let jit = pages(jit_leaf, 1)?;
+        if !(banks..512).contains(&jit_slot) || overlaps(&directories, &jit) || overlaps(&leaves, &jit) {
+            return None;
+        }
+    } else if jit_leaf != 0 { return None; }
+
+    let [pml4, pdpt, directory] = process;
+    pml4.fill(0);
+    pdpt.fill(0);
+    directory.fill(0);
+    for (i, pde) in directory[..banks].iter_mut().enumerate() {
+        *pde = (first_leaf + i * PAGE) as u64 | FLAGS;
     }
-    pdpt[0] = (PROCESS_ROOT + 2 * PAGE) as u64 | FLAGS;
-    pml4[0] = (PROCESS_ROOT + PAGE) as u64 | FLAGS;
-    Some(())
+    if jit_slot != 0 { directory[jit_slot] = jit_leaf as u64 | FLAGS; }
+    pdpt[0] = (root + 2 * PAGE) as u64 | FLAGS;
+    pml4[0] = (root + PAGE) as u64 | FLAGS;
+    Some(root)
 }
 
 #[test]
 fn invalid_layout_keeps_root_unpublished() {
-    for (banks, slot) in [(0, 0), (usize::MAX, 0), (64, 63), (64, 512)] {
+    for shape in [[0x6000, 0, 0, 0], [0x6000, usize::MAX, 0, 0],
+        [0x6000, 64, 0x50000, 63], [0x6000, 64, 0x50000, 512],
+        [PROCESS_ROOT, 1, 0, 0], [0x6001, 1, 0, 0], [0x6000, 1, 0x6000, 2],
+        [0x6000, 1, PROCESS_ROOT, 2]] {
         let mut dirs = [[0; 512]; DIRECTORY_PAGES];
-        assert_eq!(initialize(&mut dirs, banks, slot), None);
+        assert_eq!(initialize(&mut dirs, PROCESS_ROOT, &shape), None);
         assert!(dirs.iter().flatten().all(|&e| e == 0));
+    }
+}
+
+#[test]
+fn distinct_roots_link_private_leaves_and_reuse_clears_stale_links() {
+    let mut dirs = [[u64::MAX; 512]; DIRECTORY_PAGES];
+    for root in [0x10000, 0x20000] {
+        let first = root + DIRECTORY_PAGES * PAGE;
+        assert_eq!(initialize(&mut dirs, root, &[first, 2, 0, 0]), Some(root));
+        assert_eq!(dirs[0][0] & !4095, (root + PAGE) as u64);
+        assert_eq!(dirs[1][0] & !4095, (root + 2 * PAGE) as u64);
+        assert_eq!(dirs[2][1] & !4095, (first + PAGE) as u64);
+        assert!(dirs[0][1..].iter().chain(&dirs[1][1..]).chain(&dirs[2][2..]).all(|&e| e == 0));
     }
 }

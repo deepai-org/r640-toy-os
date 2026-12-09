@@ -18,7 +18,7 @@ pub struct Boot {
     pub interpreter_entry: u64, // unrelocated e_entry
     pub variant: u64,
     pub entropy: [u64; 2],
-    pub paging: [usize; 2],
+    pub paging: [usize; 4],
 }
 
 pub const INITIAL_SP: usize = 0x20_0000 - 8192;

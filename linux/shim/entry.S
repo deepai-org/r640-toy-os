@@ -7,9 +7,8 @@ shim_start:
     leaq -4096+{shape}(%rsp), %rsi
     mov ${process_root}, %edi
     call initial_address_space
-    test %al, %al
+    test %rax, %rax
     jz .Linvalid
-    mov ${process_root}, %eax
     mov %rax, %cr3
     mov ${user_sp}, %edi
     leaq -4096(%rsp), %rsi

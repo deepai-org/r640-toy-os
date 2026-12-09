@@ -861,8 +861,9 @@ impl Ept {
                 ram.word(BOOT_INFO + core::mem::offset_of!(boot::Boot, interpreter_entry), u64_at(loader, 24)?);
             }
             let shape = BOOT_INFO + core::mem::offset_of!(boot::Boot, paging);
-            ram.word(shape, (ram.limit() / STACK_TOP) as u64);
-            ram.word(shape + 8, if NODE { (jit::BASE / STACK_TOP) as u64 } else { 0 });
+            let layout = [0x6000, ram.limit() / STACK_TOP, if NODE { JIT_PT } else { 0 },
+                if NODE { jit::BASE / STACK_TOP } else { 0 }];
+            for (index, value) in layout.into_iter().enumerate() { ram.word(shape + index * 8, value as u64); }
             ram.2.store(entry, Relaxed);
         }
         if !ram.permitted(entry, 1, EXEC) || (role == Role::Nic) != (dma_len > 0) {

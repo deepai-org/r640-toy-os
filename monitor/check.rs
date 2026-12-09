@@ -225,9 +225,9 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         if role.linux_abi() {
             let handoff = memory::SHIM_STACK_TOP - PAGE;
             let mut dirs = [[0; 512]; memory::shim_paging::DIRECTORY_PAGES];
-            memory::shim_paging::initialize(&mut dirs, entry(handoff + core::mem::offset_of!(boot::Boot, paging)) as usize,
-                entry(handoff + core::mem::offset_of!(boot::Boot, paging) + 8) as usize).unwrap();
             let root = memory::shim_paging::PROCESS_ROOT;
+            let shape = std::array::from_fn(|i| entry(handoff + core::mem::offset_of!(boot::Boot, paging) + i * 8) as usize);
+            assert_eq!(memory::shim_paging::initialize(&mut dirs, root, &shape), Some(root));
             for (level, dir) in dirs.iter().enumerate() {
                 let addr = root + level * PAGE;
                 assert_eq!(ept.permissions(addr), 3);
