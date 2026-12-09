@@ -265,7 +265,9 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         for addr in (0..STACK_TOP).step_by(PAGE) {
             assert_eq!(
                 entry(0x6000 + addr / PAGE * 8) & 4 != 0,
-                addr >= ENTRY
+                (addr >= ENTRY && (!role.linux_abi()
+                    || (channel::BASE..STACK_TOP - 128 * 1024).contains(&addr)
+                    || ept.permissions(addr) & 1 != 0))
                     || (role == channel::Role::Kernel
                         && addr >= 0x20000
                         && ept.permissions(addr) == 1)

@@ -126,6 +126,13 @@ impl Ept {
                 let page = gpa % LINUX_END;
                 if base < ram.limit() {
                     let pte = ram.table_word(0x6000 + page / PAGE * 8);
+                    if role.linux_abi() && page >= ENTRY
+                        && (page < super::super::channel::BASE || page >= STACK_TOP - LINUX_STACK_BYTES)
+                    {
+                        let user_present = pte & 5 == 5;
+                        assert_eq!(user_present, ram.user_range(page, PAGE, false));
+                        assert_eq!(user_present && pte & 2 != 0, ram.user_range(page, PAGE, true));
+                    }
                     if pte != 0 && pte & !4095 != page as u64 {
                         assert_eq!(pte, (page + LINUX_END) as u64 | 0x65);
                         assert!(file_bank);

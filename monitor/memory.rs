@@ -51,6 +51,7 @@ fn context_count(role: Role) -> usize {
 
 // The low 2 MiB retain the original layout. Only the Linux task gets private
 // backing above 4 MiB for conventional static x86-64 Linux executables.
+const LINUX_STACK_BYTES: usize = 128 * 1024;
 const HIGH_BASE: usize = 4 << 20;
 const LIBRARY_BYTES: usize = include_bytes!(env!("PYTHON_ZIP")).len();
 pub(super) static JIT_PUBLISH: AtomicU64 = AtomicU64::new(0);
@@ -698,7 +699,14 @@ impl Ept {
         // Only payload pages are user-accessible. Paging and descriptor tables
         // remain supervisor-only, including in the kernel and driver guests.
         for addr in (0..ram.limit()).step_by(PAGE) {
-            let access = if addr >= ENTRY { GuestPage::Write } else { GuestPage::Supervisor };
+            let access = if addr < ENTRY {
+                GuestPage::Supervisor
+            } else if role.linux_abi() && (addr < super::channel::BASE || addr >= STACK_TOP - LINUX_STACK_BYTES) {
+                // ELF, stack and heap acquire user access only when backed.
+                GuestPage::Absent
+            } else {
+                GuestPage::Write
+            };
             ram.word(0x6000 + addr / PAGE * 8, access.encode(addr));
         }
         self.map(ram, BOOT_ROOT, 0x6000 + ram.limit() / STACK_TOP * PAGE, Perms::Read)?;
@@ -754,11 +762,16 @@ impl Ept {
             }
         }
         let stack_size = match role {
-            role if role.linux_abi() => 128 * 1024,
+            role if role.linux_abi() => LINUX_STACK_BYTES,
             Role::Kernel => 96 * 1024, // network queues and per-thread pending I/O
             _ => 32 * 1024,
         };
         self.map(ram, STACK_TOP - stack_size, STACK_TOP, Perms::Write)?;
+        if role.linux_abi() {
+            for page in (STACK_TOP - stack_size..STACK_TOP).step_by(PAGE) {
+                ram.word(0x6000 + page / PAGE * 8, GuestPage::Write.encode(page));
+            }
+        }
         let mut interpreter = None;
         let mut interpreter_base = 0;
         let mut dma_len = 0;
@@ -855,6 +868,12 @@ impl Ept {
                     return None;
                 }
                 self.map(ram, page, end, perms)?;
+                if role.linux_abi() {
+                    for addr in (page..end).step_by(PAGE) {
+                        let access = if matches!(perms, Perms::Write) { GuestPage::Write } else { GuestPage::Read };
+                        ram.word(0x6000 + addr / PAGE * 8, access.encode(addr));
+                    }
+                }
                 ram.write(addr, elf.get(file..file.checked_add(size)?)?);
             }
             if !executable_entry { return None; }
