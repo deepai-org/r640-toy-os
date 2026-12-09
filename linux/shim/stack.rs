@@ -13,7 +13,7 @@ pub fn initialize(out: &mut [u64; STACK_WORDS], boot: &[u64; BOOT_WORDS]) -> Opt
     let args = boot.get(HEADER_WORDS..HEADER_WORDS.checked_add(argc)?)?;
     let env_slots = usize::from(env != 0);
     let vector = 3 + args.len() + env_slots;
-    let user_id = u64::from(super::identity::USER_ID);
+    let user_id = u64::from(super::shim_syscalls::USER_ID);
     let aux = [
         [3, phdr], [4, 56], [5, phnum], [6, 4096], [7, interpreter],
         [9, entry], [25, random], [11, user_id], [12, user_id],

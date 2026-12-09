@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![no_std]
 mod boot;
-mod identity;
-core::arch::global_asm!(include_str!("entry.S"), signal_actions = const identity::SIGNAL_ACTIONS, exchange_record = const identity::EXCHANGE_RECORD, write_pair = const identity::WRITE_PAIR, exchange_word = const identity::EXCHANGE_WORD, process_root = const paging::PROCESS_ROOT, user_sp = const boot::INITIAL_SP, first_table = const paging::FIRST_USER_TABLE, shape = const core::mem::offset_of!(boot::Boot, paging), options(att_syntax));
+mod shim_syscalls;
+core::arch::global_asm!(include_str!("shim_entry.S"), signal_actions = const shim_syscalls::SIGNAL_ACTIONS, exchange_record = const shim_syscalls::EXCHANGE_RECORD, write_pair = const shim_syscalls::WRITE_PAIR, exchange_word = const shim_syscalls::EXCHANGE_WORD, process_root = const paging::PROCESS_ROOT, user_sp = const boot::INITIAL_SP, first_table = const paging::FIRST_USER_TABLE, shape = const core::mem::offset_of!(boot::Boot, paging), options(att_syntax));
 
 mod paging;
 mod stack;
@@ -21,38 +21,38 @@ pub extern "C" fn startup_stack_writable(table: &paging::LeafTable) -> bool {
 }
 
 #[no_mangle]
-pub extern "C" fn initial_stack(out: &mut launch::InitialStack, boot: &boot::Boot, dispositions: &mut identity::Dispositions, first: &mut identity::ThreadContext) -> u64 {
-    *first = identity::ThreadContext { tid: 1, ..Default::default() };
-    dispositions.fill(identity::SignalAction::default());
+pub extern "C" fn initial_stack(out: &mut launch::InitialStack, boot: &boot::Boot, dispositions: &mut shim_syscalls::Dispositions, first: &mut shim_syscalls::ThreadContext) -> u64 {
+    *first = shim_syscalls::ThreadContext { tid: 1, ..Default::default() };
+    dispositions.fill(shim_syscalls::SignalAction::default());
     out.initialize(boot).and_then(|()| boot.first_pc()).unwrap_or(0)
 }
 
 #[no_mangle]
-pub extern "C" fn dispatch_shim_syscall(arg: u64, second: u64, third: u64, nr: u64, thread: &mut identity::ThreadContext, fourth: u64) -> i64 {
-    if nr == identity::RT_SIGACTION {
+pub extern "C" fn dispatch_shim_syscall(arg: u64, second: u64, third: u64, nr: u64, thread: &mut shim_syscalls::ThreadContext, fourth: u64) -> i64 {
+    if nr == shim_syscalls::RT_SIGACTION {
         if fourth != 8 { return -22; }
-        let Some(offset) = identity::action_offset(arg, second != 0) else { return -22 };
+        let Some(offset) = shim_syscalls::action_offset(arg, second != 0) else { return -22 };
         unsafe extern "C" { fn exchange_record(input: u64, output: u64, offset: usize) -> u64; }
         // SAFETY: the assembly follows SysV and passes integer operands to the
         // monitor, which checks both user buffers and the private record offset.
         return if unsafe { exchange_record(second, third, offset) } == 0 { 0 } else { -14 };
     }
-    if nr == identity::RT_SIGPROCMASK {
-        return identity::signal_mask(arg, second, third, fourth, thread, exchange_user_word);
+    if nr == shim_syscalls::RT_SIGPROCMASK {
+        return shim_syscalls::signal_mask(arg, second, third, fourth, thread, exchange_user_word);
     }
-    if nr == identity::TIME {
+    if nr == shim_syscalls::TIME {
         let (seconds, _) = clock_sample(0);
-        return identity::time(arg, seconds, |dst, value| exchange_user_word(0, dst, value).is_some());
+        return shim_syscalls::time(arg, seconds, |dst, value| exchange_user_word(0, dst, value).is_some());
     }
-    if nr == identity::CLOCK_GETTIME {
-        return identity::clock_gettime(arg, second, clock_sample, |dst, first, second| {
+    if nr == shim_syscalls::CLOCK_GETTIME {
+        return shim_syscalls::clock_gettime(arg, second, clock_sample, |dst, first, second| {
             unsafe extern "C" { fn write_pair(dst: u64, first: u64, second: u64) -> u64; }
             // SAFETY: the assembly accepts integer operands under SysV. The monitor
             // checks the entire destination in this VM before writing either word.
             unsafe { write_pair(dst, first, second) == 0 }
         });
     }
-    identity::process_identity(arg, second as u32, third as u32, nr, thread)
+    shim_syscalls::process_identity(arg, second as u32, third as u32, nr, thread)
 }
 
 fn exchange_user_word(input: u64, output: u64, old: u64) -> Option<u64> {
@@ -64,6 +64,6 @@ fn exchange_user_word(input: u64, output: u64, old: u64) -> Option<u64> {
 }
 
 fn clock_sample(source: u32) -> (u64, u32) {
-    let tick = core::arch::x86_64::__cpuid_count(identity::CLOCK_SAMPLE, source);
+    let tick = core::arch::x86_64::__cpuid_count(shim_syscalls::CLOCK_SAMPLE, source);
     (u64::from(tick.edx) << 32 | u64::from(tick.eax), tick.ebx)
 }

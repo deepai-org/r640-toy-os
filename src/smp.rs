@@ -21,7 +21,7 @@ const PAGE: usize = 4096;
 const _: () = assert!(TRAMPOLINE_BYTES <= PAGE);
 // SIPI page followed by a PML4, a PDPT, and a directory with one 2 MiB leaf.
 const STARTUP_PAGES: usize = 4;
-global_asm!(include_str!("../monitor/ap.S"),
+global_asm!(include_str!("../monitor/ap_trampoline.S"),
     long_mode=const LONG_MODE, gdtr=const GDTR, far_jump=const FAR_JUMP,
     host_cr3=const HOST_CR3, stack_top=const STACK_TOP, cpu_index=const CPU_INDEX,
     rust_entry=const RUST_ENTRY, gdt=const GDT, page=const PAGE, blob_bytes=const TRAMPOLINE_BYTES,

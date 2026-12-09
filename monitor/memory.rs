@@ -4,8 +4,8 @@
 use super::{channel::Role, jit};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
-mod entry;
-use entry::{AtomicLeaf, EptDirectory, EptLeaf, GuestPage, OwnedPage, Perms};
+mod page_entries;
+use page_entries::{AtomicLeaf, EptDirectory, EptLeaf, GuestPage, OwnedPage, Perms};
 
 pub mod workload { include!(env!("WORKLOAD_FILES")); }
 pub use super::page::{Table, PAGE};
@@ -22,12 +22,12 @@ pub mod boot;
 pub const BOOT_ROOT: usize = PAGE;
 const BOOT_LEAF: usize = shim_paging::PROCESS_ROOT + shim_paging::DIRECTORY_PAGES * PAGE;
 // Reserve a 16-byte aligned header above the hardware interrupt frame.
-pub fn shim_context(slot: usize) -> usize { trap_stack_top(slot) - core::mem::size_of::<super::identity::ThreadContext>() }
+pub fn shim_context(slot: usize) -> usize { trap_stack_top(slot) - core::mem::size_of::<super::shim_syscalls::ThreadContext>() }
 pub fn clear_tid_slot(slot: usize) -> usize {
-    shim_context(slot) + core::mem::offset_of!(super::identity::ThreadContext, clear_tid)
+    shim_context(slot) + core::mem::offset_of!(super::shim_syscalls::ThreadContext, clear_tid)
 }
 pub fn signal_mask_slot(slot: usize) -> usize {
-    shim_context(slot) + core::mem::offset_of!(super::identity::ThreadContext, signal_mask)
+    shim_context(slot) + core::mem::offset_of!(super::shim_syscalls::ThreadContext, signal_mask)
 }
 pub const SHIM_ENTRY: usize = 0x80000;
 pub const SHIM_STACK_TOP: usize = SHIM_ENTRY + 2 * PAGE;
@@ -43,11 +43,11 @@ const TSS_BYTES: usize = 104;
 const TSS_STRIDE: usize = 128;
 const FIRST_TSS_SELECTOR: usize = 5 * 8;
 const TRAP_STACK_BASE: usize = BOOT_LEAF + PAGE;
-pub use super::identity::SIGNAL_ACTIONS;
+pub use super::shim_syscalls::SIGNAL_ACTIONS;
 const _: () = assert!(super::channel::THREAD_SLOTS * TSS_STRIDE <= PAGE
     && TRAP_STACK_BASE + super::channel::THREAD_SLOTS * 2 * PAGE <= SIGNAL_ACTIONS
     && SIGNAL_ACTIONS + PAGE <= ENTRY
-    && size_of::<super::identity::SignalAction>() * super::identity::SIGNAL_COUNT <= PAGE);
+    && size_of::<super::shim_syscalls::SignalAction>() * super::shim_syscalls::SIGNAL_COUNT <= PAGE);
 pub fn tss_address(slot: usize) -> usize { TSS + slot * TSS_STRIDE }
 pub fn tss_selector(slot: usize) -> usize { FIRST_TSS_SELECTOR + slot * 16 }
 fn trap_stack_top(slot: usize) -> usize { TRAP_STACK_BASE + (slot + 1) * 2 * PAGE }
@@ -1049,5 +1049,5 @@ impl Ept {
     }
 }
 
-#[path = "memory/check.rs"]
+#[path = "memory/isolation_checks.rs"]
 mod invariants;

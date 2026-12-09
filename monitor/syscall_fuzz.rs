@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use super::{
     channel::{Direction, Endpoint, Received, Role},
-    linux::Process,
+    linux_syscalls::Process,
     memory::{self, Ept, Ram, PAGE, STACK_TOP},
     socket_abi::{HEADER, LIMIT},
     threads::Threads,

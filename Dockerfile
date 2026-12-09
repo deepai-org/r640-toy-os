@@ -6,10 +6,9 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY linux ./linux
-RUN linux/build.sh /tmp/linux
-COPY guest ./guest
+RUN linux/build_linux_payload.sh /tmp/linux
+COPY guests ./guests
 COPY monitor ./monitor
-COPY entry.S .
 COPY --from=linux-payload / /tmp/extra-linux/
 ARG LINUX_EXECUTABLE=httpd
 ARG LINUX_MODE=arithmetic
@@ -37,12 +36,12 @@ RUN --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
     export PYTHON_ZIP=/tmp/extra-linux/python312.zip && \
     if [ ! -f "$PYTHON_ZIP" ]; then touch "$PYTHON_ZIP"; fi && \
     if [ "$LINUX_EXECUTABLE" = node ]; then export NODE_FILE_SIZE=$(wc -c </tmp/extra-linux/node); fi && \
-    linux/build.sh /tmp/linux shim && TOY_IPV4=$TOY_IPV4 guest/build.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
+    linux/build_linux_payload.sh /tmp/linux shim && TOY_IPV4=$TOY_IPV4 guests/build_guests.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
     if [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \
     for socket_mode in httpd dropbearmulti; do \
-        LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="kernel"' --test guest/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
+        LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
     done && \
-    rustc --edition=2021 -C opt-level=2 -C debug-assertions=yes -C overflow-checks=yes --test monitor/check.rs -o /tmp/check && /tmp/check && \
+    rustc --edition=2021 -C opt-level=2 -C debug-assertions=yes -C overflow-checks=yes --test monitor/monitor_tests.rs -o /tmp/check && /tmp/check && \
     cargo clippy --locked --release --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks -D clippy::missing_safety_doc -D clippy::multiple_unsafe_ops_per_block && \
     cargo build --locked --release --target x86_64-unknown-uefi && \
     mkdir /tmp/selected-linux && cp "$LINUX_HTTPD" /tmp/selected-linux/

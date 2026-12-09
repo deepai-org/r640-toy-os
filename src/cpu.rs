@@ -3,7 +3,7 @@ use core::arch::{asm, global_asm};
 use core::mem::{size_of, size_of_val};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-global_asm!(include_str!("../entry.S"), options(att_syntax));
+global_asm!(include_str!("monitor_entry.S"), options(att_syntax));
 unsafe extern "win64" {
     fn enter_kernel(
         root: *const u64,
@@ -52,7 +52,7 @@ pub(super) unsafe fn enter() -> ! {
         limit: (size_of_val(&GDT) - 1) as u16,
         base: GDT.as_ptr() as u64,
     };
-    // SAFETY: top is one past the aligned static stack, and entry.S uses the Win64 ABI.
+    // SAFETY: top is one past the aligned static stack, and src/monitor_entry.S uses the Win64 ABI.
     unsafe { enter_kernel(root, top, &gdtr, cr4() & !(1 << 7)) }
 }
 

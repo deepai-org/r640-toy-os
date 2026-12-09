@@ -4,7 +4,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(role = "app")]
-mod app;
+mod udp_ping;
 #[cfg(role = "kernel")]
 mod files;
 #[cfg(role = "kernel")]
@@ -16,42 +16,42 @@ mod shell_io;
 #[cfg(role = "kernel")]
 mod tcp;
 #[cfg(role = "web")]
-mod web;
+mod http_service;
 
 #[cfg(role = "driver")]
 mod dma;
 #[cfg(role = "kernel")]
-mod kernel;
+mod kernel_service;
 mod link;
 #[cfg(role = "manager")]
-mod manager;
+mod resource_manager;
 #[cfg(role = "kernel")]
 mod net;
 #[cfg(role = "kernel")]
 mod route;
 #[cfg(role = "driver")]
-mod nic;
+mod i350_driver;
 
 #[link_section = ".entry"]
 #[no_mangle]
 extern "C" fn guest_start() -> ! {
     #[cfg(role = "manager")]
-    { manager::run() }
+    { resource_manager::run() }
     #[cfg(role = "web")]
     {
-        web::run()
+        http_service::run()
     }
     #[cfg(role = "kernel")]
     {
-        kernel::run()
+        kernel_service::run()
     }
     #[cfg(role = "driver")]
     {
-        nic::run()
+        i350_driver::run()
     }
     #[cfg(role = "app")]
     {
-        app::run()
+        udp_ping::run()
     }
 }
 

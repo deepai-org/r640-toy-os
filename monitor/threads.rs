@@ -21,7 +21,7 @@ struct Thread {
     wait: Option<Wait>,
     regs: Registers,
     state: UserState,
-    syscall: super::linux::Process,
+    syscall: super::linux_syscalls::Process,
 }
 impl Thread {
     const fn empty() -> Self {
@@ -30,7 +30,7 @@ impl Thread {
             wait: None,
             regs: Registers::new(),
             state: UserState::new(),
-            syscall: super::linux::Process::new(0),
+            syscall: super::linux_syscalls::Process::new(0),
         }
     }
 }
@@ -46,7 +46,7 @@ impl Threads {
     }
     pub const fn with_endpoint(endpoint: usize, slot_limit: usize) -> Self {
         let mut slots = [const { Thread::empty() }; MAX_THREADS];
-        slots[0].syscall = super::linux::Process::new(endpoint);
+        slots[0].syscall = super::linux_syscalls::Process::new(endpoint);
         slots[0].id = 1;
         let mut admitted = [false; MAX_THREADS];
         let mut i = 0;
@@ -120,7 +120,7 @@ impl Threads {
             w.deadline.is_none_or(|(clock, end)| millis(clock).is_none_or(|now| now < end)))
     }
 
-    pub fn syscall(&mut self) -> &mut super::linux::Process {
+    pub fn syscall(&mut self) -> &mut super::linux_syscalls::Process {
         &mut self.slots[self.active].syscall
     }
     fn wake(&mut self, addr: usize, max: u32, bits: u32) -> u64 {

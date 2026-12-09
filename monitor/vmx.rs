@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-use super::fields::*;
+use super::vmcs_fields::*;
 use crate::cpu::{cr0, cr3, cr4, fixed, msr, write_msr, MsrRead, MsrWrite};
 // Intel SDM vol. 3, VMCS field encodings and VM-entry checks. Single physical CPU.
 use super::memory::{tss_address, tss_selector, Table, GDT};
@@ -12,7 +12,7 @@ const _: () = assert!(
         && size_of::<Fx>() == 512
         && core::mem::offset_of!(Registers, fx) % 16 == 0
 );
-global_asm!(include_str!("switch.S"),
+global_asm!(include_str!("vcpu_switch.S"),
     gpr=const core::mem::offset_of!(Registers,gpr), cr2=const core::mem::offset_of!(Registers,cr2),
     fx=const core::mem::offset_of!(Registers,fx), word=const size_of::<u64>(),
     gpr_bytes=const size_of::<Gprs>(), gpr_count=const size_of::<Gprs>()/size_of::<u64>(),

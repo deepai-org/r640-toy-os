@@ -3,8 +3,8 @@
 mod acpi;
 #[path = "../linux/shim/stack.rs"]
 mod stack;
-#[path = "../linux/shim/identity.rs"]
-mod identity;
+#[path = "../linux/shim/shim_syscalls.rs"]
+mod shim_syscalls;
 use memory::boot;
 #[path = "../linux/shim/launch.rs"]
 mod launch;
@@ -437,7 +437,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 regs[5] = (mapping + PAGE) as u64;
                 regs[4] = PAGE as u64;
                 regs[3] = prot;
-                assert_eq!(linux::Process::new(0).call(&RAM[i], &mut regs), Some(true));
+                assert_eq!(linux_syscalls::Process::new(0).call(&RAM[i], &mut regs), Some(true));
                 assert_eq!(regs[0] as i64, -22);
                 assert_eq!(ept.permissions(mapping + PAGE), 3);
                 assert!(!RAM[i].code_fault(mapping + PAGE, 4));
@@ -551,7 +551,7 @@ fn host_interrupts_are_distinguished_from_guest_faults() {
     }
 }
 
-mod linux;
+mod linux_syscalls;
 mod socket_abi;
 // Host tests run the production syscall dispatcher without entering VMX.
 mod threads;
@@ -602,7 +602,7 @@ mod ticks {
     }
 }
 
-#[path = "../guest/files.rs"]
+#[path = "../guests/files.rs"]
 mod files;
 #[test]
 fn immutable_file_checks_access_mode_offset_eof_and_missing_paths() {
@@ -796,7 +796,7 @@ fn readonly_file_supports_zip_style_end_relative_seeks() {
     assert_eq!(files.read(fd, &mut buf), Ok(0));
 }
 
-#[path = "../guest/events.rs"]
+#[path = "../guests/events.rs"]
 #[allow(dead_code)]
 mod events;
 

@@ -103,8 +103,8 @@ Run `curl --noproxy '*' http://SERVER_IP/` from a routed client. The body is
 freshly supplied alphanumeric token (1–64 bytes). Unknown paths return 404
 and unsupported methods return 405.
 
-The [HTTP task](guest/web.rs) is a separate executable with its own VMCS, EPT
-and private memory. The [kernel TCP listener](guest/tcp.rs) passes it request
+The [HTTP task](guests/http_service.rs) is a separate executable with its own VMCS, EPT
+and private memory. The [kernel TCP listener](guests/tcp.rs) passes it request
 bytes and accepts a bounded response tagged for that request. The task cannot
 access Ethernet frames, PCI registers, DMA buffers or the UDP application's
 mailboxes. Both new modules forbid unsafe Rust.
@@ -144,8 +144,8 @@ recognizes the two syscall bytes only in executable private pages, reads the
 Linux register arguments, and resumes at the next instruction. Other invalid
 instructions retain the normal fault policy.
 
-The [syscall proxy](monitor/linux.rs) accepts these x86-64 Linux syscall numbers.
-The [kernel sibling](guest/sockets.rs) owns descriptors, TCP state, blocking socket waits, the working directory and the reported stack limit.
+The [syscall proxy](monitor/linux_syscalls.rs) accepts these x86-64 Linux syscall numbers.
+The [kernel sibling](guests/sockets.rs) owns descriptors, TCP state, blocking socket waits, the working directory and the reported stack limit.
 
 | Handler | Allowed syscalls |
 |---|---|
@@ -366,10 +366,10 @@ buffers. [Per-batch results](benchmarks/r640-ipc.csv)
 
 ## Source and extension
 
-- [Monitor entry and guest scheduling](monitor/mod.rs), [VMX controls](monitor/vmx.rs) and [register switch](monitor/switch.S).
+- [Monitor entry and guest scheduling](monitor/scheduler.rs), [VMX controls](monitor/vmx.rs) and [register switch](monitor/vcpu_switch.S).
 - [EPT and ELF loader](monitor/memory.rs), [firmware/PCI discovery](monitor/platform.rs) and [VT-d domain](monitor/vtd.rs).
-- [Shared-page format and message rules](monitor/channel.rs) and [guest transport](guest/link.rs).
-- [Application](guest/app.rs), [kernel service](guest/kernel.rs), [packet processing](guest/net.rs) and [I350 driver](guest/nic.rs) with [monitor-side register access](monitor/nic.rs).
+- [Shared-page format and message rules](monitor/channel.rs) and [guest transport](guests/link.rs).
+- [Application](guests/udp_ping.rs), [kernel service](guests/kernel_service.rs), [packet processing](guests/net.rs) and [I350 driver](guests/i350_driver.rs) with [monitor-side register access](monitor/nic_mmio.rs).
 
 For another driver, add a separately linked guest and vCPU, its own RAM/EPT,
 a kernel-to-driver protocol with explicit sizes, and only the device mappings
@@ -402,7 +402,7 @@ IPC endpoints and their diagnostic canary are Rust atomic statics placed at
 linker-checked addresses. EPT supplies the backing pages and permissions.
 The scheduler, EPT builder, IPC and PCIe policy, interrupt decoder, VT-d
 setup, NIC register logic and guest packet logic forbid unsafe Rust. The NIC
-guest’s four DMA placement attributes live in [dma.rs](guest/dma.rs).
+guest’s four DMA placement attributes live in [dma.rs](guests/dma.rs).
 All volatile register transactions use [Mmio](src/mmio.rs); PCI/ACPI and APIC
 discovery establish the device addresses. Bounds checks cannot authenticate a
 firmware-supplied address or establish that a register value is appropriate.
@@ -412,7 +412,7 @@ The application, kernel packet parser and kernel service also forbid unsafe Rust
 The older single-kernel design remains available at commit `f178b18`.
 
 
-The Docker build runs the seeded [socket ABI and TCP fuzzer](guest/socket_fuzz.rs)
+The Docker build runs the seeded [socket ABI and TCP fuzzer](guests/socket_fuzz.rs)
 on the host in both ordinary and Dropbear/Bash configurations. It sends through
 the actual IPC pages and kernel dispatch loop, seeds working TCP and shell
 streams, then interleaves randomized requests, packet delivery, and timer

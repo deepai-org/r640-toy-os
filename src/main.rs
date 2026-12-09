@@ -10,7 +10,7 @@
 
 mod cpu;
 mod mmio;
-#[path = "../monitor/root.rs"]
+#[path = "../monitor/mod.rs"]
 mod monitor;
 mod smp;
 mod ticks;

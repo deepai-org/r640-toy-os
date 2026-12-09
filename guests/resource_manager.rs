@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #[path = "../monitor/manager_abi.rs"]
 mod abi;
-#[path = "policy.rs"]
-mod policy;
+#[path = "scheduling_policy.rs"]
+mod scheduling_policy;
 #[allow(dead_code)]
 #[path = "../linux/shim/boot.rs"]
 mod boot;
@@ -61,22 +61,22 @@ fn reserve_bank(vm: u32) -> u32 {
 pub fn run() -> ! {
     let sql_test = crate::link::channel::SQL_RECOVERY_TEST;
     let shell = option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti");
-    assert!(!sql_test || policy::VCPUS[0] > 0);
-    assert!(!(sql_test || shell) || policy::VCPUS[3] > 0);
-    let mut counts = [0; policy::QUANTA.len()];
-    for (slot, &quantum) in policy::QUANTA.iter().enumerate() {
+    assert!(!sql_test || scheduling_policy::VCPUS[0] > 0);
+    assert!(!(sql_test || shell) || scheduling_policy::VCPUS[3] > 0);
+    let mut counts = [0; scheduling_policy::QUANTA.len()];
+    for (slot, &quantum) in scheduling_policy::QUANTA.iter().enumerate() {
         let grant = __cpuid_count(abi::CAPACITY + slot as u32, 0);
         assert!(grant.eax != u32::MAX && grant.ebx != 0);
         let mask = match option_env!("SMP") {
             Some("pool") if option_env!("VM_CPU_MASKS").unwrap_or("").is_empty() => grant.ebx,
-            Some("pool") => policy::MASKS[slot],
+            Some("pool") => scheduling_policy::MASKS[slot],
             Some("1" | "cross") => [4, 2, 1, 8, 16][slot],
             _ => 1,
         };
         assert_eq!(mask & grant.ebx, mask);
         // The SQLite contention and recovery workloads each run a single
         // thread per VM. Other workloads use the configured scheduling policy.
-        let count = if slot == 4 && sql_test { 1 } else { grant.eax.min(policy::VCPUS[slot]) };
+        let count = if slot == 4 && sql_test { 1 } else { grant.eax.min(scheduling_policy::VCPUS[slot]) };
         counts[slot] = count;
         for (op, value) in [(abi::SET_AFFINITY, mask), (abi::SET_QUANTUM, quantum)] {
             assert_eq!(__cpuid_count(op + slot as u32, value).eax, 0);
@@ -192,7 +192,7 @@ pub fn run() -> ! {
         }
         // Keep each VM's aggregate time quantum when its provisioned vCPUs retire.
         // Signals can coalesce, so read the current count under each grant.
-        for (slot, &quantum) in policy::QUANTA.iter().enumerate() {
+        for (slot, &quantum) in scheduling_policy::QUANTA.iter().enumerate() {
             let left = __cpuid_count(abi::REMAINING_COUNT + slot as u32, 0).eax;
             if left > 0 && left < counts[slot] {
                 let ticks = u64::from(quantum) * u64::from(counts[slot]) / u64::from(left);

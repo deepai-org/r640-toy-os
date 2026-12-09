@@ -131,15 +131,15 @@ impl Node {
         match self {
             Self::TlsIdentity => Some(include_bytes!(env!("TLS_IDENTITY"))),
             Self::TlsCa => Some(include_bytes!(env!("TLS_CA"))),
-            Self::ContentionScript => Some(include_bytes!("../linux/cloud/contend.sql")),
+            Self::ContentionScript => Some(include_bytes!("../linux/server_workloads/contend.sql")),
             Self::Authorized => Some(include_bytes!(env!("AUTHORIZED_KEYS"))),
             Self::Shells => Some(b"/bin/bash\n"),
             Self::Passwd => Some(b"toy:x:65534:65534:Toy user:/auth:/bin/bash\n"),
             Self::Null => Some(b""),
             Self::Hello => Some(HELLO),
-            Self::ProxyConfig => Some(include_bytes!("../linux/cloud/haproxy.cfg")),
+            Self::ProxyConfig => Some(include_bytes!("../linux/server_workloads/haproxy.cfg")),
             Self::Transfer => Some(TRANSFER),
-            Self::NginxConfig => Some(include_bytes!("../linux/cloud/nginx.conf")),
+            Self::NginxConfig => Some(include_bytes!("../linux/server_workloads/nginx.conf")),
             Self::Library => Some(&LIBRARY),
             _ => None,
         }
