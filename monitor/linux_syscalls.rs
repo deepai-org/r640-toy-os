@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 const MAP_FIXED: u64 = 0x10;
+// Linux ignores this historical loader flag on both private file and anonymous maps.
+pub(super) const MAP_DENYWRITE: u64 = 0x800;
 use super::{
     channel::Received,
     memory::{socket_endpoint, Ram},
@@ -332,7 +334,7 @@ impl Process {
                 return Some(true);
             }
             9 if !matches!(c, 0 | 1 | 3)
-                || gpr[9] & !(0x24000 | MAP_FIXED) != 0x22
+                || gpr[9] & !(0x24000 | MAP_FIXED | MAP_DENYWRITE) != 0x22
                 || gpr[7] as i32 != -1
                 || gpr[8] != 0 =>
             {

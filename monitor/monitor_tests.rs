@@ -438,7 +438,15 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert_eq!(RAM[i].program_break(floor), floor);
             assert!(!RAM[i].user_range(floor, 1, false));
             assert_eq!(RAM[i].program_break(floor + PAGE), floor + PAGE);
-            let mapping = RAM[i].map_anonymous(2 * PAGE, 0).unwrap();
+            // glibc first reserves inaccessible space for a large-alignment ELF.
+            let mut reserve = [0; 15];
+            reserve[0] = 9;
+            reserve[4] = (2 * PAGE) as u64;
+            reserve[7] = u64::MAX;
+            reserve[9] = 0x22 | linux_syscalls::MAP_DENYWRITE;
+            assert_eq!(linux_syscalls::Process::new(0).call(&RAM[i], &mut reserve), Some(true));
+            assert!((reserve[0] as i64) > 0);
+            let mapping = reserve[0] as usize;
             assert!(!RAM[i].user_range(mapping, 1, false));
             RAM[i]
                 .change_anonymous(mapping + PAGE, PAGE, Some(3))

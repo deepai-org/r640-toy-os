@@ -26,7 +26,7 @@ pub fn syscall(ram: &Ram, slots: &PackageSlots, nr: u64, args: [u64; 6]) -> Opti
                 Ok(n)
             }
         }
-        9 if d & !(0x10 | 0x800) == 2 && matches!(c, 1 | 3 | 5) => ram.map_file(
+        9 if d & !(0x10 | super::linux_syscalls::MAP_DENYWRITE) == 2 && matches!(c, 1 | 3 | 5) => ram.map_file(
             data,
             f as usize,
             a as usize,
