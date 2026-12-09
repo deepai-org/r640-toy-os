@@ -270,8 +270,7 @@ impl Sockets {
             .position(|s| s.client.is_none() && s.tcp.stream_id().is_some());
         let outbound = (self.listener == Listener::Dialing && fd == LISTENER) || (fd == DIAL_FD && self.streams[DIAL_SLOT].client.is_some());
         let shell = SSH && self.slot == THREAD_SLOTS - 1;
-        let sqlite_peer = crate::link::channel::SQL_RECOVERY_TEST && matches!(self.slot, 2 | 3);
-        let process = if shell || sqlite_peer { self.slot } else { 0 };
+        let process = usize::from(Link::socket_endpoint(self.slot).peer.file_table.load(core::sync::atomic::Ordering::Acquire));
         self.files.select_process(process)?;
         let standard = (fd < 3).then(|| 1u8 << fd);
         let closed = standard.is_some_and(|bit| self.closed_stdio[process] & bit != 0);

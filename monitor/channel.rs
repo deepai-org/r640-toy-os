@@ -190,6 +190,8 @@ pub struct Page {
     pub canary: AtomicU8,
     pub writer_closed: AtomicU8,
     pub waiting_for_reply: AtomicU8,
+    // Set on the request page before its Linux vCPU runs. Only the monitor writes it.
+    pub file_table: AtomicU8,
     pub packages: PackageSlots,
     pub monotonic_ms: AtomicU64, // Monitor-written while waiting for readiness or an outbound connection.
 }
@@ -204,6 +206,7 @@ impl Page {
             canary: AtomicU8::new(0),
             writer_closed: AtomicU8::new(0),
             waiting_for_reply: AtomicU8::new(0),
+            file_table: AtomicU8::new(u8::MAX),
             packages: PackageSlots::new(),
             monotonic_ms: AtomicU64::new(0),
         }

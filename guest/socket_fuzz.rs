@@ -170,8 +170,15 @@ fn socket_packets_and_ethernet_frames() {
     let mut packet = [0; abi::HEADER + abi::LIMIT];
     let mut reply = [0; 8 + abi::LIMIT];
     let mac = [2, 1, 2, 3, 4, 5];
+    for page in &link::SOCKET_CALL { page.file_table.store(0, Relaxed); }
+    link::SOCKET_CALL[2].file_table.store(2, Relaxed);
+    if env!("LINUX_EXECUTABLE") == "dropbearmulti" {
+        link::SOCKET_CALL[THREAD_SLOTS - 1].file_table.store((THREAD_SLOTS - 1) as u8, Relaxed);
+    }
     let fd = request(&mut service, 0, [abi::OPENAT, (-100i64) as u64, 0, 0], b"/www/hello.txt").0;
     assert_eq!(fd as u64, files::FILE_FD);
+    // A separately provisioned caller cannot close the primary process's descriptor.
+    assert_eq!(request(&mut service, 2, [abi::CLOSE, fd as u64, 0, 0], &[]).0, -9);
     // Slot one belongs to another thread of the same Linux VM.
     assert_eq!(request(&mut service, 1, [abi::READ, fd as u64, 0, 1], &[]), (1, b"H".to_vec()));
     if env!("LINUX_EXECUTABLE") == "dropbearmulti" {

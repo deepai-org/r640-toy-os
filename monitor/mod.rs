@@ -461,6 +461,10 @@ fn init_vcpu(hw: &vmx::Hardware, i: usize, id: usize, pointer: u64, quantum: u32
             } else { vmx::Entry::User(RAM[i].start(role)) },
             quantum,
         )?;
+        if let Some(primary) = role.primary_socket_slot() {
+            let endpoint = memory::socket_endpoint(primary + (id - i))?;
+            endpoint.own.file_table.store(primary as u8, core::sync::atomic::Ordering::Release);
+        }
         if role.linux_abi() && id == i {
             cpu.regs.gpr[5] = memory::shim_context(0) as u64;
         }
