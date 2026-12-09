@@ -54,6 +54,7 @@ shim_identity:
     cld
     /* 5 frame words, 6 saved arguments and the alignment word below RSP0. */
     lea 12*8(%rsp), %r8
+    mov %r10, %r9
     mov %rax, %rcx
     call identity_syscall
     add $8, %rsp
@@ -69,3 +70,15 @@ shim_identity:
     andq $-65537, 16(%rsp) /* discard RF added by fault delivery */
     mov 16(%rsp), %r11
     iretq
+
+/* The monitor returns status in RAX and the original input word in RDX.
+ * RBX is callee-saved even across the intercepted CPUID. */
+.global exchange_word
+exchange_word:
+    push %rbx
+    mov %rcx, %r8
+    mov ${exchange_word}, %eax
+    cpuid
+    mov %rdx, (%r8)
+    pop %rbx
+    ret

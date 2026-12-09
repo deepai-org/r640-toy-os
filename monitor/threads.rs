@@ -164,22 +164,6 @@ impl Threads {
                 0
             }
             13 => EINVAL,
-            14 if d == 8 => {
-                if (b != 0 && !ram.user_range(b as usize, 8, false))
-                    || (c != 0 && !ram.user_range(c as usize, 8, true))
-                {
-                    return Some(EFAULT);
-                }
-                if b != 0 && a > 2 { return Some(EINVAL); }
-                let old = read64(ram, super::memory::signal_mask_slot(self.active));
-                // Read the input before copying out the old mask: the pointers may alias.
-                if b != 0 {
-                    let set = read64(ram, b as usize);
-                    ram.write(super::memory::signal_set_slot(self.active), &set.to_ne_bytes()).then_some(())?;
-                }
-                if c != 0 { ram.write(c as usize, &old.to_ne_bytes()); }
-                0
-            }
             56 => {
                 // Linux pthread clone shares address space and descriptors; TLS and both
                 // TID pointers must be in this task's own writable pages.

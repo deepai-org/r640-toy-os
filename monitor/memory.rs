@@ -29,9 +29,6 @@ pub fn clear_tid_slot(slot: usize) -> usize {
 pub fn signal_mask_slot(slot: usize) -> usize {
     shim_context(slot) + core::mem::offset_of!(super::identity::ThreadContext, signal_mask)
 }
-pub fn signal_set_slot(slot: usize) -> usize {
-    shim_context(slot) + core::mem::offset_of!(super::identity::ThreadContext, signal_set)
-}
 pub const SHIM_ENTRY: usize = 0x80000;
 pub const SHIM_STACK_TOP: usize = SHIM_ENTRY + 2 * PAGE;
 #[repr(C, align(4096))]

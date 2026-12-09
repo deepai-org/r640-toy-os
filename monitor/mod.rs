@@ -644,15 +644,30 @@ fn step(
         *ept_seen = current;
     }
     let (reason, ring3) = cpu.run(changed_vm)?;
-    drop(permit);
-    if CHECK_TABLES && ring3 && role.linux_abi() {
-        assert_eq!(vmx::read(fields::GUEST_CR3)?, memory::shim_paging::PROCESS_ROOT as u64);
-    }
     // Host interrupts and preemption may interrupt the initial guest IRET frame.
     let in_shim = !ring3 && role.linux_abi() && {
         let rip = usize::try_from(vmx::read(fields::GUEST_RIP)?).ok()?;
         (memory::SHIM_ENTRY..memory::SHIM_ENTRY + memory::PAGE).contains(&rip)
     };
+    if in_shim && reason == CPUID_EXIT && cpu.regs.gpr[0] == u64::from(super::identity::EXCHANGE_WORD) {
+        let (input, output, old) = (cpu.regs.gpr[5] as usize, cpu.regs.gpr[4] as usize, cpu.regs.gpr[3]);
+        let value = threads.wait(|_| {
+            if (input != 0 && !ram.user_range(input, 8, false)) || (output != 0 && !ram.user_range(output, 8, true)) {
+                return None;
+            }
+            let mut word = [0; 8];
+            if input != 0 { ram.read(input, &mut word).then_some(())?; }
+            if output != 0 { ram.write(output, &old.to_le_bytes()).then_some(())?; }
+            Some(u64::from_le_bytes(word))
+        });
+        cpu.regs.gpr[0] = u64::from(value.is_none());
+        cpu.regs.gpr[3] = value.unwrap_or(0);
+        return vmx::advance();
+    }
+    drop(permit);
+    if CHECK_TABLES && ring3 && role.linux_abi() {
+        assert_eq!(vmx::read(fields::GUEST_CR3)?, memory::shim_paging::PROCESS_ROOT as u64);
+    }
     if in_shim && reason == TIMER_EXIT {
         return Some(());
     }
@@ -702,24 +717,10 @@ fn step(
             if super::identity::handles(cpu.regs.gpr[0]) {
                 return vmx::reflect_invalid_opcode();
             }
-            // Stage a valid signal set before reflecting the instruction. The shim
-            // mutates its private thread mask without dereferencing userspace pointers.
-            let signal_result = if cpu.regs.gpr[0] == 14 {
-                let result = threads.wait(|group| {
-                    group.select_live(slot, cpu.generation).then_some(())?;
-                    group.call(ram, &mut cpu.regs)
-                }).unwrap_or((-38i64) as u64);
-                if result == 0 && cpu.regs.gpr[4] != 0 { return vmx::reflect_invalid_opcode(); }
-                Some(result)
-            } else { None };
             let next = rip.checked_add(2)? as u64;
             cpu.regs.gpr[2] = next; // RCX and R11 are clobbered by Linux SYSCALL.
             cpu.regs.gpr[10] = vmx::read(fields::GUEST_RFLAGS)?;
             vmx::resume_syscall(next)?;
-            if let Some(result) = signal_result {
-                cpu.regs.gpr[0] = result;
-                return Some(());
-            }
             let nr = cpu.regs.gpr[0];
             let arg = cpu.regs.gpr[5];
             let diagnostic_args = [arg, cpu.regs.gpr[4], cpu.regs.gpr[3]];

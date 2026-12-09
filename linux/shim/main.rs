@@ -2,7 +2,7 @@
 #![no_std]
 mod boot;
 mod identity;
-core::arch::global_asm!(include_str!("entry.S"), process_root = const paging::PROCESS_ROOT, user_sp = const boot::INITIAL_SP, first_table = const paging::FIRST_USER_TABLE, shape = const core::mem::offset_of!(boot::Boot, paging), options(att_syntax));
+core::arch::global_asm!(include_str!("entry.S"), exchange_word = const identity::EXCHANGE_WORD, process_root = const paging::PROCESS_ROOT, user_sp = const boot::INITIAL_SP, first_table = const paging::FIRST_USER_TABLE, shape = const core::mem::offset_of!(boot::Boot, paging), options(att_syntax));
 
 mod paging;
 mod stack;
@@ -26,6 +26,15 @@ pub extern "C" fn initial_stack(out: &mut launch::InitialStack, boot: &boot::Boo
 }
 
 #[no_mangle]
-pub extern "C" fn identity_syscall(arg: u64, effective: u32, saved: u32, nr: u64, thread: &mut identity::ThreadContext) -> i64 {
-    identity::dispatch(arg, effective, saved, nr, thread)
+pub extern "C" fn identity_syscall(arg: u64, second: u64, third: u64, nr: u64, thread: &mut identity::ThreadContext, fourth: u64) -> i64 {
+    if nr == 14 {
+        return identity::signal_mask(arg, second, third, fourth, thread, |input, output, old| {
+            unsafe extern "C" { fn exchange_word(input: u64, output: u64, old: u64, result: &mut u64) -> u64; }
+            let mut result = 0;
+            // SAFETY: the assembly follows SysV, writing one word to result. Only the
+            // monitor interprets input/output as addresses, after checking guest access.
+            (unsafe { exchange_word(input, output, old, &mut result) } == 0).then_some(result)
+        });
+    }
+    identity::dispatch(arg, second as u32, third as u32, nr, thread)
 }

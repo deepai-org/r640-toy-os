@@ -7,7 +7,6 @@ pub struct ThreadContext {
     pub tid: u64,
     pub clear_tid: u64,
     pub signal_mask: u64,
-    pub signal_set: u64,
 }
 
 // x86-64 kernel_sigaction: handler, flags, restorer, and one signal-mask word.
@@ -19,20 +18,26 @@ pub fn action_offset(signal: u64, installing: bool) -> Option<usize> {
     (index < SIGNAL_COUNT).then(|| index * size_of::<SignalAction>())
 }
 
+// Shim-only hypercall: copy in one optional user word, then copy out another.
+pub const EXCHANGE_WORD: u32 = 0x4000_a100;
+
+pub fn signal_mask(how: u64, input: u64, output: u64, size: u64, thread: &mut ThreadContext,
+    exchange: impl FnOnce(u64, u64, u64) -> Option<u64>) -> i64 {
+    if size != 8 { return -38; }
+    if input != 0 && how > 2 { return -22; }
+    let old = thread.signal_mask;
+    let Some(set) = exchange(input, output, old) else { return -14 };
+    if input != 0 {
+        thread.signal_mask = match how { 0 => old | set, 1 => old & !set, _ => set };
+    }
+    0
+}
+
 pub const USER_ID: u32 = 65534;
-pub fn handles(nr: u64) -> bool { matches!(nr, 39 | 102 | 104 | 107 | 108 | 117 | 119 | 186 | 218) }
+pub fn handles(nr: u64) -> bool { matches!(nr, 14 | 39 | 102 | 104 | 107 | 108 | 117 | 119 | 186 | 218) }
 
 pub fn dispatch(arg: u64, effective: u32, saved: u32, nr: u64, thread: &mut ThreadContext) -> i64 {
     match nr {
-        14 => {
-            thread.signal_mask = match arg {
-                0 => thread.signal_mask | thread.signal_set,
-                1 => thread.signal_mask & !thread.signal_set,
-                2 => thread.signal_set,
-                _ => return -22,
-            };
-            0
-        }
         39 => 1,
         186 => thread.tid as i64,
         218 => {
@@ -80,9 +85,12 @@ fn sibling_threads_report_their_own_tid_and_the_same_pid() {
 
 #[test]
 fn signal_mask_updates_are_local_to_the_calling_thread() {
-    let mut thread = ThreadContext { signal_mask: 3, signal_set: 6, ..Default::default() };
+    let mut thread = ThreadContext { signal_mask: 3, ..Default::default() };
     for (how, result, mask) in [(0, 0, 7), (1, 0, 1), (2, 0, 6), (3, -22, 6)] {
-        assert_eq!(dispatch(how, 0, 0, 14, &mut thread), result);
+        assert_eq!(signal_mask(how, 1, 2, 8, &mut thread, |_, _, _| Some(6)), result);
         assert_eq!(thread.signal_mask, mask);
     }
+    assert_eq!(signal_mask(2, 1, 2, 8, &mut thread, |_, _, _| None), -14);
+    assert_eq!(thread.signal_mask, 6);
+    assert_eq!(signal_mask(99, 0, 2, 8, &mut thread, |_, _, old| Some(old)), 0);
 }

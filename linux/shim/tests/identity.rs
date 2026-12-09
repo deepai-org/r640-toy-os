@@ -68,6 +68,10 @@ _start:
     check 14,0
     cmpq $0, 8(%rsp)
     jne fail
+    /* A failed copy to a supervisor address must leave the mask untouched. */
+    movq $64, 8(%rsp)
+    mov $1, %edx
+    check 14,-14
     movl $0, (%rsp)
     movl $-1, 4(%rsp)
     mov $0x003d0f00, %edi
