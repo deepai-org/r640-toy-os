@@ -15,6 +15,13 @@ fn namespace(schedule: u32) -> u32 {
     handle
 }
 
+fn control_grant(schedule: u32, retiring: bool, destination: u32) -> u32 {
+    let rights = __cpuid_count(abi::FIND_CONTROL + schedule, 0);
+    let handle = if retiring { rights.ebx } else { rights.eax };
+    assert_ne!(handle, u32::MAX);
+    handle << 8 | destination
+}
+
 fn grant_reply(mailbox: u32, vm: u32, slot: u32) -> (u32, u32) {
     let available = __cpuid_count(abi::FIND_MAILBOX, mailbox);
     assert_ne!(available.eax, u32::MAX);
@@ -78,18 +85,18 @@ pub fn run() -> ! {
     let mut writer_held = sql_test;
     let mut reader_held = sql_test && option_env!("LINUX_MODE") == Some("sqlite-file");
     if sql_test && !reader_held {
-        let signal = (abi::SIGNAL_BASE << 8) | crate::link::channel::CONTENTION_READER_SIGNAL;
+        let signal = control_grant(0, false, crate::link::channel::CONTENTION_READER_SIGNAL);
         assert_eq!(__cpuid_count(abi::GRANT + namespace(1), signal).eax, 0);
     }
     if writer_held {
-        let right = ((abi::RETIRE_BASE + 3) << 8) | crate::link::channel::WRITER_RETIRE_HANDLE;
+        let right = control_grant(3, true, crate::link::channel::WRITER_RETIRE_HANDLE);
         assert_eq!(__cpuid_count(abi::GRANT + namespace(1), right).eax, 0);
     }
     for vm in [0, 3] {
         if counts[vm as usize] == 0 || sql_test || vm == 3 && shell { continue; }
         // Install wait in the receiver and the matching signal in the kernel service.
         assert_eq!(__cpuid_count(abi::GRANT + namespace(vm), abi::WAIT_SLOT << 8).eax, 0);
-        let signal = ((abi::SIGNAL_BASE + vm) << 8) | vm;
+        let signal = control_grant(vm, false, vm);
         assert_eq!(__cpuid_count(abi::GRANT + namespace(1), signal).eax, 0);
     }
     if cfg!(linux_diagnostic) && !sql_test && counts[0] != 0 {

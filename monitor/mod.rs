@@ -269,8 +269,10 @@ impl Manager {
             self.authority.install(MAILBOX_BASE + mailbox, Right::Mailbox(mailbox))?;
         }
         for id in 0..ROLES.len() {
-            self.authority.install(RETIRE_BASE as usize + id, Right::Retire(id))?;
-            self.authority.install(SIGNAL_BASE as usize + id, Right::Signal(id))?;
+            const RETIRE_BASE: usize = 40;
+            const SIGNAL_BASE: usize = 11;
+            self.authority.install(RETIRE_BASE + id, Right::Retire(id))?;
+            self.authority.install(SIGNAL_BASE + id, Right::Signal(id))?;
         }
         self.ept.init(&MANAGER_RAM, Role::Manager, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf")))?;
         if CHECK_TABLES { self.ept.check_isolation(&MANAGER_RAM, Role::Manager); }
@@ -384,6 +386,11 @@ impl Manager {
             Some(RuntimeRequest::Quantum { vm, ticks }) => {
                 QUANTA.get(vm)?.store(ticks, core::sync::atomic::Ordering::Release);
                 0
+            }
+            None if op & !255 == FIND_CONTROL && value == 0 => {
+                let (signal, retire) = self.authority.control_handles(u64::from(op & 255));
+                secondary_result = retire;
+                signal
             }
             None if op & !255 == FIND_NAMESPACE && value == 0 =>
                 self.authority.namespace_for_schedule(u64::from(op & 255)).unwrap_or(u32::MAX),

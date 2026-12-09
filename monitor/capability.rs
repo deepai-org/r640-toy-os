@@ -54,16 +54,27 @@ impl<const N: usize> Space<N> {
          handle(&|entry| matches!(entry, Some(Right::Reply { mailbox: id, .. }) if *id == mailbox)))
     }
 
+    fn handle(&self, right: Right) -> Option<u32> {
+        let slot = self.0.iter().position(|entry| *entry == Some(right))?;
+        u32::try_from(slot).ok()
+    }
+
+    pub fn control_handles(&self, schedule: u64) -> (u32, u32) {
+        let Some(Right::Schedule { vm, .. }) = self.get(schedule) else {
+            return (u32::MAX, u32::MAX);
+        };
+        (self.handle(Right::Signal(vm)).unwrap_or(u32::MAX),
+         self.handle(Right::Retire(vm)).unwrap_or(u32::MAX))
+    }
+
     pub fn namespace_for_schedule(&self, schedule: u64) -> Option<u32> {
         let Right::Schedule { vm, .. } = self.get(schedule)? else { return None };
-        let slot = self.0.iter().position(|entry| *entry == Some(Right::Namespace(vm)))?;
-        u32::try_from(slot).ok()
+        self.handle(Right::Namespace(vm))
     }
 
     pub fn device_grant(&self, namespace: u64) -> Option<u32> {
         let Right::Namespace(vm) = self.get(namespace)? else { return None };
-        let slot = self.0.iter().position(|entry| *entry == Some(Right::DeviceGrant { vm }))?;
-        u32::try_from(slot).ok()
+        self.handle(Right::DeviceGrant { vm })
     }
 
     pub fn contains(&self, right: Right) -> bool { self.0.contains(&Some(right)) }
@@ -136,6 +147,19 @@ impl Transfer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn control_discovery_returns_only_live_rights_for_the_scheduled_vm() {
+        let mut caps = Space::<16>::new();
+        caps.install(2, Right::Schedule { vm: 3, vcpus: 1, cores: 1 }).unwrap();
+        caps.install(8, Right::Retire(4)).unwrap();
+        caps.install(9, Right::Signal(3)).unwrap();
+        assert_eq!(caps.control_handles(2), (9, u32::MAX));
+        assert_eq!(caps.control_handles(9), (u32::MAX, u32::MAX));
+        caps.install(12, Right::Retire(3)).unwrap();
+        caps.remove(9, Right::Signal(3)).unwrap();
+        assert_eq!(caps.control_handles(2), (u32::MAX, 12));
+    }
+
     #[test]
     fn discovering_a_namespace_requires_both_rights_for_the_same_vm() {
         let mut caps = Space::<12>::new();

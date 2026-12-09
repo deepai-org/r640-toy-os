@@ -14,7 +14,9 @@ pub const REVOKE: u32 = 0x4000_7900;
 // The selected scheduling capability identifies the VM. Return the handle of
 // its namespace if the caller holds one.
 pub const FIND_NAMESPACE: u32 = 0x4000_8f00;
-pub const SIGNAL_BASE: u32 = 11;
+// Select a scheduling handle. EAX and EBX return the signal and retire
+// handles for its VM, independently returning u32::MAX for an absent right.
+pub const FIND_CONTROL: u32 = 0x4000_9000;
 pub const MAP_READ: u32 = 0x4000_7b00;
 pub const MAP_WRITE: u32 = 0x4000_7c00;
 pub const UNMAP: u32 = 0x4000_7d00;
@@ -24,7 +26,6 @@ pub const PAGE_WINDOW: usize = 0x1c0000;
 pub const SUSPEND: u32 = 0x4000_7e00;
 pub const RESUME: u32 = 0x4000_7f00;
 pub const CREATE_VCPU: u32 = 0x4000_8000;
-pub const RETIRE_BASE: u32 = 40;
 pub const EXIT_STATUS: u32 = 0x4000_8100;
 pub const BIND_REPLY: u32 = 0x4000_8500;
 // ECX selects the logical mailbox. EAX is its handle, EBX the bound reply
