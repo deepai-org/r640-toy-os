@@ -57,8 +57,8 @@ static RAM: [Ram; 5] = [
 ];
 // VM memory and device ownership are initialized before a core enters this loop.
 use super::runqueue::Doorbells;
-const _: () = assert!(VCPUS <= Doorbells::SLOTS);
-static BELLS: Doorbells = Doorbells::new();
+const BELL_BANKS: usize = (VCPUS + 1).div_ceil(super::runqueue::BELL_BANK_SLOTS);
+static BELLS: Doorbells<BELL_BANKS> = Doorbells::new();
 static CLOCK_SLOTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static TIMED_FUTEXES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static FUTEX_SLEEPERS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -145,7 +145,6 @@ static RUN_QUEUE: super::runqueue::RunQueue<6> =
     super::runqueue::RunQueue::new([1, 1, 1, 1, (1 << channel::THREAD_SLOTS) - 1, 1]);
 const MANAGER_BANK: usize = 5;
 const MANAGER_VCPU: usize = VCPUS;
-const _: () = assert!(MANAGER_VCPU < Doorbells::SLOTS);
 fn eligible_banks(mask: usize, manager_ready: bool) -> [usize; 6] {
     core::array::from_fn(|vm| match vm {
         MANAGER_BANK => usize::from(manager_ready),
@@ -165,7 +164,7 @@ fn run_core(
     let sleeper = (core != 0).then(crate::cpu::MonitorSupported::detect).flatten();
     let mut last_tick = 0;
     loop {
-        let before = BELLS.0.load(core::sync::atomic::Ordering::Acquire);
+        let before = BELLS.epoch.load(core::sync::atomic::Ordering::Acquire);
         if core == 0 {
             if let Some((seconds, nanos)) = crate::ticks::clock(1) {
                 let ms = seconds * 1000 + nanos / 1_000_000;
@@ -176,7 +175,8 @@ fn run_core(
             | (LIVE_THREADS.load(core::sync::atomic::Ordering::Acquire) << LINUX_ID);
         let live = ADMISSION.iter().enumerate().fold(live, |mask, (slot, state)|
             if state.runnable() { mask } else { mask & !(1 << slot) });
-        let sleeping = Doorbells::sleeping(before);
+        let sleeping = (0..BELL_BANKS).fold(0usize, |mask, bank|
+            mask | ((BELLS.sleeping(bank) as usize) << (bank * super::runqueue::BELL_BANK_SLOTS)));
         // The diagnostic recovery fixture deliberately withholds the writer's
         // reply. Its crash notification must reach the parked writer too.
         let sleeping = if SQL_RECOVERY_TEST && memory::socket_endpoint(3)?.peer.injected_crash.load(core::sync::atomic::Ordering::Acquire) == 1 {
@@ -225,7 +225,7 @@ fn run_core(
                 }
             }
         } else if let Some(sleeper) = &sleeper {
-            if sleeper.wait_for_store(&BELLS.0, before) && DIAGNOSTIC {
+            if sleeper.wait_for_store(&BELLS.epoch, before) && DIAGNOSTIC {
                 IDLE_RETURNS.fetch_add(1, Relaxed);
             }
         } else {

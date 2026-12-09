@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Ready bits are vCPU identifiers. A successful claim removes one bit until
 /// the owner yields. Dropping a claim retires that vCPU.
@@ -140,69 +140,67 @@ mod tests {
     }
 }
 
-// Idle CPUs monitor this scheduler eligibility word. Low bits mean parked,
-// the next field latches early HLT notifications, and the high field advances
-// when timers or pool migration require a fresh eligibility check.
+// Both bits for a vCPU live in one atomic word so a signal racing with
+// wait is either consumed immediately or leaves a wakeup pending.
+pub const BELL_BANK_SLOTS: usize = u32::BITS as usize;
 #[repr(align(128))]
-pub struct Doorbells(pub core::sync::atomic::AtomicU64);
-impl Doorbells {
-    pub const SLOTS: usize = 16;
-    const MASK: u64 = (1 << Self::SLOTS) - 1;
+pub struct Doorbells<const BANKS: usize> {
+    pub epoch: AtomicU64,
+    states: [AtomicU64; BANKS],
+}
+impl<const BANKS: usize> Doorbells<BANKS> {
     pub const fn new() -> Self {
-        Self(core::sync::atomic::AtomicU64::new(0))
+        Self { epoch: AtomicU64::new(0), states: [const { AtomicU64::new(0) }; BANKS] }
     }
-    pub fn sleeping(snapshot: u64) -> usize {
-        (snapshot & Self::MASK) as usize
+    fn slot(&self, id: usize) -> (&AtomicU64, u64) {
+        (&self.states[id / BELL_BANK_SLOTS], 1u64 << (id % BELL_BANK_SLOTS))
     }
+    pub fn sleeping(&self, bank: usize) -> u32 {
+        self.states[bank].load(Ordering::Acquire) as u32
+    }
+    // Idle cores sample epoch before scanning all banks. A waker publishes
+    // its state first and then changes the line observed by MONITOR/MWAIT.
     pub fn tick(&self) {
-        self.0.fetch_add(1 << (2 * Self::SLOTS), Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::Release);
     }
     pub fn ring(&self, id: usize) {
-        let bit = 1u64 << id;
-        let _ = self
-            .0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                Some((v & !bit) | (bit << Self::SLOTS))
-            });
+        let (state, bit) = self.slot(id);
+        let _ = state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            Some((v & !bit) | (bit << BELL_BANK_SLOTS))
+        });
+        self.tick();
     }
     pub fn wait(&self, id: usize) {
-        let bit = 1u64 << id;
-        let notified = bit << Self::SLOTS;
-        let _ = self
-            .0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                Some(if v & notified != 0 {
-                    v & !notified
-                } else {
-                    v | bit
-                })
-            });
+        let (state, bit) = self.slot(id);
+        let notified = bit << BELL_BANK_SLOTS;
+        let _ = state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            Some(if v & notified != 0 { v & !notified } else { v | bit })
+        });
     }
-    // Socket completion is level-triggered: an early publication remains
-    // readable. The arm/recheck protocol does not require a sticky ring.
     pub fn park_socket(&self, id: usize) {
-        self.0.fetch_or(1 << id, Ordering::AcqRel);
+        let (state, bit) = self.slot(id);
+        state.fetch_or(bit, Ordering::AcqRel);
     }
     pub fn wake_socket(&self, id: usize) -> bool {
-        let bit = 1 << id;
-        self.0.fetch_and(!bit, Ordering::AcqRel) & bit != 0
+        let (state, bit) = self.slot(id);
+        let parked = state.fetch_and(!bit, Ordering::AcqRel) & bit != 0;
+        if parked { self.tick(); }
+        parked
     }
 }
+
 #[cfg(test)]
 #[test]
 fn independent_parked_slots_and_early_notifications() {
-    let bells = Doorbells::new();
-    bells.ring(1);
-    bells.wait(1);
-    bells.wait(2);
-    bells.park_socket(4);
-    bells.tick();
-    assert_eq!(
-        Doorbells::sleeping(bells.0.load(Ordering::Acquire)),
-        0b10100
-    );
-    assert!(bells.wake_socket(4));
-    assert!(!bells.wake_socket(4));
-    bells.ring(2);
-    assert_eq!(Doorbells::sleeping(bells.0.load(Ordering::Acquire)), 0);
+    let bells = Doorbells::<4>::new();
+    for id in [1, 32, 65, 127] { bells.wait(id); }
+    bells.ring(65);
+    bells.wait(65);
+    assert_eq!([0, 1, 2, 3].map(|bank| bells.sleeping(bank)), [2, 1, 0, 1 << 31]);
+    bells.park_socket(67);
+    let before = bells.epoch.load(Ordering::Acquire);
+    assert!(bells.wake_socket(67));
+    assert_ne!(bells.epoch.load(Ordering::Acquire), before);
+    assert!(!bells.wake_socket(67));
+    assert_eq!(bells.sleeping(2), 0);
 }

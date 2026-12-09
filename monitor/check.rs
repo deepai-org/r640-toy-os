@@ -810,18 +810,18 @@ fn sqlite_file_locks_conflict_and_close_releases_the_owner() {
 #[test]
 fn publication_between_scheduler_park_and_mailbox_arm_cancels_sleep() {
     use channel::{Direction, Endpoint, Page, Received};
-    use core::sync::atomic::Ordering::{Acquire, Relaxed};
+    use core::sync::atomic::Ordering::Relaxed;
     let (call, reply) = (Page::empty(), Page::empty());
     let client = Endpoint { outbound: Direction::SocketCall, own: &call, peer: &reply };
     let kernel = Endpoint { outbound: Direction::SocketReturn, own: &reply, peer: &call };
-    let state = runqueue::Doorbells::new();
+    let state = runqueue::Doorbells::<1>::new();
     state.park_socket(4);
     assert!(kernel.send(&[7; 8]));
     assert!(!kernel.peer_armed());
     assert!(!client.arm_for_reply());
     call.waiting_for_reply.store(0, Relaxed);
     assert!(state.wake_socket(4));
-    assert_eq!(runqueue::Doorbells::sleeping(state.0.load(Acquire)), 0);
+    assert_eq!(state.sleeping(0), 0);
     let mut data = [0; 8];
     assert_eq!(client.receive(&mut data), Received::Message(8));
     assert_eq!(data, [7; 8]);
