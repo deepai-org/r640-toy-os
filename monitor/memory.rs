@@ -28,7 +28,19 @@ struct SharedCode([u8; 5 * PAGE]);
 static SHIM: SharedCode = SharedCode(*include_bytes!(env!("SHIM_IMAGE")));
 
 pub const GDT: usize = 0x4000;
-pub const TSS: usize = 0x5000;
+const TSS: usize = 0x5000;
+const TSS_BYTES: usize = 104;
+const TSS_STRIDE: usize = 128;
+const FIRST_TSS_SELECTOR: usize = 5 * 8;
+const TRAP_STACK_BASE: usize = BOOT_LEAF + PAGE;
+const _: () = assert!(super::channel::THREAD_SLOTS * TSS_STRIDE <= PAGE
+    && TRAP_STACK_BASE + super::channel::THREAD_SLOTS * 2 * PAGE <= ENTRY);
+pub fn tss_address(slot: usize) -> usize { TSS + slot * TSS_STRIDE }
+pub fn tss_selector(slot: usize) -> usize { FIRST_TSS_SELECTOR + slot * 16 }
+fn trap_stack_top(slot: usize) -> usize { TRAP_STACK_BASE + (slot + 1) * 2 * PAGE }
+fn context_count(role: Role) -> usize {
+    if role == Role::Linux { super::channel::THREAD_SLOTS } else { 1 }
+}
 
 // The low 2 MiB retain the original layout. Only the Linux task gets private
 // backing above 4 MiB for conventional static x86-64 Linux executables.
@@ -705,15 +717,25 @@ impl Ept {
             if role.linux_abi() { 0x00cf93000000ffff } else { 0 },
             0x00cff3000000ffff,
             0x00affb000000ffff,
-            0x00008b0050000067,
-            0,
         ]
         .into_iter()
         .enumerate()
         {
             ram.word(GDT + i * 8, desc);
         }
-        ram.write(TSS + 102, &104u16.to_le_bytes());
+        for slot in 0..context_count(role) {
+            let base = tss_address(slot);
+            let descriptor = ((base as u64) << 16) | (0x8b << 40) | (TSS_BYTES - 1) as u64;
+            ram.word(GDT + tss_selector(slot), descriptor);
+            ram.word(GDT + tss_selector(slot) + 8, 0);
+            ram.write(base + 102, &(TSS_BYTES as u16).to_le_bytes()).then_some(())?;
+            if role.linux_abi() {
+                let top = trap_stack_top(slot);
+                self.map(ram, top - PAGE, top, Perms::Write)?;
+                // RSP0 follows the reserved first four bytes of a 64-bit TSS.
+                ram.write(base + 4, &(top as u64).to_le_bytes()).then_some(())?;
+            }
+        }
         let stack_size = match role {
             role if role.linux_abi() => 128 * 1024,
             Role::Kernel => 96 * 1024, // network queues and per-thread pending I/O

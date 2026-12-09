@@ -293,7 +293,7 @@ impl Manager {
         let mut sealed = false;
         self.ept.init(&MANAGER_RAM, Role::Manager, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf")))?;
         if CHECK_TABLES { self.ept.check_isolation(&MANAGER_RAM, Role::Manager); }
-        self.cpu.init(hw, self.ept.pointer(), vmx::Entry::User(MANAGER_RAM.start(Role::Manager)), 64000)?;
+        self.cpu.init(hw, self.ept.pointer(), 0, vmx::Entry::User(MANAGER_RAM.start(Role::Manager)), 64000)?;
         loop {
             match self.cpu.run(false)? {
                 (52, true) => continue,
@@ -421,6 +421,7 @@ fn init_vcpu(hw: &vmx::Hardware, i: usize, id: usize, pointer: u64, quantum: u32
         cpu.init(
             hw,
             pointer,
+            id - i,
             if role.linux_abi() && id == i {
                 vmx::Entry::Supervisor((memory::SHIM_ENTRY as u64, memory::SHIM_STACK_TOP as u64))
             } else { vmx::Entry::User(RAM[i].start(role)) },

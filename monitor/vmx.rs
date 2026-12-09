@@ -2,7 +2,7 @@
 use super::fields::*;
 use crate::cpu::{cr0, cr3, cr4, fixed, msr, write_msr, MsrRead, MsrWrite};
 // Intel SDM vol. 3, VMCS field encodings and VM-entry checks. Single physical CPU.
-use super::memory::{Table, GDT, TSS};
+use super::memory::{tss_address, tss_selector, Table, GDT};
 use core::arch::{asm, global_asm};
 type Gprs = [u64; 15];
 type Fx = [u8; 512];
@@ -273,6 +273,7 @@ mod vmcs {
             &mut self,
             hw: &Hardware,
             ept: u64,
+            slot: usize,
             entry: Entry,
             quantum: u32,
         ) -> Option<()> {
@@ -384,7 +385,7 @@ mod vmcs {
                 (GUEST_RFLAGS, 2),
                 (GUEST_GDTR_BASE, GDT as u64),
                 (GUEST_IDTR_BASE, 0),
-                (GUEST_GDTR_LIMIT, 55),
+                (GUEST_GDTR_LIMIT, (tss_selector(slot) + 15) as u64),
                 (GUEST_IDTR_LIMIT, 0),
                 (GUEST_INTERRUPTIBILITY, 0),
                 (GUEST_ACTIVITY, 0),
@@ -398,7 +399,7 @@ mod vmcs {
                     1 if supervisor => (8, 0xa09b, 0, 0xffffffff),
                     1 => (35, 0xa0fb, 0, 0xffffffff),
                     6 => (0, 1 << 16, 0, 0),
-                    7 => (40, 0x8b, TSS as u64, 103),
+                    7 => (tss_selector(slot) as u64, 0x8b, tss_address(slot) as u64, 103),
                     _ if supervisor => (16, 0xc093, 0, 0xffffffff),
                     _ => (27, 0xc0f3, 0, 0xffffffff),
                 };
