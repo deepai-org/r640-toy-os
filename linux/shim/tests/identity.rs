@@ -35,6 +35,7 @@ _start:
     jne fail
     cmp $3456, %r9
     jne fail
+    check 186,1
     check 39,1
     check 102,65534
     check 104,65534

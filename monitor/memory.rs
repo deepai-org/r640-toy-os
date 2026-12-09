@@ -21,6 +21,8 @@ pub mod shim_paging;
 pub mod boot;
 pub const BOOT_ROOT: usize = PAGE;
 const BOOT_LEAF: usize = shim_paging::PROCESS_ROOT + shim_paging::DIRECTORY_PAGES * PAGE;
+// Reserve a 16-byte aligned header above the hardware interrupt frame.
+pub fn shim_context(slot: usize) -> usize { trap_stack_top(slot) - 16 }
 pub const SHIM_ENTRY: usize = 0x80000;
 pub const SHIM_STACK_TOP: usize = SHIM_ENTRY + 2 * PAGE;
 #[repr(C, align(4096))]
@@ -742,7 +744,9 @@ impl Ept {
                 let top = trap_stack_top(slot);
                 self.map(ram, top - PAGE, top, Perms::Write)?;
                 // RSP0 follows the reserved first four bytes of a 64-bit TSS.
-                ram.write(base + 4, &(top as u64).to_le_bytes()).then_some(())?;
+                let context = shim_context(slot);
+                ram.word(context, u64::from(slot == 0));
+                ram.write(base + 4, &(context as u64).to_le_bytes()).then_some(())?;
             }
         }
         let stack_size = match role {

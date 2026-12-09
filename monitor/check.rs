@@ -664,8 +664,9 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
         pool.prepare(0, &mut parent_generation, &RAM, &mut regs),
         Some(true)
     );
-    regs.gpr[0] = 186;
-    assert_eq!(pool.call(&RAM, &mut regs), Some(1));
+    let mut tid = [0; 4];
+    assert!(RAM.read(memory::shim_context(1), &mut tid));
+    assert_eq!(u32::from_le_bytes(tid), child_generation);
     regs.gpr[0] = 202;
     regs.gpr[5] = sp - 16;
     regs.gpr[4] = 129;

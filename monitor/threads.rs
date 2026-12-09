@@ -101,6 +101,7 @@ impl Threads {
         }
         if *generation != t.id {
             t.state.restore()?;
+            ram.write(super::memory::shim_context(slot), &t.id.to_le_bytes()).then_some(())?;
             *regs = t.regs.clone();
             *generation = t.id;
         }
@@ -163,7 +164,6 @@ impl Threads {
                 0
             }
             13 => EINVAL,
-            186 => self.slots[self.active].id as u64,
             218 => {
                 self.slots[self.active].clear_tid = a as usize;
                 self.slots[self.active].id as u64
