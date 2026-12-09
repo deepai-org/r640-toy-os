@@ -270,7 +270,7 @@ impl Sockets {
             .position(|s| s.client.is_none() && s.tcp.stream_id().is_some());
         let outbound = (self.listener == Listener::Dialing && fd == LISTENER) || (fd == DIAL_FD && self.streams[DIAL_SLOT].client.is_some());
         let shell = SSH && self.slot == THREAD_SLOTS - 1;
-        let process = if shell || crate::link::channel::SQL_RECOVERY_TEST { self.slot } else { 0 };
+        let process = crate::link::channel::file_owner(self.slot);
         self.files.select_process(process)?;
         let standard = (fd < 3).then(|| 1u8 << fd);
         let closed = standard.is_some_and(|bit| self.closed_stdio[process] & bit != 0);
@@ -757,11 +757,7 @@ impl Sockets {
                 return None;
             }
             OPENAT => match crate::files::Files::package_open(fd, body, c) {
-                Some(Ok(index)) => {
-                    self.reply[8..16].copy_from_slice(&index.to_le_bytes());
-                    copied = 8;
-                    0
-                }
+                Some(Ok(index)) => Link::socket_endpoint(process).own.packages.open(index).map_or(-24, |fd| fd as i64),
                 Some(Err(errno)) => errno,
                 None => self.files.open(fd, body, c),
             },
@@ -779,6 +775,8 @@ impl Sockets {
                 }
                 ret
             }
+            CLOSE if (crate::link::channel::PACKAGE_FD..crate::events::BASE).contains(&fd) =>
+                if Link::socket_endpoint(process).own.packages.close(fd) { 0 } else { -9 },
             CLOSE if fd >= crate::files::FILE_FD => self.files.close(fd),
             READ if fd >= crate::files::FILE_FD => {
                 match self

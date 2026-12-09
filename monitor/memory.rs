@@ -164,7 +164,6 @@ pub struct Ram(
     AtomicUsize, // index of the permanently assigned high-memory bank
     AtomicUsize, // initial process break
     AtomicUsize, // current process break
-    pub(super) super::package::Descriptors,
     AtomicU64, // EPT generation for this VM, including native images
     AtomicUsize, // maximum heap bytes above the loaded image
     #[cfg(test)] Option<&'static LinuxPages>, // independent backing for parallel test fixtures
@@ -190,7 +189,6 @@ impl Ram {
             AtomicUsize::new(usize::MAX),
             AtomicUsize::new(0),
             AtomicUsize::new(0),
-            super::package::Descriptors::new(),
             AtomicU64::new(0),
             AtomicUsize::new(LINUX_END),
             #[cfg(test)] None,
@@ -198,7 +196,7 @@ impl Ram {
     }
     pub fn high(&self) -> Option<&'static LinuxPages> {
         #[cfg(test)]
-        if self.9.is_some() { return self.9; }
+        if self.8.is_some() { return self.8; }
         BANKS.get(self.3.load(core::sync::atomic::Ordering::Acquire))
     }
     // The manager consumes the bank's unique grant on successful assignment.
@@ -217,7 +215,7 @@ impl Ram {
     #[cfg(test)]
     pub const fn with_linux_pages(high: &'static LinuxPages) -> Self {
         let mut ram = Self::new();
-        ram.9 = Some(high);
+        ram.8 = Some(high);
         ram
     }
     pub fn reserve_code_range(&self, len: usize) -> Result<usize, i32> {
@@ -359,10 +357,10 @@ impl Ram {
         }
     }
     pub fn set_heap_budget(&self, budget: HeapBudget) {
-        self.8.store(budget.0, Relaxed);
+        self.7.store(budget.0, Relaxed);
     }
     fn heap_end(&self) -> usize {
-        self.4.load(Relaxed).saturating_add(self.8.load(Relaxed)).min(self.limit())
+        self.4.load(Relaxed).saturating_add(self.7.load(Relaxed)).min(self.limit())
     }
     // The heap belongs to this process. EPT grants RW/NX only to its bounded
     // backing. Guest PTEs control presence. VPID and global pages are disabled,
@@ -405,12 +403,12 @@ impl Ram {
     }
 
     pub fn ept_generation(&self) -> u64 {
-        self.7.load(core::sync::atomic::Ordering::Acquire)
+        self.6.load(core::sync::atomic::Ordering::Acquire)
     }
     fn mapping_changed(&self) {
         // EPT writers are serialized by this VM's translation rendezvous.
         // Saturation permanently forces a local invalidation before re-entry.
-        self.7.store(self.7.load(Relaxed).saturating_add(1), core::sync::atomic::Ordering::Release);
+        self.6.store(self.6.load(Relaxed).saturating_add(1), core::sync::atomic::Ordering::Release);
     }
 
     pub fn has_file_views(&self) -> bool { self.file_views().is_some() }

@@ -57,7 +57,6 @@ pub fn cpuid(leaf: u32) -> [u32; 4] {
 enum Reply {
     StreamMessage { header: usize, dst: usize, capacity: usize },
     Scalar,
-    Open,
     Connect,
     Select {
         ptr: [usize; 3],
@@ -251,16 +250,7 @@ impl Process {
                     true
                 }
                 Reply::Connect => ret == 0 && data.is_empty(),
-                Reply::Open if !data.is_empty() => {
-                    // A package reply names one entry in this image's immutable manifest.
-                    let Ok(bytes) = <[u8; 8]>::try_from(data) else { return true };
-                    let index = u64::from_le_bytes(bytes) as usize;
-                    if ret == 0 && index < super::memory::workload::FILES.len() {
-                        *result = ram.6.open(index).map_or_else(|e| (-i64::from(e)) as u64, |fd| fd as u64);
-                    }
-                    return true;
-                }
-                Reply::Open | Reply::Scalar => data.is_empty(),
+                Reply::Scalar => data.is_empty(),
             }
         };
         if valid {
@@ -295,7 +285,8 @@ impl Process {
             4 | 6 => (NEWFSTATAT, -100i64 as u64, a, b, 0),
             _ => (nr, a, b, c, gpr[9]),
         };
-        if let Some(answer) = super::package::syscall(ram, nr, [a, b, c, stat_flags, gpr[7], gpr[8]]) {
+        let packages = &socket_endpoint(super::channel::file_owner(self.slot))?.peer.packages;
+        if let Some(answer) = super::package::syscall(ram, packages, nr, [a, b, c, stat_flags, gpr[7], gpr[8]]) {
             gpr[0] = answer.map_or_else(|e| (-i64::from(e)) as u64, |v| v as u64);
             return Some(true);
         }
@@ -504,7 +495,7 @@ impl Process {
             }
             158 => Some(22),
             60 | 231 => return Some(false),
-            5 | NEWFSTATAT if let Some((_, index)) = super::package::descriptor(ram, a) => {
+            5 | NEWFSTATAT if let Some((index, _)) = packages.lookup(a) && index < super::memory::workload::FILES.len() => {
                 let dst = if nr == 5 { b } else { c } as usize;
                 if nr == NEWFSTATAT && (stat_flags != 0x1000 || super::package::name_at(ram, b as usize, &mut [0]) != Some(0)) {
                     Some(22)
@@ -553,7 +544,6 @@ impl Process {
                         if packet[HEADER + i] == 0 {
                             size = HEADER + i;
                             args[2] = 0;
-                            if nr == OPENAT { expected = Reply::Open; }
                             if nr == NEWFSTATAT {
                                 args[3] = stat_flags;
                                 expected = Reply::Fixed {
@@ -946,10 +936,10 @@ mod tests {
                 0,
                 -5,
             ),
-            (Reply::Open, 16, 0, 16),
-            (Reply::Open, 0, 7, -5),
-            (Reply::Open, 1, 8, -5),
-            (Reply::Open, 0, 8, -5), // all-ones index is outside every manifest
+            (Reply::Scalar, 16, 0, 16),
+            (Reply::Scalar, 0, 7, -5),
+            (Reply::Scalar, 1, 8, -5),
+            (Reply::Scalar, 0, 8, -5), // an open returns only a scalar fd
             (Reply::Scalar, 3, 0, 3),
             (Reply::Scalar, 1, 1, -5),
             (Reply::Write { capacity: 2 }, 2, 0, 2),

@@ -1,34 +1,8 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 use super::memory::{workload::FILES, Ram};
-use super::socket_abi::{CLOSE, PREAD, READ};
-use core::sync::atomic::{AtomicUsize, Ordering::{Acquire, AcqRel, Relaxed, Release}};
-
-// This range sits between the sibling filesystem and epoll descriptor ranges.
-const FIRST: usize = 24;
-pub struct Descriptors {
-    files: [AtomicUsize; 8],
-    offsets: [AtomicUsize; 8],
-}
-impl Descriptors {
-    pub const fn new() -> Self {
-        Self {
-            files: [const { AtomicUsize::new(0) }; 8],
-            offsets: [const { AtomicUsize::new(0) }; 8],
-        }
-    }
-
-    pub(super) fn open(&self, index: usize) -> Result<usize, i32> {
-        // Reserve before initializing the cursor. Readers cannot resolve the
-        // reserved sentinel to a package entry.
-        let i = self.files.iter().position(|fd|
-            fd.compare_exchange(0, usize::MAX, AcqRel, Relaxed).is_ok()
-        ).ok_or(24)?;
-        self.offsets[i].store(0, Relaxed);
-        self.files[i].store(index + 1, Release);
-        Ok(FIRST + i)
-    }
-}
+use super::socket_abi::{PREAD, READ};
+use super::channel::PackageSlots;
 
 pub(super) fn name_at(ram: &Ram, ptr: usize, out: &mut [u8]) -> Option<usize> {
     for i in 0..out.len() {
@@ -43,43 +17,25 @@ pub(super) fn name_at(ram: &Ram, ptr: usize, out: &mut [u8]) -> Option<usize> {
     None
 }
 
-pub(super) fn descriptor(ram: &Ram, fd: u64) -> Option<(usize, usize)> {
-    let i = (fd as usize).checked_sub(FIRST)?;
-    let index = ram.6.files.get(i)?.load(Acquire).checked_sub(1)?;
-    FILES.get(index)?;
-    Some((i, index))
-}
-
-pub fn syscall(ram: &Ram, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>> {
-    if FILES.is_empty() || !matches!(nr, CLOSE | READ | PREAD | 9) {
+pub fn syscall(ram: &Ram, slots: &PackageSlots, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>> {
+    if FILES.is_empty() || !matches!(nr, READ | PREAD | 9) {
         return None;
     }
     let [a, b, c, d, e, f] = args;
-    let table = &ram.6;
     let fd = if nr == 9 { e } else { a };
-    let (i, index) = descriptor(ram, fd)?;
-    let entry = &table.files[i];
+    let (index, pos) = slots.lookup(fd)?;
     let data = FILES.get(index)?.1;
     Some(match nr {
-        CLOSE => {
-            entry.store(0, Release);
-            Ok(0)
-        }
         READ | PREAD => {
-            let offset = if nr == READ {
-                table.offsets[i].load(Relaxed)
-            } else {
-                d as usize
-            };
+            let offset = if nr == READ { pos as usize } else { d as usize };
             let bytes = data.get(offset..).unwrap_or(&[]);
             let n = bytes.len().min(c as usize);
             if !ram.user_range(b as usize, n, true) {
                 Err(14)
+            } else if nr == READ && slots.advance(fd, index, pos, n).is_none() {
+                Err(11)
             } else {
                 ram.write(b as usize, &bytes[..n]);
-                if nr == READ {
-                    table.offsets[i].store(offset.saturating_add(n), Relaxed);
-                }
                 Ok(n)
             }
         }
@@ -101,21 +57,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn close_and_reuse_reset_the_cursor_and_reject_stale_updates() {
+        let slots = PackageSlots::new();
+        let fd = slots.open(2).unwrap();
+        assert_eq!(slots.advance(fd, 2, 0, 19), Some(()));
+        assert_eq!(slots.lookup(fd), Some((2, 19)));
+        assert!(slots.close(fd));
+        assert!(!slots.close(fd));
+        assert_eq!(slots.open(3), Some(fd));
+        assert_eq!(slots.advance(fd, 2, 19, 1), None);
+        assert_eq!(slots.lookup(fd), Some((3, 0)));
+    }
+
+    #[test]
     fn simultaneous_opens_get_distinct_descriptors() {
-        let table = Descriptors::new();
+        let table = PackageSlots::new();
         std::thread::scope(|scope| {
             let shared = &table;
-            let workers: Vec<_> = (0..table.files.len())
-                .map(|index| scope.spawn(move || shared.open(index).unwrap()))
+            let workers: Vec<_> = (0..8)
+                .map(|index| scope.spawn(move || shared.open(index as u64).unwrap()))
                 .collect();
             let mut used = [false; 8];
             for (index, worker) in workers.into_iter().enumerate() {
-                let slot = worker.join().unwrap() - FIRST;
+                let slot = (worker.join().unwrap() - super::super::channel::PACKAGE_FD) as usize;
                 assert!(!used[slot]);
                 used[slot] = true;
-                assert_eq!(table.files[slot].load(Acquire), index + 1);
+                assert_eq!(table.lookup(super::super::channel::PACKAGE_FD + slot as u64), Some((index, 0)));
             }
-            assert_eq!(table.open(0), Err(24));
+            assert_eq!(table.open(0), None);
         });
     }
 }

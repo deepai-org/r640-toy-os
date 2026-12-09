@@ -152,6 +152,41 @@ impl Direction {
         }
     }
 }
+// Package slots occupy fds 24..32. Each service-owned slot publishes the
+// one-based manifest index and 32-bit read cursor together, so recycling a
+// descriptor also resets its offset. The monitor checks the manifest on use.
+pub const PACKAGE_FD: u64 = 24;
+pub struct PackageSlots([AtomicU64; 8]);
+impl PackageSlots {
+    pub const fn new() -> Self { Self([const { AtomicU64::new(0) }; 8]) }
+    fn slot(&self, fd: u64) -> Option<&AtomicU64> { self.0.get(fd.checked_sub(PACKAGE_FD)? as usize) }
+    pub fn open(&self, index: u64) -> Option<u64> {
+        let tag = u64::from(u32::try_from(index.checked_add(1)?).ok()?) << 32;
+        self.0.iter().position(|s| s.compare_exchange(0, tag, Release, Relaxed).is_ok())
+            .map(|i| PACKAGE_FD + i as u64)
+    }
+    pub fn close(&self, fd: u64) -> bool {
+        self.slot(fd).is_some_and(|s| s.swap(0, core::sync::atomic::Ordering::AcqRel) != 0)
+    }
+    pub fn lookup(&self, fd: u64) -> Option<(usize, u32)> {
+        let word = self.slot(fd)?.load(Acquire);
+        Some((((word >> 32).checked_sub(1)?) as usize, word as u32))
+    }
+    pub fn advance(&self, fd: u64, index: usize, pos: u32, count: usize) -> Option<()> {
+        let end = pos.checked_add(u32::try_from(count).ok()?)?;
+        let tag = u64::from(u32::try_from(index.checked_add(1)?).ok()?) << 32;
+        self.slot(fd)?.compare_exchange(tag | u64::from(pos), tag | u64::from(end),
+            core::sync::atomic::Ordering::AcqRel, Relaxed).ok()?;
+        Some(())
+    }
+}
+
+// The SSH shell and the two SQLite sibling processes have private mailboxes.
+// All threads of the ordinary Linux process use its primary descriptor table.
+pub fn file_owner(slot: usize) -> usize {
+    if SQL_RECOVERY_TEST || slot == THREAD_SLOTS - 1 && matches!(option_env!("LINUX_EXECUTABLE"),
+        Some(name) if matches!(name.as_bytes(), b"dropbearmulti")) { slot } else { 0 }
+}
 #[repr(C, align(4096))]
 pub struct Page {
     published: AtomicU32,
@@ -161,6 +196,7 @@ pub struct Page {
     pub canary: AtomicU8,
     pub writer_closed: AtomicU8,
     pub waiting_for_reply: AtomicU8,
+    pub packages: PackageSlots,
     pub monotonic_ms: AtomicU64, // Monitor-written while waiting for readiness or an outbound connection.
 }
 const _: () = assert!(core::mem::size_of::<Page>() == 4096);
@@ -174,6 +210,7 @@ impl Page {
             canary: AtomicU8::new(0),
             writer_closed: AtomicU8::new(0),
             waiting_for_reply: AtomicU8::new(0),
+            packages: PackageSlots::new(),
             monotonic_ms: AtomicU64::new(0),
         }
     }
