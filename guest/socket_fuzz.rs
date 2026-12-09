@@ -183,6 +183,19 @@ fn socket_packets_and_ethernet_frames() {
     }
     assert_eq!(request(&mut service, 0, [abi::READ, fd as u64, 0, 1], &[]), (1, b"e".to_vec()));
     assert_eq!(request(&mut service, 0, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
+    #[allow(dead_code)]
+    mod package { include!(env!("WORKLOAD_FILES")); }
+    if let Some(&(path, data)) = package::FILES.first() {
+        let fd = request(&mut service, 0, [abi::OPENAT, (-100i64) as u64, 0, 0], path.as_bytes()).0;
+        assert_eq!(fd as u64, link::channel::PACKAGE_FD);
+        let stat = [abi::NEWFSTATAT, fd as u64, 0, 0x1000];
+        let (ret, record) = request(&mut service, 1, stat, &[]);
+        assert_eq!((ret, record.len()), (0, abi::STAT_BYTES));
+        assert_eq!(abi::word(&record, 6), Some(data.len() as u64));
+        assert_eq!(request(&mut service, 1, stat, b"x").0, -22);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 1, stat, &[]).0, -9);
+    }
     seed_stream(&mut service, &mac);
     let calls = [
         abi::SOCKET,

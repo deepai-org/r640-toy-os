@@ -761,15 +761,14 @@ impl Sockets {
                 Some(Err(errno)) => errno,
                 None => self.files.open(fd, body, c),
             },
-            PACKAGE_STAT => {
-                let ret = crate::files::Files::package_stat(fd, &mut self.reply[8..8 + STAT_BYTES]);
-                if ret == 0 { copied = STAT_BYTES; }
-                ret
-            }
             NEWFSTATAT => {
-                let ret = self
-                    .files
-                    .stat(fd, body, c, &mut self.reply[8..8 + STAT_BYTES]);
+                let out = &mut self.reply[8..8 + STAT_BYTES];
+                let ret = match Link::socket_endpoint(process).own.packages.lookup(fd) {
+                    Some((index, _)) if body.is_empty() && c == 0x1000 =>
+                        crate::files::Files::package_stat(index as u64, out),
+                    Some(_) => -22,
+                    None => self.files.stat(fd, body, c, out),
+                };
                 if ret == 0 {
                     copied = STAT_BYTES;
                 }

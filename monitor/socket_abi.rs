@@ -65,6 +65,3 @@ pub const CHDIR: u64 = 80;
 pub const SENDMSG: u64 = 46;
 pub const RECVMSG: u64 = 47;
 pub const READV: u64 = 19;
-
-// Private file-service request. The operand indexes the immutable build manifest.
-pub const PACKAGE_STAT: u64 = u64::MAX - 1;

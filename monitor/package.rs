@@ -4,19 +4,6 @@ use super::memory::{workload::FILES, Ram};
 use super::socket_abi::{PREAD, READ};
 use super::channel::PackageSlots;
 
-pub(super) fn name_at(ram: &Ram, ptr: usize, out: &mut [u8]) -> Option<usize> {
-    for i in 0..out.len() {
-        let address = ptr.checked_add(i)?;
-        if !ram.user_range(address, 1, false) || !ram.read(address, &mut out[i..=i]) {
-            return None;
-        }
-        if out[i] == 0 {
-            return Some(i);
-        }
-    }
-    None
-}
-
 pub fn syscall(ram: &Ram, slots: &PackageSlots, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>> {
     if FILES.is_empty() || !matches!(nr, READ | PREAD | 9) {
         return None;
