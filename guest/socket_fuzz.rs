@@ -170,6 +170,19 @@ fn socket_packets_and_ethernet_frames() {
     let mut packet = [0; abi::HEADER + abi::LIMIT];
     let mut reply = [0; 8 + abi::LIMIT];
     let mac = [2, 1, 2, 3, 4, 5];
+    let fd = request(&mut service, 0, [abi::OPENAT, (-100i64) as u64, 0, 0], b"/www/hello.txt").0;
+    assert_eq!(fd as u64, files::FILE_FD);
+    // Slot one belongs to another thread of the same Linux VM.
+    assert_eq!(request(&mut service, 1, [abi::READ, fd as u64, 0, 1], &[]), (1, b"H".to_vec()));
+    if env!("LINUX_EXECUTABLE") == "dropbearmulti" {
+        // Bash owns the last mailbox and its own descriptor table.
+        let shell = THREAD_SLOTS - 1;
+        assert_eq!(request(&mut service, shell, [abi::CLOSE, fd as u64, 0, 0], &[]).0, -9);
+        assert_eq!(request(&mut service, shell, [abi::OPENAT, (-100i64) as u64, 0, 0], b"/www/hello.txt").0, -9);
+        assert_eq!(request(&mut service, shell, [abi::READ, fd as u64, 0, 1], &[]).0, -9);
+    }
+    assert_eq!(request(&mut service, 0, [abi::READ, fd as u64, 0, 1], &[]), (1, b"e".to_vec()));
+    assert_eq!(request(&mut service, 0, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
     seed_stream(&mut service, &mac);
     let calls = [
         abi::SOCKET,

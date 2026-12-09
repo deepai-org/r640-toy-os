@@ -260,7 +260,6 @@ impl Sockets {
             };
             self.call_len = n;
         }
-        self.files.select_process(if crate::link::channel::SQL_RECOVERY_TEST { self.slot } else { 0 })?;
         let p = &self.call[..self.call_len];
         let (nr, fd, b, c) = (word(p, 0)?, word(p, 1)?, word(p, 2)?, word(p, 3)?);
         let body = &p[HEADER..];
@@ -272,6 +271,7 @@ impl Sockets {
         let outbound = (self.listener == Listener::Dialing && fd == LISTENER) || (fd == DIAL_FD && self.streams[DIAL_SLOT].client.is_some());
         let shell = SSH && self.slot == THREAD_SLOTS - 1;
         let process = if shell || crate::link::channel::SQL_RECOVERY_TEST { self.slot } else { 0 };
+        self.files.select_process(process)?;
         let standard = (fd < 3).then(|| 1u8 << fd);
         let closed = standard.is_some_and(|bit| self.closed_stdio[process] & bit != 0);
         let alias_index = fd.wrapping_sub(CONSOLE_ALIAS_BASE) as usize;
