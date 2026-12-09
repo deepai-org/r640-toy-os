@@ -628,6 +628,18 @@ impl Files {
             if let Some(index) = package::PACKAGE_META.iter().position(|(name, _)| name.as_bytes() == path) {
                 return Self::package_stat(index as u64, out);
             }
+            let directory = path.strip_suffix(b"/").unwrap_or(path);
+            if !directory.is_empty() && Node::lookup(path).is_none() {
+                let child = package::PACKAGE_META.iter().position(|(name, _)| {
+                    name.as_bytes().strip_prefix(directory).is_some_and(|suffix| suffix.starts_with(b"/"))
+                });
+                if let Some(index) = child {
+                    // A child can identify multiple ancestors. Include the prefix length
+                    // so each read-only directory gets a distinct inode on this device.
+                    let inode = ((index as u64) << 32) | directory.len() as u64;
+                    return Self::write_stat(out, 4, inode, 0o40555, 0);
+                }
+            }
         }
         let (inode, mode, len) = if dir < 3 && path.is_empty() && flags == AT_EMPTY_PATH {
             (4 + dir, 0o10600, 0)
@@ -733,6 +745,22 @@ fn packaged_stat_preserves_the_linux_record_layout() {
         assert_eq!(Files::package_seek_position(index, u32::MAX, 1, 1), Err(-75));
     }
     assert_eq!(Files::package_stat(package::FILES.len() as u64, &mut record), -9);
+}
+
+#[test]
+fn stat_reports_implicit_packaged_directories_at_component_boundaries() {
+    let Some((path, _)) = package::PACKAGE_META.iter().find(|(p, _)| {
+        p.rsplit_once('/').is_some_and(|(parent, _)| parent.len() > 1 && Node::lookup(parent.as_bytes()).is_none())
+    }) else { return };
+    let (parent, _) = path.rsplit_once('/').unwrap();
+    let files = Files::new();
+    let mut stat = [0; 144];
+    for name in [parent.to_string(), format!("{parent}/")] {
+        assert_eq!(files.stat(u64::from(AT_FDCWD), name.as_bytes(), 0x100, &mut stat), 0);
+        assert_eq!(u32::from_ne_bytes(stat[24..28].try_into().unwrap()), 0o40555);
+    }
+    let absent = format!("{parent}-absent");
+    assert_eq!(files.stat(u64::from(AT_FDCWD), absent.as_bytes(), 0, &mut stat), -2);
 }
 
 #[test]
