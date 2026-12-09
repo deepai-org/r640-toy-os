@@ -19,6 +19,7 @@ pub fn action_offset(signal: u64, installing: bool) -> Option<usize> {
 }
 
 // Shim-only hypercall: copy in one optional user word, then copy out another.
+pub const EXCHANGE_RECORD: u32 = 0x4000_a200;
 pub const EXCHANGE_WORD: u32 = 0x4000_a100;
 
 pub fn signal_mask(how: u64, input: u64, output: u64, size: u64, thread: &mut ThreadContext,
@@ -34,7 +35,7 @@ pub fn signal_mask(how: u64, input: u64, output: u64, size: u64, thread: &mut Th
 }
 
 pub const USER_ID: u32 = 65534;
-pub fn handles(nr: u64) -> bool { matches!(nr, 14 | 39 | 102 | 104 | 107 | 108 | 117 | 119 | 186 | 218) }
+pub fn handles(nr: u64) -> bool { matches!(nr, 13 | 14 | 39 | 102 | 104 | 107 | 108 | 117 | 119 | 186 | 218) }
 
 pub fn dispatch(arg: u64, effective: u32, saved: u32, nr: u64, thread: &mut ThreadContext) -> i64 {
     match nr {

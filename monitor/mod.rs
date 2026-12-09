@@ -616,6 +616,23 @@ fn step(
         let rip = usize::try_from(vmx::read(fields::GUEST_RIP)?).ok()?;
         (memory::SHIM_ENTRY..memory::SHIM_ENTRY + memory::PAGE).contains(&rip)
     };
+    if in_shim && reason == CPUID_EXIT && cpu.regs.gpr[0] == u64::from(super::identity::EXCHANGE_RECORD) {
+        let (input, output, offset) = (cpu.regs.gpr[5] as usize, cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize);
+        let copied = threads.wait(|_| {
+            let mut new = super::identity::SignalAction::default();
+            let mut old = new;
+            let len = new.len();
+            if offset % len != 0 || offset / len >= super::identity::SIGNAL_COUNT
+                || (input != 0 && !ram.user_range(input, len, false))
+                || (output != 0 && !ram.user_range(output, len, true)) { return false; }
+            let slot = memory::SIGNAL_ACTIONS + offset;
+            // Snapshot both sources before either write, including aliased user buffers.
+            (input == 0 || ram.read(input, &mut new)) && (output == 0 || ram.read(slot, &mut old))
+                && (input == 0 || ram.write(slot, &new)) && (output == 0 || ram.write(output, &old))
+        });
+        cpu.regs.gpr[0] = u64::from(!copied);
+        return vmx::advance();
+    }
     if in_shim && reason == CPUID_EXIT && cpu.regs.gpr[0] == u64::from(super::identity::EXCHANGE_WORD) {
         let (input, output, old) = (cpu.regs.gpr[5] as usize, cpu.regs.gpr[4] as usize, cpu.regs.gpr[3]);
         let value = threads.wait(|_| {

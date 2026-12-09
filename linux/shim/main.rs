@@ -2,7 +2,7 @@
 #![no_std]
 mod boot;
 mod identity;
-core::arch::global_asm!(include_str!("entry.S"), exchange_word = const identity::EXCHANGE_WORD, process_root = const paging::PROCESS_ROOT, user_sp = const boot::INITIAL_SP, first_table = const paging::FIRST_USER_TABLE, shape = const core::mem::offset_of!(boot::Boot, paging), options(att_syntax));
+core::arch::global_asm!(include_str!("entry.S"), exchange_record = const identity::EXCHANGE_RECORD, exchange_word = const identity::EXCHANGE_WORD, process_root = const paging::PROCESS_ROOT, user_sp = const boot::INITIAL_SP, first_table = const paging::FIRST_USER_TABLE, shape = const core::mem::offset_of!(boot::Boot, paging), options(att_syntax));
 
 mod paging;
 mod stack;
@@ -27,6 +27,14 @@ pub extern "C" fn initial_stack(out: &mut launch::InitialStack, boot: &boot::Boo
 
 #[no_mangle]
 pub extern "C" fn identity_syscall(arg: u64, second: u64, third: u64, nr: u64, thread: &mut identity::ThreadContext, fourth: u64) -> i64 {
+    if nr == 13 {
+        if fourth != 8 { return -22; }
+        let Some(offset) = identity::action_offset(arg, second != 0) else { return -22 };
+        unsafe extern "C" { fn exchange_record(input: u64, output: u64, offset: usize) -> u64; }
+        // SAFETY: the assembly follows SysV and passes integer operands to the
+        // monitor, which checks both user buffers and the private record offset.
+        return if unsafe { exchange_record(second, third, offset) } == 0 { 0 } else { -14 };
+    }
     if nr == 14 {
         return identity::signal_mask(arg, second, third, fourth, thread, |input, output, old| {
             unsafe extern "C" { fn exchange_word(input: u64, output: u64, old: u64, result: &mut u64) -> u64; }

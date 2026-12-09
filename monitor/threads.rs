@@ -142,28 +142,6 @@ impl Threads {
         let g = &regs.gpr;
         let (a, b, c, d, e, f) = (g[5], g[4], g[3], g[9], g[7], g[8]);
         Some(match g[0] {
-            13 if d == 8 => {
-                use super::identity::{action_offset, SignalAction};
-                let Some(offset) = action_offset(a, b != 0) else { return Some(EINVAL) };
-                let address = super::memory::SIGNAL_ACTIONS + offset;
-                let mut action = SignalAction::default();
-                if (b != 0 && !ram.user_range(b as usize, action.len(), false))
-                    || (c != 0 && !ram.user_range(c as usize, action.len(), true))
-                {
-                    return Some(EFAULT);
-                }
-                // The process lock serializes disposition changes across its vCPUs.
-                // Snapshot both inputs before writing when act and oldact overlap.
-                let mut old = SignalAction::default();
-                if c != 0 { ram.read(address, &mut old).then_some(())?; }
-                if b != 0 {
-                    ram.read(b as usize, &mut action).then_some(())?;
-                    ram.write(address, &action).then_some(())?;
-                }
-                if c != 0 { ram.write(c as usize, &old).then_some(())?; }
-                0
-            }
-            13 => EINVAL,
             56 => {
                 // Linux pthread clone shares address space and descriptors; TLS and both
                 // TID pointers must be in this task's own writable pages.

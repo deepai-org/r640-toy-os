@@ -82,3 +82,11 @@ exchange_word:
     mov %rdx, (%r8)
     pop %rbx
     ret
+
+.global exchange_record
+exchange_record:
+    push %rbx
+    mov ${exchange_record}, %eax
+    cpuid
+    pop %rbx
+    ret
