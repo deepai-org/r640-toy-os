@@ -267,9 +267,9 @@ static REMAINING: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
 static QUANTA: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
-struct Manager { created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::MAILBOX_BASE as usize + channel::THREAD_SLOTS }> }
+struct Manager { arguments: [u32; ROLES.len()], created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::MAILBOX_BASE as usize + channel::THREAD_SLOTS }> }
 static MANAGER: super::lock::Lock<Manager> =
-    super::lock::Lock::new(Manager { created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
+    super::lock::Lock::new(Manager { arguments: [0; ROLES.len()], created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
 impl Manager {
     fn configure(&mut self, hw: &vmx::Hardware, capacities: [usize; 5]) -> Option<Allocation<5>> {
@@ -315,6 +315,7 @@ impl Manager {
                 for (placement, mask) in PLACEMENT.iter().zip(allocation.masks) {
                     placement.store(mask, core::sync::atomic::Ordering::Release);
                 }
+                self.arguments = allocation.arguments;
                 return Some(allocation);
             }
             let value = self.cpu.regs.gpr[2] as u32;
@@ -389,17 +390,17 @@ impl Manager {
                 // The grant bounds the slot within its VM. Retired VMCS backing stays reserved.
                 let primary = slot == 0;
                 let eligible = if primary {
-                    matches!(ROLES[vm], Role::App | Role::Web) && affinity(id) != 0 && QUANTA[vm].load(Relaxed) != 0
+                    (matches!(ROLES[vm], Role::App | Role::Web) || ROLES[vm].linux_abi()) && affinity(id) != 0 && QUANTA[vm].load(Relaxed) != 0
                 } else { self.created[QUEUE_BASES[vm]] };
                 if !eligible || *self.created.get(id)? {
                     u32::MAX
                 } else {
                     let _closed = TRANSLATIONS[vm].stop(crate::smp::kick);
-                    let pointer = EPTS[vm].wait(|ept| {
-                        if primary { ept.init(&RAM[vm], ROLES[vm], IMAGES[vm])?; }
-                        Some(ept.pointer())
-                    })?;
-                    if primary { check_tables(vm); }
+                    let pointer = if primary {
+                        let (_, pointer) = initialize_image(vm, self.arguments[vm])?;
+                        if vm == LINUX_ID { THREADS.wait(|threads| threads.limit_before_start(1))?; }
+                        pointer
+                    } else { EPTS[vm].wait(|ept| ept.pointer()) };
                     init_vcpu(hw, vm, id, pointer, QUANTA[vm].load(Relaxed), true)?;
                     self.cpu.select()?; // VMCS initialization selected the new vCPU.
                     ADMISSION[id].provision(false, primary)?;
@@ -440,6 +441,24 @@ impl Manager {
     }
 
 }
+fn initialize_image(i: usize, argument: u32) -> Option<(usize, u64)> {
+    let role = ROLES[i];
+    let initialize = |ept: &mut Ept| Some((ept.init(&RAM[i], role, IMAGES[i])?, ept.pointer()));
+    let (size, pointer) = EPTS[i].wait(initialize)?;
+    check_tables(i);
+    if role.linux_abi() {
+        RAM[i].write(memory::BOOT_INFO + core::mem::offset_of!(memory::boot::Boot, variant),
+            &u64::from(argument).to_le_bytes()).then_some(())?;
+        for word in 0..2 {
+            RAM[i].write(
+                memory::BOOT_INFO + core::mem::offset_of!(memory::boot::Boot, entropy) + 8 * word,
+                &crate::cpu::random_word()?.to_ne_bytes(),
+            ).then_some(())?;
+        }
+    }
+    Some((size, pointer))
+}
+
 fn init_vcpu(hw: &vmx::Hardware, i: usize, id: usize, pointer: u64, quantum: u32, runtime: bool) -> Option<()> {
     let role = ROLES[i];
     CPUS[id].with(|cpu| {
@@ -499,19 +518,7 @@ impl Monitor {
         let mut dma_size = 0;
         for (i, role) in ROLES.into_iter().enumerate() {
             if allocation.counts[i] == 0 { continue; }
-            let initialize = |ept: &mut Ept| Some((ept.init(&RAM[i], role, IMAGES[i])?, ept.pointer()));
-            let (size, pointer) = EPTS[i].wait(initialize)?;
-            check_tables(i);
-            if role.linux_abi() {
-                RAM[i].write(memory::BOOT_INFO + core::mem::offset_of!(memory::boot::Boot, variant),
-                    &u64::from(allocation.arguments[i]).to_le_bytes()).then_some(())?;
-                for word in 0..2 {
-                    RAM[i].write(
-                        memory::BOOT_INFO + core::mem::offset_of!(memory::boot::Boot, entropy) + 8 * word,
-                        &crate::cpu::random_word()?.to_ne_bytes(),
-                    );
-                }
-            }
+            let (size, pointer) = initialize_image(i, allocation.arguments[i])?;
             if role == Role::Nic {
                 dma_size = size;
             }

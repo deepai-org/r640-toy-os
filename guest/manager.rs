@@ -34,12 +34,11 @@ pub fn run() -> ! {
         // thread per VM. Other workloads use the configured scheduling policy.
         let count = if slot == 4 && sql_test { 1 } else { capacity.min(policy::VCPUS[slot]) };
         counts[slot] = count;
-        let initial = if slot == 0 && !sql_test { 0 } else if slot == 4 { 1 } else { count };
+        let initial = if slot == 4 || (slot == 0 && !sql_test) { 0 } else { count };
         for (op, value) in [(abi::SET_AFFINITY, mask), (abi::SET_QUANTUM, quantum), (abi::SET_COUNT, initial)] {
             assert_eq!(__cpuid_count(op + slot as u32, value).eax, 0);
         }
     }
-    assert_eq!(__cpuid_count(abi::SUSPEND + 4, 0).eax, 0);
     let variants: &[(u32, u64)] = if sql_test {
         &[(0, boot::SQL_RECOVERY), (3, boot::SQL_WRITER)]
     } else if option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") {
@@ -73,17 +72,6 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE, operand).eax, 0);
     }
     assert_eq!(__cpuid_count(abi::SEAL_ALLOCATION, 0).eax, 0);
-    grant_reply(0, 4, 0);
-    #[cfg(linux_diagnostic)]
-    {
-        // Slot zero is suspended until these boot-time bindings are complete.
-        let unbind = abi::UNBIND_REPLY + abi::MAILBOX_BASE;
-        assert_eq!(__cpuid_count(unbind, 0).eax, u32::MAX);
-        let grant = abi::REPLY_BASE << 8 | crate::link::channel::SOCKET_BELL_BASE;
-        assert_eq!(__cpuid_count(abi::REVOKE + abi::NAMESPACE_BASE + 1, grant).eax, 0);
-        assert_eq!(__cpuid_count(unbind, 0).eax, 0);
-        grant_reply(0, 4, 0);
-    }
     if sql_test { grant_reply(2, 0, 0); }
     if sql_test || option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") {
         grant_reply(crate::link::channel::THREAD_SLOTS as u32 - 1, 3, 0);
@@ -96,6 +84,19 @@ pub fn run() -> ! {
         #[cfg(linux_diagnostic)]
         assert_eq!(__cpuid_count(create_app, 0).eax, u32::MAX);
         assert_eq!(__cpuid_count(abi::RESUME, 0).eax, 0);
+    }
+    assert_eq!(__cpuid_count(abi::REMAINING_COUNT + 4, 0).eax, 0);
+    assert_eq!(__cpuid_count(abi::CREATE_VM + abi::NAMESPACE_BASE + 4, 4).eax, 0);
+    grant_reply(0, 4, 0);
+    #[cfg(linux_diagnostic)]
+    {
+        // Slot zero is suspended until these initial bindings are complete.
+        let unbind = abi::UNBIND_REPLY + abi::MAILBOX_BASE;
+        assert_eq!(__cpuid_count(unbind, 0).eax, u32::MAX);
+        let grant = abi::REPLY_BASE << 8 | crate::link::channel::SOCKET_BELL_BASE;
+        assert_eq!(__cpuid_count(abi::REVOKE + abi::NAMESPACE_BASE + 1, grant).eax, 0);
+        assert_eq!(__cpuid_count(unbind, 0).eax, 0);
+        grant_reply(0, 4, 0);
     }
     for slot in (1..counts[4]).rev() {
         assert_eq!(__cpuid_count(abi::CREATE_VCPU + 4, slot).eax, 0);
