@@ -341,7 +341,14 @@ impl Manager {
     }
     fn transfer(&self, op: u32, operand: u32) -> Option<u32> {
         let t = super::capability::Transfer::resolve(&self.authority, u64::from(op & 255), operand)?;
-        CAPS.get(t.vm)?.wait(|space| t.apply(space, op & !255 == super::manager_abi::REVOKE))?;
+        let caps = CAPS.get(t.vm)?;
+        if op & !255 == super::manager_abi::REVOKE {
+            let _closed = t.is_page().then(|| TRANSLATIONS[t.vm].stop(crate::smp::kick));
+            caps.wait(|space| t.revoke(space, |index|
+                EPTS[t.vm].wait(|ept| ept.set_grant(&RAM[t.vm], index, None))))?;
+        } else {
+            caps.wait(|space| t.grant(space))?;
+        }
         Some(0)
     }
     // The manager stays on the boot core. Its VMCS remains active on that

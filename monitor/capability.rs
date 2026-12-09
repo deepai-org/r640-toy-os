@@ -56,8 +56,18 @@ impl Transfer {
         }
         Some(Self { vm, slot: (operand & 255) as usize, right })
     }
-    pub fn apply<const N: usize>(&self, dest: &mut Space<N>, revoke: bool) -> Option<()> {
-        if revoke { dest.remove(self.slot, self.right) } else { dest.install(self.slot, self.right) }
+    pub fn is_page(&self) -> bool { matches!(self.right, Right::Page { .. }) }
+    pub fn grant<const N: usize>(&self, dest: &mut Space<N>) -> Option<()> {
+        dest.install(self.slot, self.right)
+    }
+    pub fn revoke<const N: usize>(&self, dest: &mut Space<N>, unmap: impl FnOnce(usize) -> Option<()>) -> Option<()> {
+        let mut next = *dest;
+        next.remove(self.slot, self.right)?;
+        if let Right::Page { index, .. } = self.right {
+            if !next.0.contains(&Some(self.right)) { unmap(index)?; }
+        }
+        *dest = next;
+        Some(())
     }
 }
 
@@ -71,10 +81,10 @@ mod tests {
         issuer.install(0, Right::Namespace(1)).unwrap();
         issuer.install(1, Right::Reply { mailbox: 3, vcpu: 5 }).unwrap();
         let transfer = Transfer::resolve(&issuer, 0, 0x102).unwrap();
-        transfer.apply(&mut receiver, false).unwrap();
+        transfer.grant(&mut receiver).unwrap();
         assert_eq!(receiver.get(2), Some(Right::Reply { mailbox: 3, vcpu: 5 }));
         assert!(Transfer::resolve(&issuer, 0, 0x202).is_none());
-        transfer.apply(&mut receiver, true).unwrap();
+        transfer.revoke(&mut receiver, |_| unreachable!()).unwrap();
         assert_eq!(receiver.get(2), None);
     }
     #[test]
@@ -90,11 +100,11 @@ mod tests {
         assert!(Transfer::resolve(&root, 1, 0x101).is_none());
         assert!(Transfer::resolve(&root, 0, 0x201).is_none());
         assert!(Transfer::resolve(&root, 0, 0x1000101).is_none());
-        assert_eq!(grant.apply(&mut dest, false), Some(()));
-        assert_eq!(grant.apply(&mut dest, false), None);
-        assert_eq!(Transfer::resolve(&root, 0, 0x301).unwrap().apply(&mut dest, true), None);
+        assert_eq!(grant.grant(&mut dest), Some(()));
+        assert_eq!(grant.grant(&mut dest), None);
+        assert_eq!(Transfer::resolve(&root, 0, 0x301).unwrap().revoke(&mut dest, |_| unreachable!()), None);
         assert_eq!(dest.get(1), Some(Right::Signal(3)));
-        assert_eq!(grant.apply(&mut dest, true), Some(()));
+        assert_eq!(grant.revoke(&mut dest, |_| unreachable!()), Some(()));
         assert_eq!(dest.get(1), None);
     }
     #[test]

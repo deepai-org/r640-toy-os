@@ -26,6 +26,34 @@ mod vtd;
 use memory::{Ept, Ram, DMA, ENTRY, PAGE, STACK_TOP};
 
 #[test]
+fn last_page_handle_revokes_the_live_ept_leaf() {
+    use capability::{Right, Space, Transfer};
+    use manager_abi::PAGE_WINDOW;
+    static RAM: Ram = Ram::new();
+    let mut ept = Ept::new();
+    let role = channel::Role::Manager;
+    ept.init(&RAM, role, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf"))).unwrap();
+    let mut issuer = Space::<2>::new();
+    issuer.install(0, Right::Namespace(1)).unwrap();
+    issuer.install(1, Right::Page { vm: 1, index: 0 }).unwrap();
+    let mut dest = Space::<2>::new();
+    let first = Transfer::resolve(&issuer, 0, 0x100).unwrap();
+    let second = Transfer::resolve(&issuer, 0, 0x101).unwrap();
+    first.grant(&mut dest).unwrap();
+    second.grant(&mut dest).unwrap();
+    ept.set_grant(&RAM, 0, Some(true)).unwrap();
+    first.revoke(&mut dest, |_| unreachable!()).unwrap();
+    assert_eq!(ept.permissions(PAGE_WINDOW), 3);
+    assert_eq!(second.revoke(&mut dest, |_| None), None);
+    assert_eq!(dest.get(1), issuer.get(1));
+    second.revoke(&mut dest, |index| ept.set_grant(&RAM, index, None)).unwrap();
+    assert_eq!(dest.get(1), None);
+    assert_eq!(ept.permissions(PAGE_WINDOW), 0);
+    assert_eq!(RAM.ept_generation(), 2);
+    ept.check_isolation(&RAM, role);
+}
+
+#[test]
 fn reserved_page_permissions_follow_the_grant_and_retain_private_contents() {
     use manager_abi::{PAGE_SLOTS, PAGE_WINDOW};
     static RAM: Ram = Ram::new();
