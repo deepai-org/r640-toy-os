@@ -65,6 +65,13 @@ const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti"
 const LISTENER: u64 = 3;
 const CLIENT: u64 = 4;
 const DIAL_SLOT: usize = 2; // The first two slots accept inbound connections.
+// Linux integer socket options supported by this service.
+const SOL_SOCKET: u64 = 1;
+const IPPROTO_TCP: u64 = 6;
+const SO_REUSEADDR: u64 = 2;
+const SO_TYPE: u64 = 3;
+const SO_ERROR: u64 = 4;
+const TCP_NODELAY: u64 = 1;
 const DIAL_FD: u64 = CLIENT + DIAL_SLOT as u64;
 const SHELL_FD: u64 = 7;
 const CONSOLE_ALIAS_BASE: u64 = SHELL_FD + 1;
@@ -363,20 +370,23 @@ impl Sockets {
                 3 => (2 | SOCK_NONBLOCK) as i64,
                 _ => -22,
             },
-            GETSOCKOPT if b == 1 && c == 3 => {
-                // SO_TYPE is SOCK_STREAM for all supported sockets, including a new listener.
-                if (fd == LISTENER && self.listener != Listener::Closed)
+            GETSOCKOPT => {
+                let socket = (fd == LISTENER && self.listener != Listener::Closed)
                     || (fd == SHELL_FD && self.shell_fd)
-                    || self.streams.get(fd.wrapping_sub(CLIENT) as usize).is_some_and(|s| s.client.is_some()) {
-                    self.reply[8..12].copy_from_slice(&1i32.to_ne_bytes());
-                    copied = 4;
-                    0
-                } else { -9 }
-            }
-            GETSOCKOPT if self.shell_fd && fd == SHELL_FD => {
-                self.reply[8..12].fill(0);
-                copied = 4;
-                0
+                    || self.streams.get(index).is_some_and(|stream| stream.client.is_some());
+                match (b, c) {
+                    (SOL_SOCKET, SO_TYPE | SO_ERROR) if !socket => -9,
+                    (SOL_SOCKET, SO_TYPE | SO_ERROR) if body.is_empty() => {
+                        let value: i32 = if c == SO_TYPE { 1 } // SOCK_STREAM
+                            else if outbound && self.streams[DIAL_SLOT].tcp.reusable() { 111 }
+                            else { 0 }; // SO_ERROR
+                        self.reply[8..12].copy_from_slice(&value.to_le_bytes());
+                        copied = 4;
+                        0
+                    }
+                    (SOL_SOCKET, SO_TYPE | SO_ERROR) => -22,
+                    _ => -92,
+                }
             }
             SELECT => {
                 let mut ready = [0u64; 2];
@@ -487,30 +497,21 @@ impl Sockets {
                 else { return self.wait_or_again(false); }
             }
             CONNECT => -22,
-            GETSOCKOPT if outbound => {
-                let error: i32 = if self.streams[DIAL_SLOT].tcp.reusable() {
-                    111
-                } else {
-                    0
-                };
-                self.reply[8..12].copy_from_slice(&error.to_ne_bytes());
-                copied = 4;
-                0
-            }
             SETSOCKOPT
                 if fd == LISTENER
                     && self.listener != Listener::Closed
-                    && b == 1
-                    && c == 2
+                    && b == SOL_SOCKET
+                    && c == SO_REUSEADDR
                     && body.len() == 4 =>
             {
                 0
             } // SO_REUSEADDR on the sole listener
             // Each successful stream write emits a segment immediately.
-            SETSOCKOPT if b == 6 && c == 1 && body.len() == 4
+            SETSOCKOPT if b == IPPROTO_TCP && c == TCP_NODELAY && body.len() == 4
                 && (fd == LISTENER && self.listener != Listener::Closed ||
                     self.streams.get(index).is_some_and(|s| s.client.is_some())) => 0,
-            SETSOCKOPT => -9,
+            SETSOCKOPT if matches!((b, c), (SOL_SOCKET, SO_REUSEADDR) | (IPPROTO_TCP, TCP_NODELAY)) => -9,
+            SETSOCKOPT => -92,
             GETDENTS64 => {
                 match self
                     .files

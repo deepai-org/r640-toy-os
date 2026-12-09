@@ -614,7 +614,7 @@ impl Process {
                     None
                 }
             }
-            GETSOCKOPT if b == 1 && matches!(c, 3 | 4) => {
+            GETSOCKOPT => {
                 let (ptr, len) = (gpr[9] as usize, gpr[7] as usize);
                 let mut n = [0; 4];
                 if !ram.user_range(len, 4, true)
@@ -630,7 +630,7 @@ impl Process {
                     None
                 }
             }
-            SETSOCKOPT if matches!((b, c), (1, 2) | (6, 1)) && gpr[7] == 4 => {
+            SETSOCKOPT if gpr[7] == 4 => {
                 let ptr = gpr[9] as usize;
                 if !ram.user_range(ptr, 4, false) {
                     Some(14)
@@ -1081,7 +1081,7 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 6 | 22 | 46 | 47 | 51 | 52 | 63 | 80 | 83 | 87 | 89 | 228 | 257 | 262 | 293 => {
+                        2 | 4 | 5 | 6 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 83 | 87 | 89 | 228 | 257 | 262 | 293 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
                         16 => assert!(alive && regs[0] as i64 == -25),

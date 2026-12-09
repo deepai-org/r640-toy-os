@@ -103,6 +103,12 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
         return;
     }
     assert_eq!(fd, 3);
+    for (option, value) in [(3, 1i32), (4, 0i32)] {
+        assert_eq!(request(service, 0, [abi::GETSOCKOPT, fd, 1, option], &[]),
+            (0, value.to_le_bytes().to_vec()));
+    }
+    assert_eq!(request(service, 0, [abi::GETSOCKOPT, fd, 6, 3], &[]).0, -92);
+    assert_eq!(request(service, 0, [abi::SETSOCKOPT, fd, 1, 99], &[0; 4]).0, -92);
     assert_eq!(request(service, 0, [abi::BIND, fd, 0, 16], &address).0, 0);
     assert_eq!(request(service, 0, [abi::LISTEN, fd, 1, 0], &[]).0, 0);
     let mut frame = [0; 57];
