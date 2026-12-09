@@ -94,3 +94,11 @@ exchange_record:
     cpuid
     pop %rbx
     ret
+
+.global write_pair
+write_pair:
+    push %rbx
+    mov ${write_pair}, %eax
+    cpuid
+    pop %rbx
+    ret

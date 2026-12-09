@@ -10,7 +10,6 @@ use super::{
 
 const WRITEV: u64 = 20;
 const IOV_MAX: usize = 1024; // Linux UIO_MAXIOV. IPC still carries at most LIMIT bytes.
-const CLOCK_GETTIME: u64 = 228;
 
 // Every argument form of a listed call must preserve guest mappings and JIT
 // state. Copy validation and reply delivery both run under the Linux VM lock.
@@ -25,7 +24,6 @@ pub fn can_run_with_peers(nr: u64) -> bool {
             | EPOLL_CTL
             | EPOLL_PWAIT
             | EPOLL_CREATE1
-            | CLOCK_GETTIME
     )
 }
 
@@ -449,17 +447,6 @@ impl Process {
                 gpr[0] = ram.program_break(a as usize) as u64;
                 return Some(true);
             }
-            CLOCK_GETTIME => {
-                if let Some((sec, ns)) = crate::ticks::clock(a) {
-                    if !ram.user_range(b as usize, 16, true) { Some(14) }
-                    else {
-                        ram.write(b as usize, &sec.to_le_bytes());
-                        ram.write(b as usize + 8, &ns.to_le_bytes());
-                        gpr[0] = 0;
-                        return Some(true);
-                    }
-                } else { Some(22) }
-            }
             318 => {
                 let n = b.min(256) as usize;
                 if c & !3 != 0 {
@@ -880,7 +867,7 @@ mod tests {
 
     #[test]
     fn only_reviewed_syscalls_can_run_with_peers() {
-        let allowed = [0, 1, 7, 20, 44, 45, 228, 233, 281, 291];
+        let allowed = [0, 1, 7, 20, 44, 45, 233, 281, 291];
         for nr in (0..=1024).chain([1 << 30, 1 << 32, u64::MAX]) {
             assert_eq!(
                 can_run_with_peers(nr),
@@ -1100,7 +1087,7 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 6 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 83 | 87 | 89 | 228 | 257 | 262 | 293 => {
+                        2 | 4 | 5 | 6 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 83 | 87 | 89 | 257 | 262 | 293 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
                         16 => assert!(alive && regs[0] as i64 == -25),

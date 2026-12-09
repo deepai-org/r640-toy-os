@@ -650,10 +650,22 @@ fn step(
         let rip = usize::try_from(vmx::read(fields::GUEST_RIP)?).ok()?;
         (memory::SHIM_ENTRY..memory::SHIM_ENTRY + memory::PAGE).contains(&rip)
     };
-    if in_shim && reason == CPUID_EXIT && cpu.regs.gpr[0] == u64::from(super::identity::REALTIME_SECONDS) {
-        let seconds = crate::ticks::clock(0).map_or(u64::MAX, |(s, _)| s);
+    if in_shim && reason == CPUID_EXIT && cpu.regs.gpr[0] == u64::from(super::identity::CLOCK_SAMPLE) {
+        let (seconds, nanos) = match cpu.regs.gpr[2] {
+            source @ 0..=1 => crate::ticks::clock(source), _ => None,
+        }.unwrap_or((u64::MAX, 0));
+        cpu.regs.gpr[1] = nanos;
         cpu.regs.gpr[0] = u64::from(seconds as u32);
         cpu.regs.gpr[3] = seconds >> 32;
+        return vmx::advance();
+    }
+    if in_shim && reason == CPUID_EXIT && cpu.regs.gpr[0] == u64::from(super::identity::WRITE_PAIR) {
+        let dst = cpu.regs.gpr[5] as usize;
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&cpu.regs.gpr[4].to_le_bytes());
+        bytes[8..].copy_from_slice(&cpu.regs.gpr[3].to_le_bytes());
+        let copied = threads.wait(|_| ram.user_range(dst, bytes.len(), true) && ram.write(dst, &bytes));
+        cpu.regs.gpr[0] = u64::from(!copied);
         return vmx::advance();
     }
     if in_shim && reason == CPUID_EXIT && cpu.regs.gpr[0] == u64::from(super::identity::EXCHANGE_RECORD) {

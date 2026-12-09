@@ -23,9 +23,32 @@ pub fn action_offset(signal: u64, installing: bool) -> Option<usize> {
 
 // Shim-only hypercall: copy in one optional user word, then copy out another.
 pub const EXCHANGE_RECORD: u32 = 0x4000_a200;
-// EDX:EAX returns UTC seconds, or u64::MAX when firmware supplied no epoch.
-pub const REALTIME_SECONDS: u32 = 0x4000_a300;
+pub const WRITE_PAIR: u32 = 0x4000_a400;
+// ECX selects realtime (0) or elapsed (1). EDX:EAX returns seconds and EBX
+// nanoseconds from the same sample. All-ones seconds indicates no sample.
+pub const CLOCK_SAMPLE: u32 = 0x4000_a300;
+pub const CLOCK_GETTIME: u64 = 228;
 pub const TIME: u64 = 201;
+pub fn clock_gettime(id: u64, dst: u64, sample: impl FnOnce(u32) -> (u64, u32),
+    write: impl FnOnce(u64, u64, u64) -> bool) -> i64 {
+    let source = match id { 0 => 0, 1 | 6 => 1, _ => return -22 };
+    let (seconds, nanos) = sample(source);
+    if seconds == u64::MAX { return -22; }
+    if write(dst, seconds, u64::from(nanos)) { 0 } else { -14 }
+}
+
+#[test]
+fn clock_ids_select_a_single_sample_and_propagate_copy_failures() {
+    assert!(handles(CLOCK_GETTIME));
+    for (id, source) in [(0, 0), (1, 1), (6, 1)] {
+        assert_eq!(clock_gettime(id, 42, |s| { assert_eq!(s, source); (9, 17) },
+            |dst, s, ns| (dst, s, ns) == (42, 9, 17)), 0);
+    }
+    assert_eq!(clock_gettime(1 << 32, 0, |_| panic!(), |_, _, _| panic!()), -22);
+    assert_eq!(clock_gettime(0, 0, |_| (u64::MAX, 0), |_, _, _| panic!()), -22);
+    assert_eq!(clock_gettime(1, 0, |_| (1, 0), |_, _, _| false), -14);
+}
+
 pub fn time(dst: u64, seconds: u64, write: impl FnOnce(u64, u64) -> bool) -> i64 {
     if seconds == u64::MAX { return -22; }
     if dst != 0 && !write(dst, seconds) { return -14; }
@@ -58,7 +81,7 @@ pub fn signal_mask(how: u64, input: u64, output: u64, size: u64, thread: &mut Th
 }
 
 pub const USER_ID: u32 = 65534;
-pub fn handles(nr: u64) -> bool { matches!(nr, TIME | 13 | 14 | 39 | 102 | 104 | 107 | 108 | 117 | 119 | 186 | 218) }
+pub fn handles(nr: u64) -> bool { matches!(nr, CLOCK_GETTIME | TIME | 13 | 14 | 39 | 102 | 104 | 107 | 108 | 117 | 119 | 186 | 218) }
 
 pub fn dispatch(arg: u64, effective: u32, saved: u32, nr: u64, thread: &mut ThreadContext) -> i64 {
     match nr {

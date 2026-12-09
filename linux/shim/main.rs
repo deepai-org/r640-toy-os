@@ -2,7 +2,7 @@
 #![no_std]
 mod boot;
 mod identity;
-core::arch::global_asm!(include_str!("entry.S"), signal_actions = const identity::SIGNAL_ACTIONS, exchange_record = const identity::EXCHANGE_RECORD, exchange_word = const identity::EXCHANGE_WORD, process_root = const paging::PROCESS_ROOT, user_sp = const boot::INITIAL_SP, first_table = const paging::FIRST_USER_TABLE, shape = const core::mem::offset_of!(boot::Boot, paging), options(att_syntax));
+core::arch::global_asm!(include_str!("entry.S"), signal_actions = const identity::SIGNAL_ACTIONS, exchange_record = const identity::EXCHANGE_RECORD, write_pair = const identity::WRITE_PAIR, exchange_word = const identity::EXCHANGE_WORD, process_root = const paging::PROCESS_ROOT, user_sp = const boot::INITIAL_SP, first_table = const paging::FIRST_USER_TABLE, shape = const core::mem::offset_of!(boot::Boot, paging), options(att_syntax));
 
 mod paging;
 mod stack;
@@ -41,9 +41,16 @@ pub extern "C" fn identity_syscall(arg: u64, second: u64, third: u64, nr: u64, t
         return identity::signal_mask(arg, second, third, fourth, thread, exchange_user_word);
     }
     if nr == identity::TIME {
-        let tick = core::arch::x86_64::__cpuid_count(identity::REALTIME_SECONDS, 0);
-        let seconds = u64::from(tick.edx) << 32 | u64::from(tick.eax);
+        let (seconds, _) = clock_sample(0);
         return identity::time(arg, seconds, |dst, value| exchange_user_word(0, dst, value).is_some());
+    }
+    if nr == identity::CLOCK_GETTIME {
+        return identity::clock_gettime(arg, second, clock_sample, |dst, first, second| {
+            unsafe extern "C" { fn write_pair(dst: u64, first: u64, second: u64) -> u64; }
+            // SAFETY: the assembly accepts integer operands under SysV. The monitor
+            // checks the entire destination in this VM before writing either word.
+            unsafe { write_pair(dst, first, second) == 0 }
+        });
     }
     identity::dispatch(arg, second as u32, third as u32, nr, thread)
 }
@@ -54,4 +61,9 @@ fn exchange_user_word(input: u64, output: u64, old: u64) -> Option<u64> {
     // SAFETY: the assembly follows SysV, writing one word to result. Only the
     // monitor interprets input/output as addresses, after checking guest access.
     (unsafe { exchange_word(input, output, old, &mut result) } == 0).then_some(result)
+}
+
+fn clock_sample(source: u32) -> (u64, u32) {
+    let tick = core::arch::x86_64::__cpuid_count(identity::CLOCK_SAMPLE, source);
+    (u64::from(tick.edx) << 32 | u64::from(tick.eax), tick.ebx)
 }
