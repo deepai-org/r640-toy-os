@@ -47,6 +47,9 @@ pub fn run() -> ! {
             assert_eq!(__cpuid_count(op + slot as u32, value).eax, 0);
         }
     }
+    #[cfg(linux_diagnostic)]
+    assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE, abi::DEVICE_SLOT as u32).eax, u32::MAX);
+    assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE + 2, abi::DEVICE_SLOT as u32).eax, 0);
     let variants: &[(u32, u64)] = if sql_test {
         &[(0, boot::SQL_RECOVERY), (3, boot::SQL_WRITER)]
     } else if option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") {

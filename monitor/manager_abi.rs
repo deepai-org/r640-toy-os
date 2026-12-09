@@ -33,3 +33,5 @@ pub const BIND_REPLY: u32 = 0x4000_8500;
 pub const MAILBOX_BASE: u32 = 45;
 pub const UNBIND_REPLY: u32 = 0x4000_8600;
 pub const CREATE_VM: u32 = 0x4000_8700;
+pub const ASSIGN_DEVICE: u32 = 0x4000_8800;
+pub const DEVICE_SLOT: usize = 49;

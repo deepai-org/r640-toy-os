@@ -126,15 +126,6 @@ const CAP_SLOTS: usize = channel::SOCKET_BELL_BASE as usize + channel::THREAD_SL
 static CAPS: [super::lock::Lock<Space<CAP_SLOTS>>; 5] =
     [const { super::lock::Lock::new(Space::new()) }; 5];
 
-// The monitor binds the physical device right during hardware setup.
-fn install_boot_caps() -> Option<()> {
-    for (id, role) in ROLES.iter().enumerate() {
-        if *role == Role::Nic {
-            CAPS[id].wait(|space| space.install(0, Right::Device))?;
-        }
-    }
-    Some(())
-}
 // A queue bank is a VM namespace. The current images retain their original
 // external vCPU numbers for the guest ABI and hardware diagnostics.
 const QUEUE_SLOTS: [usize; 6] = [1, 1, 1, 1, (1 << channel::THREAD_SLOTS) - 1, 1];
@@ -267,7 +258,7 @@ static REMAINING: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
 static QUANTA: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
-struct Manager { arguments: [u32; ROLES.len()], created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::MAILBOX_BASE as usize + channel::THREAD_SLOTS }> }
+struct Manager { arguments: [u32; ROLES.len()], created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::DEVICE_SLOT + 1 }> }
 static MANAGER: super::lock::Lock<Manager> =
     super::lock::Lock::new(Manager { arguments: [0; ROLES.len()], created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
@@ -276,7 +267,10 @@ impl Manager {
         use super::manager_abi::*;
         self.authority.install(WAIT_SLOT as usize, Right::Wait)?;
         for (vm, vcpus) in capacities.into_iter().enumerate() {
-            let cores = if CAPS[vm].wait(|s| s.get(0)) == Some(Right::Device) { 1 }
+            let cores = if ROLES[vm] == Role::Nic {
+                self.authority.install(DEVICE_SLOT, Right::DeviceGrant { vm })?;
+                1
+            }
                 else { u32::MAX >> (32 - super::CORES) };
             for index in 0..PAGE_SLOTS {
                 self.authority.install(PAGE_BASE as usize + vm * PAGE_SLOTS + index, Right::Page { vm, index })?;
@@ -321,6 +315,13 @@ impl Manager {
             let value = self.cpu.regs.gpr[2] as u32;
             let result = if matches!(op & !255, GRANT | REVOKE) {
                 self.transfer(op, value)
+            } else if !sealed && op & !255 == ASSIGN_DEVICE {
+                let ns = u64::from(op & 255);
+                match self.authority.get(ns) {
+                    Some(Right::Namespace(vm)) => CAPS[vm].wait(|dest|
+                        super::capability::assign_device(&mut self.authority, ns, value as usize, vm, dest)).map(|()| 0),
+                    _ => None,
+                }
             } else if !sealed && op == SEAL_ALLOCATION && allocation.ready() {
                 let mut created = [false; VCPUS];
                 for (vm, count) in allocation.counts.iter().copied().enumerate() {
@@ -505,7 +506,6 @@ pub fn run() -> ! {
 }
 impl Monitor {
     fn start(&mut self) -> Option<()> {
-        install_boot_caps()?;
         platform::command(false);
         platform::isolate_port()?;
         let bar = platform::aperture()?;
@@ -521,6 +521,7 @@ impl Monitor {
             if allocation.counts[i] == 0 { continue; }
             let (size, pointer) = initialize_image(i, allocation.arguments[i])?;
             if role == Role::Nic {
+                if CAPS[i].wait(|s| s.get(0)) != Some(Right::Device) { return None; }
                 dma_size = size;
             }
             for id in i..i + allocation.counts[i] {

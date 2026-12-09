@@ -13,6 +13,7 @@ pub enum Right {
     Reply { mailbox: usize, vcpu: usize },
     Schedule { vm: usize, vcpus: usize, cores: u32 },
     Wait,
+    DeviceGrant { vm: usize },
     Device,
 }
 
@@ -47,6 +48,18 @@ impl<const N: usize> Space<N> {
     }
 }
 
+// Move the one-shot assignment authority into the DMA owner's driver handle.
+pub fn assign_device<const S: usize, const D: usize>(
+    issuer: &mut Space<S>, namespace: u64, source: usize, vm: usize, dest: &mut Space<D>,
+) -> Option<()> {
+    let grant = Right::DeviceGrant { vm };
+    if issuer.get(namespace) != Some(Right::Namespace(vm)) || issuer.get(source as u64) != Some(grant) {
+        return None;
+    }
+    dest.install(0, Right::Device)?;
+    issuer.remove(source, grant)
+}
+
 // A caller must hold both the destination namespace and the exact right.
 pub struct Transfer { pub vm: usize, slot: usize, right: Right }
 impl Transfer {
@@ -78,6 +91,22 @@ impl Transfer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn device_assignment_is_bound_to_the_dma_owner_and_consumed_on_success() {
+        let mut issuer = Space::<3>::new();
+        issuer.install(0, Right::Namespace(0)).unwrap();
+        issuer.install(1, Right::Namespace(1)).unwrap();
+        issuer.install(2, Right::DeviceGrant { vm: 1 }).unwrap();
+        let mut dest = Space::<1>::new();
+        assert!(assign_device(&mut issuer, 0, 2, 0, &mut dest).is_none());
+        assert!(assign_device(&mut issuer, 0, 2, 1, &mut dest).is_none());
+        dest.install(0, Right::Wait).unwrap();
+        assert!(assign_device(&mut issuer, 1, 2, 1, &mut dest).is_none());
+        dest.remove(0, Right::Wait).unwrap();
+        assign_device(&mut issuer, 1, 2, 1, &mut dest).unwrap();
+        assert_eq!(dest.get(0), Some(Right::Device));
+        assert_eq!(issuer.get(2), None);
+    }
     #[test]
     fn all_transitions_of_a_three_slot_two_frame_namespace_match_the_model() {
         // Every slot is empty or names one of two frames. Enumerating all 27
