@@ -9,6 +9,7 @@ use super::{
 pub enum RuntimeRequest {
     Wait,
     Count(usize),
+    Create { vm: usize, slot: usize },
     Activate { vm: usize, slot: usize, enabled: bool },
     Page { vm: usize, index: usize, writable: Option<bool> },
     Quantum { vm: usize, ticks: u32 },
@@ -25,6 +26,8 @@ impl RuntimeRequest {
             }});
         }
         match (op & !255, space.get(u64::from(op & 255))?) {
+            (CREATE_VCPU, Right::Schedule { vm, vcpus, .. }) if value > 0 && (value as usize) < vcpus =>
+                Some(Self::Create { vm, slot: value as usize }),
             (SUSPEND | RESUME, Right::Schedule { vm, vcpus, .. }) if (value as usize) < vcpus =>
                 Some(Self::Activate { vm, slot: value as usize, enabled: op & !255 == RESUME }),
             (WAIT, Right::Wait) => Some(Self::Wait),
@@ -60,6 +63,7 @@ impl Admission {
 
 pub struct Allocation<const N: usize> {
     pub counts: [usize; N],
+    pub held: [bool; N],
     pub masks: [u32; N],
     pub quanta: [u32; N],
 }
@@ -67,6 +71,7 @@ impl<const N: usize> Allocation<N> {
     pub fn new() -> Self {
         Self {
             counts: [0; N],
+            held: [false; N],
             masks: [0; N],
             quanta: [0; N],
         }
@@ -84,6 +89,7 @@ impl<const N: usize> Allocation<N> {
             return None;
         };
         match op & !255 {
+            SUSPEND if value == 0 => *self.held.get_mut(vm)? = true,
             CAPACITY => return vcpus.try_into().ok(),
             SET_COUNT if (1..=vcpus).contains(&(value as usize)) => {
                 *self.counts.get_mut(vm)? = value as usize
@@ -114,6 +120,17 @@ pub fn install_reply_sources<const S: usize, const M: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn runtime_creation_requires_a_secondary_slot_in_the_scheduling_grant() {
+        let mut caps = Space::<2>::new();
+        caps.install(1, Right::Schedule { vm: 4, vcpus: 3, cores: 1 }).unwrap();
+        assert_eq!(RuntimeRequest::decode(&caps, CREATE_VCPU | 1, 2),
+            Some(RuntimeRequest::Create { vm: 4, slot: 2 }));
+        for (op, slot) in [(CREATE_VCPU, 1), (CREATE_VCPU | 1, 0),
+                           (CREATE_VCPU | 1, 3), (CREATE_VCPU | 1, u32::MAX)] {
+            assert_eq!(RuntimeRequest::decode(&caps, op, slot), None);
+        }
+    }
     #[test]
     fn suspension_cannot_activate_a_vacant_or_retired_slot() {
         let slot = Admission::new();

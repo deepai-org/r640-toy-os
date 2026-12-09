@@ -155,6 +155,7 @@ fn eligible_banks(mask: usize, manager_ready: bool) -> [usize; 6] {
 }
 
 fn run_core(
+    hw: &vmx::Hardware,
     core: usize,
     eligible: usize,
     mut run: impl FnMut(usize, &mut Option<Role>) -> Option<bool>,
@@ -194,7 +195,7 @@ fn run_core(
             cursor = banked + 1;
             let vm = banked / usize::BITS as usize;
             if vm == MANAGER_BANK {
-                if MANAGER.wait(|manager| manager.step(previous != Some(Role::Manager))).is_some() {
+                if MANAGER.wait(|manager| manager.step(hw, previous != Some(Role::Manager))).is_some() {
                     turn.yield_now();
                 }
                 previous = Some(Role::Manager);
@@ -239,7 +240,6 @@ static CPUS: [super::lock::Lock<vmx::Cpu>; VCPUS] =
 // Bit N permits execution on logical monitor core N. The NIC is served
 // by a core-local MMIO handle on the boot core.
 fn affinity(id: usize) -> usize {
-    if id >= ACTIVE_VCPUS.load(core::sync::atomic::Ordering::Acquire) { return 0; }
     PLACEMENT[id.min(LINUX_ID)].load(core::sync::atomic::Ordering::Acquire) as usize
 }
 fn serve_core(core: usize, hw: &vmx::Hardware, mut device: Option<&mut nic::Device>) -> Option<()> {
@@ -249,7 +249,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, mut device: Option<&mut nic::Devi
     let eligible = (0..VCPUS)
         .filter(|&id| affinity(id) & (1 << core) != 0)
         .fold(0, |mask, id| mask | (1 << id));
-    run_core(core, eligible, |id, previous| {
+    run_core(hw, core, eligible, |id, previous| {
         CPUS[id].with(|cpu| {
             // A queue claim grants execution time. The storage lock independently
             // protects the VMCS and its registers from concurrent mutable access.
@@ -257,8 +257,9 @@ fn serve_core(core: usize, hw: &vmx::Hardware, mut device: Option<&mut nic::Devi
                 return Some(false);
             }
             let migrates = affinity(id).count_ones() > 1;
-            if migrates {
+            if migrates || cpu.needs_attach {
                 cpu.attach(hw)?;
+                cpu.needs_attach = false;
             }
             cpu.set_quantum(QUANTA[id.min(LINUX_ID)].load(core::sync::atomic::Ordering::Acquire));
             let result = step(cpu, id, device.as_deref_mut(), previous, core, &mut ept_seen[id.min(LINUX_ID)]);
@@ -358,7 +359,7 @@ impl Manager {
     }
     // The manager stays on the boot core. Its VMCS remains active on that
     // core and run() selects it again after other vCPUs have used the CPU.
-    fn step(&mut self, changed: bool) -> Option<()> {
+    fn step(&mut self, hw: &vmx::Hardware, changed: bool) -> Option<()> {
         use super::manager_abi::*;
         match self.cpu.run(changed)? {
             (52, true) => return Some(()),
@@ -379,10 +380,33 @@ impl Manager {
             Some(RuntimeRequest::Wait) => { BELLS.wait(MANAGER_VCPU); 0 }
             Some(RuntimeRequest::Page { vm, index, writable }) =>
                 change_grant(vm, index, writable).map_or(u32::MAX, |()| 0),
+            Some(RuntimeRequest::Create { vm, slot }) => {
+                let id = vm.checked_add(slot)?;
+                // The packed bootstrap layout has spare slots only in its last VM.
+                if vm != LINUX_ID || id != ACTIVE_VCPUS.load(core::sync::atomic::Ordering::Acquire) {
+                    u32::MAX
+                } else {
+                    let _closed = TRANSLATIONS[vm].stop(crate::smp::kick);
+                    let pointer = EPTS[vm].wait(|ept| ept.pointer());
+                    init_vcpu(hw, vm, id, pointer, QUANTA[vm].load(Relaxed), true)?;
+                    self.cpu.select()?; // VMCS initialization selected the new vCPU.
+                    self.authority.install(REPLY_BASE as usize + slot, Right::Reply { mailbox: slot, vcpu: id })?;
+                    ADMISSION[id].provision()?;
+                    ADMISSION[id].activate(false)?;
+                    REMAINING[vm].fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+                    ACTIVE_VCPUS.store(id + 1, core::sync::atomic::Ordering::Release);
+                    if DIAGNOSTIC { RAM[1].write(channel::TEST_REPORT + channel::REPORT_VCPUS + vm, &[(slot + 1) as u8]); }
+                    0
+                }
+            }
             Some(RuntimeRequest::Activate { vm, slot, enabled }) => {
                 let _closed = TRANSLATIONS.get(vm)?.stop(crate::smp::kick);
                 let changed = ADMISSION.get(vm.checked_add(slot)?)?.activate(enabled);
-                if changed.is_some() { BELLS.tick(); 0 } else { u32::MAX }
+                if changed.is_none() { u32::MAX }
+                else if enabled && vm == LINUX_ID && THREADS.wait(|group| group.admit_slot(slot)).is_none() {
+                    ADMISSION[vm + slot].activate(false)?;
+                    u32::MAX
+                } else { BELLS.tick(); 0 }
             }
             Some(RuntimeRequest::Count(vm)) =>
                 REMAINING.get(vm)?.load(core::sync::atomic::Ordering::Acquire),
@@ -403,6 +427,34 @@ impl Manager {
         vmx::advance()
     }
 
+}
+fn init_vcpu(hw: &vmx::Hardware, i: usize, id: usize, pointer: u64, quantum: u32, runtime: bool) -> Option<()> {
+    let role = ROLES[i];
+    CPUS[id].with(|cpu| {
+        cpu.init(
+            hw,
+            pointer,
+            if role.linux_abi() && id != i { memory::shim_paging::PROCESS_ROOT as u64 } else { 0x1000 },
+            if role.linux_abi() && id == i {
+                let (rip, rsp) = RAM[i].start(role);
+                vmx::Entry::Supervisor {
+                    pc_sp: (memory::SHIM_ENTRY as u64, memory::SHIM_STACK_TOP as u64),
+                    args: [rip, rsp],
+                }
+            } else { vmx::Entry::User(RAM[i].start(role)) },
+            quantum,
+        )?;
+        cpu.generation = if id == LINUX_ID || role.linux_abi() && id < LINUX_ID {
+            1
+        } else {
+            0
+        };
+        cpu.needs_attach = runtime && affinity(id) != 1;
+        if affinity(id) != 1 {
+            cpu.detach()?;
+        }
+        Some(())
+    })?
 }
 struct Monitor {
     vmxon: Table,
@@ -454,31 +506,9 @@ impl Monitor {
                 dma_size = size;
             }
             for id in i..i + allocation.counts[i] {
-                CPUS[id].with(|cpu| {
-                    cpu.init(
-                        &hw,
-                        pointer,
-                        if role.linux_abi() && id != i { memory::shim_paging::PROCESS_ROOT as u64 } else { 0x1000 },
-                        if role.linux_abi() && id == i {
-                            let (rip, rsp) = RAM[i].start(role);
-                            vmx::Entry::Supervisor {
-                                pc_sp: (memory::SHIM_ENTRY as u64, memory::SHIM_STACK_TOP as u64),
-                                args: [rip, rsp],
-                            }
-                        } else { vmx::Entry::User(RAM[i].start(role)) },
-                        allocation.quanta[i],
-                    )?;
-                    cpu.generation = if id == LINUX_ID || role.linux_abi() && id < LINUX_ID {
-                        1
-                    } else {
-                        0
-                    };
-                    if affinity(id) != 1 {
-                        cpu.detach()?;
-                    }
-                    Some(())
-                })??;
+                init_vcpu(&hw, i, id, pointer, allocation.quanta[i], false)?;
                 ADMISSION[id].provision()?;
+                if id == i && allocation.held[i] { ADMISSION[id].activate(false)?; }
                 if DIAGNOSTIC { RAM[1].write(channel::TEST_REPORT + channel::REPORT_VCPUS + i, &[(id - i + 1) as u8]); }
             }
         }
@@ -906,7 +936,7 @@ pub fn ap(index: usize) -> ! {
     if let Some(hw) = vmx::Hardware::enable(&mut vmxon, &mut tss, gdt) {
         // Pinned APs load their VMCS once. Pooled vCPUs attach on each claim.
         for id in 0..VCPUS {
-            if affinity(id) == 1 << index
+            if id < ACTIVE_VCPUS.load(core::sync::atomic::Ordering::Acquire) && affinity(id) == 1 << index
                 && CPUS[id].with(|cpu| cpu.attach(&hw)).flatten().is_none()
             {
                 crate::cpu::halt(&(&vmxon, &tss));

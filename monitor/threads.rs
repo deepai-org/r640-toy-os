@@ -66,6 +66,12 @@ impl Threads {
         self.slot_limit = count;
         Some(())
     }
+    pub fn admit_slot(&mut self, slot: usize) -> Option<()> {
+        if slot < self.slot_limit { return Some(()); }
+        if slot != self.slot_limit || slot >= self.slots.len() { return None; }
+        self.slot_limit += 1;
+        Some(())
+    }
     pub fn live_mask(&self) -> usize {
         self.slots
             .iter()

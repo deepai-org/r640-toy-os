@@ -26,6 +26,17 @@ mod vtd;
 use memory::{Ept, Ram, DMA, ENTRY, PAGE, STACK_TOP};
 
 #[test]
+fn additional_thread_slots_become_available_in_provisioning_order() {
+    let mut threads = threads::Threads::new();
+    threads.limit_before_start(1).unwrap();
+    assert_eq!(threads.admit_slot(2), None);
+    assert_eq!(threads.admit_slot(1), Some(()));
+    assert_eq!(threads.admit_slot(1), Some(()));
+    assert_eq!(threads.admit_slot(2), Some(()));
+    assert_eq!(threads.admit_slot(channel::THREAD_SLOTS), None);
+}
+
+#[test]
 fn suspension_covers_a_core_that_observed_readiness_before_the_stop() {
     let slot = allocation::Admission::new();
     let gate = rendezvous::Rendezvous::new();

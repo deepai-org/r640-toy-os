@@ -17,10 +17,11 @@ pub fn run() -> ! {
         let capacity = __cpuid_count(abi::CAPACITY + slot as u32, 0).eax;
         let count = capacity.min(policy::VCPUS[slot]);
         counts[slot] = count;
-        for (op, value) in [(abi::SET_AFFINITY, mask), (abi::SET_QUANTUM, quantum), (abi::SET_COUNT, count)] {
+        for (op, value) in [(abi::SET_AFFINITY, mask), (abi::SET_QUANTUM, quantum), (abi::SET_COUNT, if slot == 4 { 1 } else { count })] {
             assert_eq!(__cpuid_count(op + slot as u32, value).eax, 0);
         }
     }
+    assert_eq!(__cpuid_count(abi::SUSPEND + 4, 0).eax, 0);
     let sql_test = cfg!(linux_diagnostic) && option_env!("LINUX_EXECUTABLE") == Some("sqlite3")
         && matches!(option_env!("LINUX_MODE"), Some("sqlite-file" | "sqlite-contention"));
     for vm in [0, 3] {
@@ -44,6 +45,14 @@ pub fn run() -> ! {
         replies &= replies - 1;
     }
     __cpuid_count(abi::READY, 0);
+    for slot in 1..counts[4] {
+        assert_eq!(__cpuid_count(abi::CREATE_VCPU + 4, slot).eax, 0);
+        let source = abi::REPLY_BASE + slot;
+        let destination = crate::link::channel::SOCKET_BELL_BASE + slot;
+        assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, source << 8 | destination).eax, 0);
+        assert_eq!(__cpuid_count(abi::RESUME + 4, slot).eax, 0);
+    }
+    assert_eq!(__cpuid_count(abi::RESUME + 4, 0).eax, 0);
     #[cfg(linux_diagnostic)]
     {
         // Exercise admission on a real provisioned vCPU before the manager parks.
