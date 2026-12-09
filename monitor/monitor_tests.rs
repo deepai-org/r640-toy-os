@@ -374,7 +374,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert_eq!(entry(sp + (expected.len() + 1) * 8), 0);
                 assert_eq!(entry(sp + (expected.len() + 2) * 8), 0);
             }
-            if let Some((_, loader)) = memory::workload::FILES.iter().find(|(p, _)| p.starts_with("/lib64/ld-")) {
+            if let Some((index, &(path, loader))) = memory::workload::FILES.iter().enumerate().find(|(_, (p, _))| p.starts_with("/lib64/ld-")) {
                 let ram = &RAM[i];
                 let (rip, sp) = ram.start(role);
                 let argc = entry(sp as usize);
@@ -392,7 +392,13 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert_eq!(ept.permissions(values[9] as usize), 5);
                 assert_eq!(values[4], 56);
                 let initial = ram.ept_generation();
-                let addr = ram.map_file(loader, PAGE, 0, PAGE, 5, false).unwrap();
+                let addr = ram.map_packaged_file(index, PAGE, 0, PAGE, 5, false).unwrap();
+                let mut line = [0; 256];
+                let expected = format!("{addr:08x}-{:08x} r-xp 00001000 00:02 {} {path}\n", addr + PAGE, index + 1);
+                let used = ram.read_file_mappings(0, &mut line);
+                assert_eq!(&line[..used], expected.as_bytes());
+                assert_eq!(ram.read_file_mappings(5, &mut line[..9]), 9);
+                assert_eq!(&line[..9], &expected.as_bytes()[5..14]);
                 assert_eq!(ram.ept_generation(), initial + 1);
                 ept.check_isolation(ram, role);
                 let mut first = [0; 8];
@@ -408,6 +414,8 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert!(ram.change_anonymous(addr, PAGE, Some(5)).is_err());
                 assert!(ram.discard(addr, PAGE).is_err());
                 ram.change_anonymous(addr, PAGE, Some(3)).unwrap();
+                let used = ram.read_file_mappings(0, &mut line);
+                assert_eq!(&line[..used], expected.replace("r-xp", "rw-p").as_bytes());
                 assert_eq!((ept.permissions(addr), ept.permissions(alias)), (3, 0));
                 assert!(ram.user_range(addr, 1, true) && ram.write(addr, &[0x42]));
                 assert_eq!(ram.ept_generation(), initial + 2);
@@ -417,10 +425,11 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert_eq!(entry(0x6000 + addr / PAGE * 8) & !4095, addr as u64);
                 assert_eq!(ept.permissions(alias), 0);
                 assert!(!ram.user_range(addr, 1, true));
-                assert_eq!(ram.map_file(loader, PAGE, addr, PAGE, 5, true), Ok(addr));
+                assert_eq!(ram.map_packaged_file(index, PAGE, addr, PAGE, 5, true), Ok(addr));
                 assert!(ram.read(addr, &mut first));
                 assert_eq!(first, loader[PAGE..PAGE + 8]);
                 ram.change_anonymous(addr, PAGE, None).unwrap();
+                assert_eq!(ram.read_file_mappings(0, &mut line), 0);
                 ept.check_isolation(ram, role);
                 assert_eq!(ept.permissions(alias), 0);
             }

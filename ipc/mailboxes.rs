@@ -157,6 +157,7 @@ impl Direction {
 // Package slots occupy fds 24..32. Each service-owned slot publishes the
 // one-based manifest index and 32-bit read cursor together, so recycling a
 // descriptor also resets its offset. The monitor checks the manifest on use.
+pub const PROC_MAPS_INDEX: usize = u32::MAX as usize - 1;
 pub const PACKAGE_FD: u64 = 24;
 pub struct PackageSlots([AtomicU64; 8]);
 impl PackageSlots {

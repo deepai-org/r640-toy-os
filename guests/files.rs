@@ -740,6 +740,8 @@ impl Files {
         Self::write_stat(out, 3, inode, 0o010600, 0)
     }
 
+    pub fn process_maps_stat(out: &mut [u8]) -> i64 { Self::write_stat(out, 5, 1, 0o100444, 0) }
+
     pub fn package_stat(index: u64, out: &mut [u8]) -> i64 {
         let Some(&(_, len)) = package::PACKAGE_META.get(index as usize) else { return -9; };
         Self::write_stat(out, 2, index + 1, 0o100444, len)

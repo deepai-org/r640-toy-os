@@ -800,7 +800,8 @@ impl Sockets {
                 self.call_len = 0;
                 return None;
             }
-            OPENAT => match crate::files::Files::package_open(fd, body, c) {
+            OPENAT => match process_maps_open(process, fd, body, c)
+                .or_else(|| crate::files::Files::package_open(fd, body, c)) {
                 Some(Ok(index)) => Link::socket_endpoint(process).own.packages.open(index).map_or(-24, |fd| {
                     let bit = 1u8 << (fd - crate::link::channel::PACKAGE_FD);
                     if c & 0x80000 != 0 {
@@ -816,8 +817,10 @@ impl Sockets {
             NEWFSTATAT => {
                 let out = &mut self.reply[8..8 + STAT_BYTES];
                 let ret = match Link::socket_endpoint(process).own.packages.lookup(fd) {
-                    Some((index, _)) if body.is_empty() && c == 0x1000 =>
-                        crate::files::Files::package_stat(index as u64, out),
+                    Some((index, _)) if body.is_empty() && c == 0x1000 => {
+                        if index == crate::link::channel::PROC_MAPS_INDEX { crate::files::Files::process_maps_stat(out) }
+                        else { crate::files::Files::package_stat(index as u64, out) }
+                    }
                     Some(_) => -22,
                     None if body.is_empty() && c == 0x1000 && fd >= crate::events::BASE =>
                         self.events.pipe_inode(fd).map_or(-9, |inode| crate::files::Files::pipe_stat(inode, out)),
@@ -1094,4 +1097,12 @@ fn fixed_descriptor_limit_is_identical_for_read_and_write() {
     assert_eq!(resource_limit(0, 7, 1, &bytes), Err(-1));
     assert_eq!(resource_limit(0, 7, 0, &bytes[..8]), Err(-22));
     assert_eq!(resource_limit(1, 7, 1, &[]), Err(-38));
+}
+
+fn process_maps_open(process: usize, dir: u64, path: &[u8], flags: u64) -> Option<Result<u64, i64>> {
+    use crate::link::channel::{PREFORK, PROC_MAPS_INDEX, THREAD_SLOTS};
+    if !PREFORK || dir as i32 != -100 { return None; }
+    let own = if process == THREAD_SLOTS - 1 { b"/proc/2/maps" } else { b"/proc/1/maps" };
+    if path != own && path != b"/proc/self/maps" { return None; }
+    Some(if flags & !(0x80000 | 0x8000) == 0 { Ok(PROC_MAPS_INDEX as u64) } else { Err(-13) })
 }

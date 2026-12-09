@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use super::memory::{workload::FILES, Ram};
 use super::kernel_requests::{PREAD, READ};
-use super::channel::PackageSlots;
+use super::channel::{PackageSlots, PROC_MAPS_INDEX};
 
 pub fn syscall(ram: &Ram, slots: &PackageSlots, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>> {
     if FILES.is_empty() || !matches!(nr, READ | PREAD | 9) {
@@ -11,11 +11,18 @@ pub fn syscall(ram: &Ram, slots: &PackageSlots, nr: u64, args: [u64; 6]) -> Opti
     let [a, b, c, d, e, f] = args;
     let fd = if nr == 9 { e } else { a };
     let (index, pos) = slots.lookup(fd)?;
-    let data = FILES.get(index)?.1;
+    let mut maps = [0u8; 1024];
+    let proc_maps = index == PROC_MAPS_INDEX;
+    let offset = if nr == READ { pos as usize } else { d as usize };
+    let data = if proc_maps {
+        if nr == 9 { return Some(Err(19)); }
+        let cap = maps.len().min(c as usize);
+        let n = ram.read_file_mappings(offset, &mut maps[..cap]);
+        &maps[..n]
+    } else { FILES.get(index)?.1 };
     Some(match nr {
         READ | PREAD => {
-            let offset = if nr == READ { pos as usize } else { d as usize };
-            let bytes = data.get(offset..).unwrap_or(&[]);
+            let bytes = if proc_maps { data } else { data.get(offset..).unwrap_or(&[]) };
             let n = bytes.len().min(c as usize);
             if !ram.user_range(b as usize, n, true) {
                 Err(14)
@@ -26,8 +33,8 @@ pub fn syscall(ram: &Ram, slots: &PackageSlots, nr: u64, args: [u64; 6]) -> Opti
                 Ok(n)
             }
         }
-        9 if d & !(0x10 | super::linux_syscalls::MAP_DENYWRITE) == 2 && matches!(c, 1 | 3 | 5) => ram.map_file(
-            data,
+        9 if d & !(0x10 | super::linux_syscalls::MAP_DENYWRITE) == 2 && matches!(c, 1 | 3 | 5) => ram.map_packaged_file(
+            index,
             f as usize,
             a as usize,
             b as usize,

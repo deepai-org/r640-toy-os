@@ -5,6 +5,7 @@ use super::{channel::Role, jit};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 mod page_entries;
+mod file_mappings;
 use page_entries::{AtomicLeaf, EptDirectory, EptLeaf, GuestPage, OwnedPage, Perms};
 
 pub mod workload { include!(env!("WORKLOAD_FILES")); }
@@ -150,6 +151,7 @@ pub struct LinuxPages(
     AtomicUsize,
     FileViews,
     [LeafTable; if NODE { 2 } else { 0 }],
+    file_mappings::FileMappings,
 );
 const _: () = assert!(core::mem::offset_of!(LinuxPages, 1) % PAGE == 0);
 impl LinuxPages {
@@ -163,6 +165,7 @@ impl LinuxPages {
             AtomicUsize::new(0),
             FileViews::new(),
             [const { LeafTable::empty() }; if NODE { 2 } else { 0 }],
+            file_mappings::FileMappings::new(),
         )
     }
 }
@@ -409,6 +412,7 @@ impl Ram {
             }
             child.word(0x6000 + index * 8, pte.encode(addr));
             child.1[index].store(flags, Relaxed);
+            child.high()?.5.set(index, self.high()?.5.get(index));
         }
         // Both private CR3s use the same guest-physical directory layout.
         for n in 0..shim_paging::DIRECTORY_PAGES {
@@ -640,6 +644,9 @@ impl Ram {
             }
         }
         for page in pages {
+            if zero || prot.is_none() {
+                if let Some(high) = self.high() { high.5.set(page / PAGE, 0); }
+            }
             self.anon_protection(page, prot.unwrap_or(0));
             if prot.is_none() {
                 self.1[page / PAGE].store(0, Relaxed);
