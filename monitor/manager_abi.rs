@@ -43,3 +43,4 @@ pub const SET_HEAP_PAGES: u32 = 0x4000_8900;
 
 pub const ASSIGN_MEMORY: u32 = 0x4000_8a00;
 pub const MEMORY_BASE: usize = DEVICE_SLOT + 1;
+pub const CANCEL_MEMORY: u32 = 0x4000_8b00;

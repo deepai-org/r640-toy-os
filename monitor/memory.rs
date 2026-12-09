@@ -348,7 +348,6 @@ impl Ram {
         }
     }
     pub fn set_heap_pages(&self, pages: u32) -> Option<()> {
-        self.high()?;
         let bytes = (pages as usize).checked_mul(PAGE)?;
         if self.4.load(Relaxed) != 0 || bytes > LINUX_END - HIGH_BASE { return None; }
         self.8.store(bytes, Relaxed);

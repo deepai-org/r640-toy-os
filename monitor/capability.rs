@@ -61,6 +61,26 @@ pub fn assign_device<const S: usize, const D: usize>(
     issuer.remove(source, grant)
 }
 
+// While a bank is reserved, its capability lives here and the physical pages
+// remain unbound. Taking the reservation at image creation makes it permanent.
+#[derive(Clone, Copy)]
+pub struct BankReservation { pub bank: usize, handle: usize }
+impl BankReservation {
+    pub fn reserve<const N: usize>(slot: &mut Option<Self>, issuer: &mut Space<N>, handle: usize) -> Option<()> {
+        if slot.is_some() { return None; }
+        let right @ Right::MemoryBank(bank) = issuer.get(handle as u64)? else { return None };
+        issuer.remove(handle, right)?;
+        *slot = Some(Self { bank, handle });
+        Some(())
+    }
+    pub fn cancel<const N: usize>(slot: &mut Option<Self>, issuer: &mut Space<N>, handle: usize) -> Option<()> {
+        let reservation = slot.as_ref()?;
+        if reservation.handle != handle { return None; }
+        issuer.install(handle, Right::MemoryBank(reservation.bank))?;
+        *slot = None;
+        Some(())
+    }
+}
 // A caller must hold both the destination namespace and the exact right.
 pub struct Transfer { pub vm: usize, slot: usize, right: Right }
 impl Transfer {

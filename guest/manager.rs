@@ -72,6 +72,14 @@ pub fn run() -> ! {
     // Assign each Linux instance a distinct bank before creating any vCPUs.
     // All banks start unowned. A successful transfer consumes the bank handle.
     let mut bank = abi::MEMORY_BASE as u32;
+    #[cfg(linux_diagnostic)]
+    {
+        let ns = abi::NAMESPACE_BASE + 4;
+        assert_eq!(__cpuid_count(abi::ASSIGN_MEMORY + ns, bank).eax, 0);
+        assert_eq!(__cpuid_count(abi::CANCEL_MEMORY + ns, bank + 1).eax, u32::MAX);
+        assert_eq!(__cpuid_count(abi::CANCEL_MEMORY + ns, bank).eax, 0);
+        assert_eq!(__cpuid_count(abi::CREATE_VM + ns, 4).eax, u32::MAX);
+    }
     for (vm, needed) in [(0, sql_test), (3, shell || sql_test), (4, true)] {
         if !needed { continue; }
         let assign = abi::ASSIGN_MEMORY + abi::NAMESPACE_BASE + vm;
@@ -114,6 +122,8 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(abi::SET_HEAP_PAGES + abi::NAMESPACE_BASE + 4, 2048).eax, 0);
     }
     create_suspended(4, boot::MAIN, false);
+    #[cfg(linux_diagnostic)]
+    assert_eq!(__cpuid_count(abi::CANCEL_MEMORY + abi::NAMESPACE_BASE + 4, bank - 1).eax, u32::MAX);
     #[cfg(linux_diagnostic)]
     assert_eq!(__cpuid_count(abi::SET_HEAP_PAGES + abi::NAMESPACE_BASE + 4, 0).eax, u32::MAX);
     grant_reply(0, 4, 0);

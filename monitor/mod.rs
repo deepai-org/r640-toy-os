@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 use super::{channel, fields, interrupt, memory, nic, nic_abi, platform, vmx, vtd};
-use super::capability::{Right, Space};
+use super::capability::{BankReservation, Right, Space};
 use channel::{Role, SQL_RECOVERY_TEST};
 use core::sync::atomic::Ordering::Relaxed;
 use memory::{Ept, Ram, Table};
@@ -240,9 +240,9 @@ static REMAINING: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
 static QUANTA: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
-struct Manager { dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::MEMORY_BASE + memory::MEMORY_BANKS }> }
+struct Manager { banks: [Option<BankReservation>; ROLES.len()], dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::MEMORY_BASE + memory::MEMORY_BANKS }> }
 static MANAGER: super::lock::Lock<Manager> =
-    super::lock::Lock::new(Manager { dma_size: 0, created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
+    super::lock::Lock::new(Manager { banks: [None; ROLES.len()], dma_size: 0, created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
 impl Manager {
     fn configure(&mut self, hw: &vmx::Hardware, capacities: [usize; 5]) -> Option<()> {
@@ -323,13 +323,14 @@ impl Manager {
                 // The grant bounds the slot within its VM. Retired VMCS backing stays reserved.
                 let primary = slot == 0;
                 let eligible = if primary {
-                    (!ROLES[vm].linux_abi() || RAM[vm].high().is_some()) && affinity(id) != 0 && QUANTA[vm].load(Relaxed) != 0
+                    (!ROLES[vm].linux_abi() || self.banks[vm].is_some()) && affinity(id) != 0 && QUANTA[vm].load(Relaxed) != 0
                 } else { self.created[QUEUE_BASES[vm]] };
                 if !eligible || *self.created.get(id)? {
                     u32::MAX
                 } else {
                     let _closed = TRANSLATIONS[vm].stop(crate::smp::kick);
                     let pointer = if primary {
+                        if let Some(reservation) = self.banks[vm].take() { RAM[vm].assign_bank(reservation.bank)?; }
                         let (size, pointer) = initialize_image(vm, u32::from(argument))?;
                         if ROLES[vm] == Role::Nic { self.dma_size = size; }
                         if vm == LINUX_ID { THREADS.wait(|threads| threads.limit_before_start(1))?; }
@@ -357,7 +358,7 @@ impl Manager {
             Some(RuntimeRequest::ExitStatus(vm)) => EXIT_CODES[vm].load(core::sync::atomic::Ordering::Acquire),
             Some(RuntimeRequest::Count(vm)) =>
                 REMAINING.get(vm)?.load(core::sync::atomic::Ordering::Acquire),
-            Some(RuntimeRequest::HeapPages { vm, pages }) if !self.created[QUEUE_BASES[vm]] =>
+            Some(RuntimeRequest::HeapPages { vm, pages }) if self.banks[vm].is_some() =>
                 RAM[vm].set_heap_pages(pages).map_or(u32::MAX, |()| 0),
             Some(RuntimeRequest::HeapPages { .. }) => u32::MAX,
             Some(RuntimeRequest::Capacity(count)) => u32::try_from(count).ok()?,
@@ -372,13 +373,16 @@ impl Manager {
                 QUANTA.get(vm)?.store(ticks, core::sync::atomic::Ordering::Release);
                 0
             }
-            None if op & !255 == ASSIGN_MEMORY => {
-                match (self.authority.get(u64::from(op & 255)), self.authority.get(u64::from(value))) {
-                    (Some(Right::Namespace(vm)), Some(right @ Right::MemoryBank(bank)))
-                        if ROLES[vm].linux_abi() && !self.created[QUEUE_BASES[vm]] => {
-                            RAM[vm].assign_bank(bank).and_then(|()| self.authority.remove(value as usize, right))
-                                .map_or(u32::MAX, |()| 0)
-                        }
+            None if matches!(op & !255, ASSIGN_MEMORY | CANCEL_MEMORY) => {
+                match self.authority.get(u64::from(op & 255)) {
+                    Some(Right::Namespace(vm)) if ROLES[vm].linux_abi() && !self.created[QUEUE_BASES[vm]] => {
+                        let reservation = &mut self.banks[vm];
+                        if op & !255 == ASSIGN_MEMORY {
+                            BankReservation::reserve(reservation, &mut self.authority, value as usize)
+                        } else {
+                            BankReservation::cancel(reservation, &mut self.authority, value as usize)
+                        }.map_or(u32::MAX, |()| 0)
+                    }
                     _ => u32::MAX,
                 }
             }
