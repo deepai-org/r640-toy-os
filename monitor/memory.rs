@@ -46,8 +46,10 @@ const TSS_BYTES: usize = 104;
 const TSS_STRIDE: usize = 128;
 const FIRST_TSS_SELECTOR: usize = 5 * 8;
 const TRAP_STACK_BASE: usize = BOOT_LEAF + PAGE;
+pub const SIGNAL_ACTIONS: usize = TRAP_STACK_BASE + super::channel::THREAD_SLOTS * 2 * PAGE;
 const _: () = assert!(super::channel::THREAD_SLOTS * TSS_STRIDE <= PAGE
-    && TRAP_STACK_BASE + super::channel::THREAD_SLOTS * 2 * PAGE <= ENTRY);
+    && SIGNAL_ACTIONS + PAGE <= ENTRY
+    && size_of::<super::identity::SignalAction>() * super::identity::SIGNAL_COUNT <= PAGE);
 pub fn tss_address(slot: usize) -> usize { TSS + slot * TSS_STRIDE }
 pub fn tss_selector(slot: usize) -> usize { FIRST_TSS_SELECTOR + slot * 16 }
 fn trap_stack_top(slot: usize) -> usize { TRAP_STACK_BASE + (slot + 1) * 2 * PAGE }
@@ -729,6 +731,11 @@ impl Ept {
                 self.ram[0].0[SHIM_ENTRY / PAGE + index].set(OwnedPage::shim_data(index)?);
             }
             self.map(ram, SHIM_ENTRY + PAGE, SHIM_STACK_TOP, Perms::Write)?;
+            self.map(ram, SIGNAL_ACTIONS, SIGNAL_ACTIONS + PAGE, Perms::Write)?;
+            for signal in 0..super::identity::SIGNAL_COUNT {
+                let empty = super::identity::SignalAction::default();
+                ram.write(SIGNAL_ACTIONS + signal * empty.len(), &empty).then_some(())?;
+            }
             let root = shim_paging::PROCESS_ROOT;
             self.map(ram, root, root + shim_paging::DIRECTORY_PAGES * PAGE, Perms::Write)?;
         }

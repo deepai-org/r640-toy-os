@@ -179,7 +179,7 @@ impl Ept {
                     assert_eq!(leaf, expected);
                     continue;
                 }
-                if role.linux_abi() && (gpa == SHIM_STACK_TOP - PAGE || (shim_paging::PROCESS_ROOT..shim_paging::PROCESS_ROOT + shim_paging::DIRECTORY_PAGES * PAGE).contains(&gpa)) {
+                if role.linux_abi() && (gpa == SIGNAL_ACTIONS || gpa == SHIM_STACK_TOP - PAGE || (shim_paging::PROCESS_ROOT..shim_paging::PROCESS_ROOT + shim_paging::DIRECTORY_PAGES * PAGE).contains(&gpa)) {
                     assert_eq!(ram.table_word(0x6000 + gpa / PAGE * 8), gpa as u64 | 0x63);
                     assert_eq!(leaf, ram.physical(gpa).unwrap() | WB | 3);
                     continue;

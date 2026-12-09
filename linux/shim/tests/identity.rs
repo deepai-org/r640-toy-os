@@ -42,7 +42,23 @@ _start:
     check 107,65534
     check 108,65534
     /* The child replaces clone's clear-TID address before exit. */
-    sub $32, %rsp
+    sub $80, %rsp
+    /* Save and replace a disposition using an aliased act/oldact buffer. */
+    movq $1, 32(%rsp)
+    movq $0, 40(%rsp)
+    movq $0, 48(%rsp)
+    movq $32, 56(%rsp)
+    mov $64, %edi
+    lea 32(%rsp), %rsi
+    mov %rsi, %rdx
+    mov $8, %r10d
+    check 13,0
+    cmpq $0, 32(%rsp)
+    jne fail
+    cmpq $0, 56(%rsp)
+    jne fail
+    mov $9, %edi
+    check 13,-22
     /* Set the parent mask using the same address for input and output. */
     movq $32, 8(%rsp)
     lea 8(%rsp), %rsi
@@ -99,6 +115,16 @@ child:
     xor %esi, %esi
     check 14,0
     cmpq $4, -8(%rsp)
+    jne fail
+    /* A sibling thread sees the same process-wide disposition. */
+    sub $32, %rsp
+    mov $64, %edi
+    xor %esi, %esi
+    mov %rsp, %rdx
+    check 13,0
+    cmpq $1, (%rsp)
+    jne fail
+    cmpq $32, 24(%rsp)
     jne fail
     xor %edi, %edi
     mov $60, %eax

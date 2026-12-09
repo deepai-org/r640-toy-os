@@ -10,6 +10,15 @@ pub struct ThreadContext {
     pub signal_set: u64,
 }
 
+// x86-64 kernel_sigaction: handler, flags, restorer, and one signal-mask word.
+pub type SignalAction = [u8; 32];
+pub const SIGNAL_COUNT: usize = 64;
+pub fn action_offset(signal: u64, installing: bool) -> Option<usize> {
+    if installing && matches!(signal, 9 | 19) { return None; }
+    let index = usize::try_from(signal.checked_sub(1)?).ok()?;
+    (index < SIGNAL_COUNT).then(|| index * size_of::<SignalAction>())
+}
+
 pub const USER_ID: u32 = 65534;
 pub fn handles(nr: u64) -> bool { matches!(nr, 39 | 102 | 104 | 107 | 108 | 117 | 119 | 186 | 218) }
 

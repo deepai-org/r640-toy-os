@@ -39,7 +39,6 @@ pub struct Threads {
     active: usize,
     next_id: u32,
     admitted: [bool; MAX_THREADS],
-    actions: [[u8; 32]; 64],
 }
 impl Threads {
     pub const fn new() -> Self {
@@ -57,7 +56,6 @@ impl Threads {
             active: 0,
             next_id: 2,
             admitted,
-            actions: [[0; 32]; 64],
         }
     }
     pub fn limit_before_start(&mut self, count: usize) -> Option<()> {
@@ -144,20 +142,25 @@ impl Threads {
         let g = &regs.gpr;
         let (a, b, c, d, e, f) = (g[5], g[4], g[3], g[9], g[7], g[8]);
         Some(match g[0] {
-            13 if d == 8 && (1..=64).contains(&a) && !(b != 0 && matches!(a, 9 | 19)) => {
-                if (b != 0 && !ram.user_range(b as usize, 32, false))
-                    || (c != 0 && !ram.user_range(c as usize, 32, true))
+            13 if d == 8 => {
+                use super::identity::{action_offset, SignalAction};
+                let Some(offset) = action_offset(a, b != 0) else { return Some(EINVAL) };
+                let address = super::memory::SIGNAL_ACTIONS + offset;
+                let mut action = SignalAction::default();
+                if (b != 0 && !ram.user_range(b as usize, action.len(), false))
+                    || (c != 0 && !ram.user_range(c as usize, action.len(), true))
                 {
                     return Some(EFAULT);
                 }
-                let action = &mut self.actions[(a - 1) as usize];
-                let old = *action;
+                // The process lock serializes disposition changes across its vCPUs.
+                // Snapshot both inputs before writing when act and oldact overlap.
+                let mut old = SignalAction::default();
+                if c != 0 { ram.read(address, &mut old).then_some(())?; }
                 if b != 0 {
-                    ram.read(b as usize, action);
+                    ram.read(b as usize, &mut action).then_some(())?;
+                    ram.write(address, &action).then_some(())?;
                 }
-                if c != 0 {
-                    ram.write(c as usize, &old);
-                }
+                if c != 0 { ram.write(c as usize, &old).then_some(())?; }
                 0
             }
             13 => EINVAL,
