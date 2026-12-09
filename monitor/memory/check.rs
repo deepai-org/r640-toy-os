@@ -92,7 +92,7 @@ impl Ept {
                 && role.linux_abi()
                 && (jit::BASE..jit::BASE + 2 * jit::BACKED).contains(&base);
             if jit_bank {
-                expected = ram.3.unwrap().4[(base - jit::BASE) / STACK_TOP].0.as_ptr() as u64 | 7;
+                expected = ram.high().unwrap().4[(base - jit::BASE) / STACK_TOP].0.as_ptr() as u64 | 7;
             }
             assert_eq!(parent, expected, "EPT directory {bank}");
             if parent == 0 {
@@ -101,7 +101,7 @@ impl Ept {
             for i in 0..512 {
                 let gpa = base + i * PAGE;
                 if jit_bank {
-                    let high = ram.3.unwrap();
+                    let high = ram.high().unwrap();
                     let [data, exec] = high.4.as_slice() else {
                         panic!("missing JIT tables")
                     };

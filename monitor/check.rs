@@ -626,6 +626,19 @@ fn immutable_file_checks_access_mode_offset_eof_and_missing_paths() {
 }
 
 #[test]
+fn physical_bank_assignment_has_one_owner() {
+    static FIRST: Ram = Ram::new();
+    static SECOND: Ram = Ram::new();
+    assert!(FIRST.assign_bank(memory::MEMORY_BANKS).is_none());
+    assert!(FIRST.high().is_none());
+    FIRST.assign_bank(0).unwrap();
+    assert!(FIRST.high().is_some());
+    assert!(FIRST.assign_bank(0).is_none());
+    assert!(SECOND.assign_bank(0).is_none());
+    assert!(SECOND.high().is_none());
+}
+
+#[test]
 fn workload_heap_grant_bounds_both_linux_allocations_and_ept_backing() {
     static HIGH: memory::LinuxPages = memory::LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);

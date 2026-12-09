@@ -14,6 +14,7 @@ pub enum Right {
     Schedule { vm: usize, vcpus: usize, cores: u32 },
     Wait,
     DeviceGrant { vm: usize },
+    MemoryBank(usize),
     Device,
 }
 

@@ -69,6 +69,19 @@ pub fn run() -> ! {
         let operand = abi::PAGE_BASE << 8 | 1;
         assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE, operand).eax, 0);
     }
+    // Assign each Linux instance a distinct bank before creating any vCPUs.
+    // All banks start unowned. A successful transfer consumes the bank handle.
+    let mut bank = abi::MEMORY_BASE as u32;
+    for (vm, needed) in [(0, sql_test), (3, shell || sql_test), (4, true)] {
+        if !needed { continue; }
+        let assign = abi::ASSIGN_MEMORY + abi::NAMESPACE_BASE + vm;
+        #[cfg(linux_diagnostic)]
+        assert_eq!(__cpuid_count(abi::CREATE_VM + abi::NAMESPACE_BASE + vm, vm).eax, u32::MAX);
+        assert_eq!(__cpuid_count(assign, bank).eax, 0);
+        #[cfg(linux_diagnostic)]
+        assert_eq!(__cpuid_count(abi::ASSIGN_MEMORY + abi::NAMESPACE_BASE + 4, bank).eax, u32::MAX);
+        bank += 1;
+    }
     // Establish auxiliary VMs and their reply channels before any service runs.
     if counts[0] != 0 {
         create_suspended(0, if sql_test { boot::SQL_RECOVERY } else { boot::MAIN }, sql_test && !reader_held);

@@ -39,21 +39,7 @@ static RECOVERY_THREADS: super::lock::Lock<super::threads::Threads> = super::loc
 static EXIT_CODES: [core::sync::atomic::AtomicU32; ROLES.len()] =
     [const { core::sync::atomic::AtomicU32::new(u32::MAX) }; ROLES.len()];
 static TRANSLATIONS: [super::rendezvous::Rendezvous; 5] = [const { super::rendezvous::Rendezvous::new() }; 5];
-static LINUX_PAGES: super::memory::LinuxPages = super::memory::LinuxPages::new();
-static SHELL_PAGES: [super::memory::LinuxPages; (SSH || SQL_RECOVERY_TEST) as usize] =
-    [const { super::memory::LinuxPages::new() }; (SSH || SQL_RECOVERY_TEST) as usize];
-static RECOVERY_PAGES: [super::memory::LinuxPages; SQL_RECOVERY_TEST as usize] = [const { super::memory::LinuxPages::new() }; SQL_RECOVERY_TEST as usize];
-static RAM: [Ram; 5] = [
-    if SQL_RECOVERY_TEST { Ram::with_linux_pages(&RECOVERY_PAGES[0]) } else { Ram::new() },
-    Ram::new(),
-    Ram::new(),
-    if SSH || SQL_RECOVERY_TEST {
-        Ram::with_linux_pages(&SHELL_PAGES[0])
-    } else {
-        Ram::new()
-    },
-    Ram::with_linux_pages(&LINUX_PAGES),
-];
+static RAM: [Ram; 5] = [const { Ram::new() }; 5];
 // VM memory and device ownership are initialized before a core enters this loop.
 use super::runqueue::Doorbells;
 const BELL_BANKS: usize = (VCPUS + 1).div_ceil(super::runqueue::BELL_BANK_SLOTS);
@@ -254,7 +240,7 @@ static REMAINING: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
 static QUANTA: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
-struct Manager { dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::DEVICE_SLOT + 1 }> }
+struct Manager { dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::MEMORY_BASE + memory::MEMORY_BANKS }> }
 static MANAGER: super::lock::Lock<Manager> =
     super::lock::Lock::new(Manager { dma_size: 0, created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
@@ -274,6 +260,7 @@ impl Manager {
             self.authority.install(NAMESPACE_BASE as usize + vm, Right::Namespace(vm))?;
             self.authority.install(vm, Right::Schedule { vm, vcpus, cores })?;
         }
+        for bank in 0..memory::MEMORY_BANKS { self.authority.install(MEMORY_BASE + bank, Right::MemoryBank(bank))?; }
         for mailbox in 0..channel::THREAD_SLOTS {
             self.authority.install(MAILBOX_BASE as usize + mailbox, Right::Mailbox(mailbox))?;
         }
@@ -336,7 +323,7 @@ impl Manager {
                 // The grant bounds the slot within its VM. Retired VMCS backing stays reserved.
                 let primary = slot == 0;
                 let eligible = if primary {
-                    affinity(id) != 0 && QUANTA[vm].load(Relaxed) != 0
+                    (!ROLES[vm].linux_abi() || RAM[vm].high().is_some()) && affinity(id) != 0 && QUANTA[vm].load(Relaxed) != 0
                 } else { self.created[QUEUE_BASES[vm]] };
                 if !eligible || *self.created.get(id)? {
                     u32::MAX
@@ -384,6 +371,16 @@ impl Manager {
             Some(RuntimeRequest::Quantum { vm, ticks }) => {
                 QUANTA.get(vm)?.store(ticks, core::sync::atomic::Ordering::Release);
                 0
+            }
+            None if op & !255 == ASSIGN_MEMORY => {
+                match (self.authority.get(u64::from(op & 255)), self.authority.get(u64::from(value))) {
+                    (Some(Right::Namespace(vm)), Some(right @ Right::MemoryBank(bank)))
+                        if ROLES[vm].linux_abi() && !self.created[QUEUE_BASES[vm]] => {
+                            RAM[vm].assign_bank(bank).and_then(|()| self.authority.remove(value as usize, right))
+                                .map_or(u32::MAX, |()| 0)
+                        }
+                    _ => u32::MAX,
+                }
             }
             None if op & !255 == ASSIGN_DEVICE => {
                 let ns = u64::from(op & 255);

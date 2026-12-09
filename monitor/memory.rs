@@ -140,17 +140,23 @@ impl LinuxPages {
     }
 }
 
+pub const MEMORY_BANKS: usize = 1 + super::channel::SQL_RECOVERY_TEST as usize
+    + (super::channel::SQL_RECOVERY_TEST || matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti")) as usize;
+static BANK_CLAIMED: [AtomicBool; MEMORY_BANKS] = [const { AtomicBool::new(false) }; MEMORY_BANKS];
+static BANKS: [LinuxPages; MEMORY_BANKS] = [const { LinuxPages::new() }; MEMORY_BANKS];
+
 #[repr(C, align(4096))]
 pub struct Ram(
     [AtomicU8; STACK_TOP],
     [AtomicU8; LINUX_END / PAGE],
     AtomicUsize,
-    Option<&'static LinuxPages>,
+    AtomicUsize, // index of the permanently assigned high-memory bank
     AtomicUsize, // initial process break
     AtomicUsize, // current process break
     pub(super) super::package::Descriptors,
     AtomicU64, // EPT generation for this VM, including native images
     AtomicUsize, // maximum heap bytes above the loaded image
+    #[cfg(test)] Option<&'static LinuxPages>, // independent backing for parallel test fixtures
 );
 const LINUX_SP: usize = boot::INITIAL_SP;
 pub const BOOT_INFO: usize = SHIM_STACK_TOP - PAGE;
@@ -170,21 +176,41 @@ impl Ram {
             [const { AtomicU8::new(0) }; STACK_TOP],
             [const { AtomicU8::new(0) }; LINUX_END / PAGE],
             AtomicUsize::new(0),
-            None,
+            AtomicUsize::new(usize::MAX),
             AtomicUsize::new(0),
             AtomicUsize::new(0),
             super::package::Descriptors::new(),
             AtomicU64::new(0),
             AtomicUsize::new(LINUX_END),
+            #[cfg(test)] None,
         )
     }
+    pub fn high(&self) -> Option<&'static LinuxPages> {
+        #[cfg(test)]
+        if self.9.is_some() { return self.9; }
+        BANKS.get(self.3.load(core::sync::atomic::Ordering::Acquire))
+    }
+    // The manager consumes the bank's unique grant on successful assignment.
+    pub fn assign_bank(&self, bank: usize) -> Option<()> {
+        use core::sync::atomic::Ordering::{Acquire, Release};
+        if self.high().is_some() { return None; }
+        let claim = BANK_CLAIMED.get(bank)?;
+        claim.compare_exchange(false, true, Acquire, Relaxed).ok()?;
+        if self.3.compare_exchange(usize::MAX, bank, Release, Relaxed).is_err() {
+            // Another grant won this VM. No mapping has exposed our bank.
+            claim.store(false, Release);
+            return None;
+        }
+        Some(())
+    }
+    #[cfg(test)]
     pub const fn with_linux_pages(high: &'static LinuxPages) -> Self {
         let mut ram = Self::new();
-        ram.3 = Some(high);
+        ram.9 = Some(high);
         ram
     }
     pub fn reserve_code_range(&self, len: usize) -> Result<usize, i32> {
-        let high = self.3.filter(|_| NODE).ok_or(12)?;
+        let high = self.high().filter(|_| NODE).ok_or(12)?;
         let size = len.checked_next_multiple_of(PAGE).ok_or(12)?;
         if !(jit::BACKED..=jit::MAX_RESERVATION).contains(&size) {
             return Err(12);
@@ -195,7 +221,7 @@ impl Ram {
         Ok(jit::BASE)
     }
     pub fn release_code_range(&self, address: usize, len: usize) -> Result<(), i32> {
-        let high = self.3.filter(|_| NODE).ok_or(22)?;
+        let high = self.high().filter(|_| NODE).ok_or(22)?;
         let offset = address.checked_sub(jit::BASE).ok_or(22)?;
         let end = offset
             .checked_add(len.checked_next_multiple_of(PAGE).ok_or(22)?)
@@ -215,7 +241,7 @@ impl Ram {
         u64::from_le_bytes(bytes)
     }
     pub fn prepare_code(&self, address: usize, len: usize, protection: u64) -> Result<(), i32> {
-        let high = self.3.filter(|_| NODE).ok_or(22)?;
+        let high = self.high().filter(|_| NODE).ok_or(22)?;
         let pages = jit::backed_pages(address, len).ok_or(12)?;
         if pages.end * PAGE > high.2.load(Relaxed) {
             return Err(12);
@@ -242,7 +268,7 @@ impl Ram {
             jit::PageState::Staging => addr as u64 | STAGING_PTE,
             jit::PageState::Published => (addr + jit::BACKED) as u64 | USER_PTE,
         };
-        let Some(high) = self.3 else { return };
+        let Some(high) = self.high() else { return };
         if pte == self.code_pte(i) { return; }
         let [data, exec] = high.4.as_slice() else { return };
         let Some(backing) = OwnedPage::jit(self, i) else { return };
@@ -266,7 +292,7 @@ impl Ram {
         self.mapping_changed();
     }
     pub fn code_fault(&self, physical: usize, access: u64) -> bool {
-        if !NODE || self.3.is_none() {
+        if !NODE || self.high().is_none() {
             return false;
         }
         let page = physical & !(PAGE - 1);
@@ -310,19 +336,19 @@ impl Ram {
         let (backing, start) = if addr < STACK_TOP {
             (&self.0[..], addr)
         } else {
-            (&self.3?.0[..], addr.checked_sub(HIGH_BASE)?)
+            (&self.high()?.0[..], addr.checked_sub(HIGH_BASE)?)
         };
         backing.get(start..start.checked_add(len)?)
     }
     fn limit(&self) -> usize {
-        if self.3.is_some() {
+        if self.high().is_some() {
             LINUX_END
         } else {
             STACK_TOP
         }
     }
     pub fn set_heap_pages(&self, pages: u32) -> Option<()> {
-        self.3?;
+        self.high()?;
         let bytes = (pages as usize).checked_mul(PAGE)?;
         if self.4.load(Relaxed) != 0 || bytes > LINUX_END - HIGH_BASE { return None; }
         self.8.store(bytes, Relaxed);
@@ -368,7 +394,7 @@ impl Ram {
         requested
     }
     fn file_views(&self) -> Option<&'static FileViews> {
-        self.3.map(|high| &high.3).filter(|v| v.active.load(Relaxed))
+        self.high().map(|high| &high.3).filter(|v| v.active.load(Relaxed))
     }
 
     pub fn ept_generation(&self) -> u64 {
@@ -471,7 +497,7 @@ impl Ram {
         if len == 0 {
             return Ok(());
         }
-        if let Some(high) = self.3.filter(|_| NODE && addr >= jit::BASE) {
+        if let Some(high) = self.high().filter(|_| NODE && addr >= jit::BASE) {
             let pages = jit::backed_pages(addr, len).ok_or(12)?;
             if pages.end * PAGE > high.2.load(Relaxed) {
                 return Err(12);
@@ -728,7 +754,7 @@ impl Ept {
         }
         self.map(ram, BOOT_ROOT, 0x6000 + ram.limit() / STACK_TOP * PAGE, Perms::Read)?;
         if NODE && role.linux_abi() {
-            let high = ram.3?;
+            let high = ram.high()?;
             self.map(ram, JIT_PT, JIT_PT + PAGE, Perms::Read)?;
             for (alias, table) in high.4.iter().enumerate() {
                 self.low_directory.link_leaves(jit::BASE / STACK_TOP + alias, table);
@@ -904,7 +930,7 @@ impl Ept {
             if !is_interpreter { program_bias = bias; }
         }
         if role.linux_abi() {
-            if ram.3.is_some() {
+            if ram.high().is_some() {
                 let heap = image_end.max(HIGH_BASE).next_multiple_of(PAGE);
                 ram.4.store(heap, Relaxed);
                 ram.5.store(heap, Relaxed);
@@ -912,7 +938,7 @@ impl Ept {
                 if heap < end {
                     self.map(ram, heap, end, Perms::Write)?;
                     if interpreter.is_some() {
-                        let views = &ram.3?.3;
+                        let views = &ram.high()?.3;
                         for bank in heap / STACK_TOP..end.div_ceil(STACK_TOP) {
                             let data = views.data.get(bank)?;
                             let exec = views.exec.get(bank)?;
@@ -1003,7 +1029,7 @@ impl Ept {
         }
         let gpa = (pte as usize) & !(PAGE - 1);
         let index = gpa.checked_sub(jit::BASE)? / STACK_TOP;
-        let leaf = ram.3?.4.get(index)?.0.get(gpa % STACK_TOP / PAGE)?.get().bits();
+        let leaf = ram.high()?.4.get(index)?.0.get(gpa % STACK_TOP / PAGE)?.get().bits();
         Some((leaf & !(PAGE as u64 - 1), leaf & 7))
     }
     pub fn permissions(&self, gpa: usize) -> u64 {

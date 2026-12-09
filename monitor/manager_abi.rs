@@ -40,3 +40,6 @@ pub const fn create_operand(handle: u8, argument: u16, parked: bool) -> u32 {
 
 // Maximum ordinary heap growth after loading the ELF and its interpreter, in 4 KiB pages.
 pub const SET_HEAP_PAGES: u32 = 0x4000_8900;
+
+pub const ASSIGN_MEMORY: u32 = 0x4000_8a00;
+pub const MEMORY_BASE: usize = DEVICE_SLOT + 1;

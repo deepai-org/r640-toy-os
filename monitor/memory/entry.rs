@@ -19,7 +19,7 @@ impl OwnedPage {
         Some(Self(ram.backing(page, PAGE)?.as_ptr() as u64))
     }
     pub fn jit(ram: &Ram, index: usize) -> Option<Self> {
-        Some(Self(ram.3?.1.chunks_exact(PAGE).nth(index)?.as_ptr() as u64))
+        Some(Self(ram.high()?.1.chunks_exact(PAGE).nth(index)?.as_ptr() as u64))
     }
     pub fn shim_code() -> EptLeaf {
         Self(super::SHIM.0.as_ptr() as u64).leaf(Perms::Execute)
