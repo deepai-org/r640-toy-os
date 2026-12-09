@@ -145,7 +145,6 @@ fn publish_thread_contexts(group: &super::threads::Threads) {
 fn run_core(
     hw: &vmx::Hardware,
     core: usize,
-    affinity_slots: [usize; 6],
     mut nic: NicSlot,
     mut run: impl FnMut(usize, &mut Option<Role>, Option<&mut nic::Device>) -> Option<bool>,
 ) -> Option<()> {
@@ -161,9 +160,9 @@ fn run_core(
                 if ms != last_tick { last_tick = ms; service_timers(ms); }
             }
         }
-        let ready = super::runqueue::eligible(&QUEUE_BASES, affinity_slots, |vm, id| {
-            if vm == MANAGER_BANK { return !BELLS.is_sleeping(id); }
-            ADMISSION[id].retiring() || (ADMISSION[id].runnable() && !BELLS.is_sleeping(id))
+        let ready = super::runqueue::eligible(&QUEUE_BASES, QUEUE_SLOTS, |vm, id| {
+            if vm == MANAGER_BANK { return core == 0 && !BELLS.is_sleeping(id); }
+            affinity(id) & (1 << core) != 0 && (ADMISSION[id].retiring() || (ADMISSION[id].runnable() && !BELLS.is_sleeping(id)))
         });
         if let Some(turn) = RUN_QUEUE.claim(ready, cursor) {
             let banked = turn.id();
@@ -221,10 +220,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
     // One generation per EPT on this logical processor. The cache stays
     // on the core when a pooled VMCS moves to another processor.
     let mut ept_seen = [u64::MAX; ROLES.len()];
-    let eligible = super::runqueue::eligible(&QUEUE_BASES, QUEUE_SLOTS, |vm, id| {
-        if vm == MANAGER_BANK { core == 0 } else { affinity(id) & (1 << core) != 0 }
-    });
-    run_core(hw, core, eligible, nic, |id, previous, device| {
+    run_core(hw, core, nic, |id, previous, device| {
         CPUS[id].with(|cpu| {
             // A queue claim grants execution time. The storage lock independently
             // protects the VMCS and its registers from concurrent mutable access.
@@ -248,7 +244,6 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
     })
 }
 
-use super::allocation::Allocation;
 
 static PLACEMENT: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
@@ -286,35 +281,9 @@ impl Manager {
             self.authority.install(RETIRE_BASE as usize + id, Right::Retire(id))?;
             self.authority.install(SIGNAL_BASE as usize + id, Right::Signal(id))?;
         }
-        let mut allocation = Allocation::<5>::new();
         self.ept.init(&MANAGER_RAM, Role::Manager, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf")))?;
         if CHECK_TABLES { self.ept.check_isolation(&MANAGER_RAM, Role::Manager); }
-        self.cpu.init(hw, self.ept.pointer(), None, vmx::Entry::User(MANAGER_RAM.start(Role::Manager)), 64000)?;
-        loop {
-            match self.cpu.run(false)? {
-                (52, true) => continue,
-                (10, true) => (),
-                _ => return None,
-            }
-            let op = self.cpu.regs.gpr[0] as u32;
-            if op == READY {
-                if !allocation.ready() { return None; }
-                vmx::advance()?;
-                for (target, value) in QUANTA.iter().zip(allocation.quanta) {
-                    target.store(value, core::sync::atomic::Ordering::Release);
-                }
-                for (placement, mask) in PLACEMENT.iter().zip(allocation.masks) {
-                    placement.store(mask, core::sync::atomic::Ordering::Release);
-                }
-                return Some(());
-            }
-            let value = self.cpu.regs.gpr[2] as u32;
-            let result = if matches!(op & !255, GRANT | REVOKE) {
-                self.transfer(op, value)
-            } else { allocation.request(&self.authority, op, value) }.unwrap_or(u32::MAX);
-            self.cpu.regs.gpr[..4].copy_from_slice(&[u64::from(result), 0, 0, 0]);
-            vmx::advance()?;
-        }
+        self.cpu.init(hw, self.ept.pointer(), None, vmx::Entry::User(MANAGER_RAM.start(Role::Manager)), 64000)
     }
     fn reply_binding(&mut self, op: u32, value: u32) -> Option<u32> {
         if op & !255 == super::manager_abi::UNBIND_REPLY {
@@ -401,6 +370,14 @@ impl Manager {
             Some(RuntimeRequest::ExitStatus(vm)) => EXIT_CODES[vm].load(core::sync::atomic::Ordering::Acquire),
             Some(RuntimeRequest::Count(vm)) =>
                 REMAINING.get(vm)?.load(core::sync::atomic::Ordering::Acquire),
+            Some(RuntimeRequest::Capacity(count)) => u32::try_from(count).ok()?,
+            // Once a VMCS is attached to a core, changing its affinity requires
+            // an explicit detach on that core. Placement is fixed at creation.
+            Some(RuntimeRequest::Placement { vm, mask }) if !self.created[QUEUE_BASES[vm]] => {
+                PLACEMENT[vm].store(mask, core::sync::atomic::Ordering::Release);
+                0
+            }
+            Some(RuntimeRequest::Placement { .. }) => u32::MAX,
             Some(RuntimeRequest::Quantum { vm, ticks }) => {
                 QUANTA.get(vm)?.store(ticks, core::sync::atomic::Ordering::Release);
                 0

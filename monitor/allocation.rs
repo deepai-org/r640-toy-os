@@ -13,6 +13,8 @@ pub enum RuntimeRequest {
     Create { vm: usize, slot: usize, argument: u16, parked: bool },
     Activate { vm: usize, slot: usize, enabled: bool },
     Page { vm: usize, index: usize, writable: Option<bool> },
+    Capacity(usize),
+    Placement { vm: usize, mask: u32 },
     Quantum { vm: usize, ticks: u32 },
 }
 
@@ -37,6 +39,9 @@ impl RuntimeRequest {
             (WAIT, Right::Wait) => Some(Self::Wait),
             (EXIT_STATUS, Right::Schedule { vm, .. }) => Some(Self::ExitStatus(vm)),
             (REMAINING_COUNT, Right::Schedule { vm, .. }) => Some(Self::Count(vm)),
+            (CAPACITY, Right::Schedule { vcpus, .. }) => Some(Self::Capacity(vcpus)),
+            (SET_AFFINITY, Right::Schedule { vm, cores, .. }) if value != 0 && value & !cores == 0 =>
+                Some(Self::Placement { vm, mask: value }),
             (SET_QUANTUM, Right::Schedule { vm, .. }) if value != 0 =>
                 Some(Self::Quantum { vm, ticks: value }),
             _ => None,
@@ -88,40 +93,6 @@ impl Admission {
         self.0.load(core::sync::atomic::Ordering::Acquire) == (Self::LIVE | Self::ENABLED | Self::READY)
     }
     pub fn activate(&self, enabled: bool) -> Option<()> { self.update_live(Self::ENABLED, enabled) }
-}
-
-pub struct Allocation<const N: usize> {
-    pub masks: [u32; N],
-    pub quanta: [u32; N],
-}
-impl<const N: usize> Allocation<N> {
-    pub fn new() -> Self {
-        Self {
-            masks: [0; N],
-            quanta: [0; N],
-        }
-    }
-    pub fn ready(&self) -> bool {
-        (0..N).all(|i| self.masks[i] != 0 && self.quanta[i] != 0)
-    }
-    pub fn request<const S: usize>(
-        &mut self,
-        space: &Space<S>,
-        op: u32,
-        value: u32,
-    ) -> Option<u32> {
-        let right = space.get(u64::from(op & 255))?;
-        let Right::Schedule { vm, vcpus, cores } = right else {
-            return None;
-        };
-        match op & !255 {
-            CAPACITY => return vcpus.try_into().ok(),
-            SET_AFFINITY if value != 0 && value & !cores == 0 => *self.masks.get_mut(vm)? = value,
-            SET_QUANTUM if value != 0 => *self.quanta.get_mut(vm)? = value,
-            _ => return None,
-        }
-        Some(0)
-    }
 }
 
 // Both object identities come from manager capabilities. The operand names
@@ -312,12 +283,12 @@ mod tests {
         assert_eq!(RuntimeRequest::decode(&caps, REMAINING_COUNT | 2, 0), Some(RuntimeRequest::Count(4)));
         assert_eq!(RuntimeRequest::decode(&caps, SET_QUANTUM | 2, 17), Some(RuntimeRequest::Quantum { vm: 4, ticks: 17 }));
         for (op, value) in [(WAIT | 2, 0), (SET_QUANTUM, 17), (SET_QUANTUM | 2, 0),
-                            (SET_AFFINITY | 2, 1), (REMAINING_COUNT | 1, 0)] {
+                            (SET_AFFINITY | 2, 4), (REMAINING_COUNT | 1, 0)] {
             assert_eq!(RuntimeRequest::decode(&caps, op, value), None);
         }
     }
     #[test]
-    fn admission_enforces_the_referenced_grant_and_preserves_prior_settings_on_rejection() {
+    fn runtime_placement_and_capacity_require_the_referenced_scheduling_grant() {
         let mut caps = Space::<4>::new();
         caps.install(
             2,
@@ -329,22 +300,12 @@ mod tests {
         )
         .unwrap();
         caps.install(0, Right::Wait).unwrap();
-        let mut config = Allocation::<1>::new();
-        assert_eq!(config.request(&caps, CAPACITY | 2, 0), Some(3));
-        assert!(!config.ready());
-        assert_eq!(config.request(&caps, CREATE_VM | 2, 0), None);
-        assert_eq!(config.request(&caps, SUSPEND | 2, 0), None);
+        assert_eq!(RuntimeRequest::decode(&caps, CAPACITY | 2, 0), Some(RuntimeRequest::Capacity(3)));
+        assert_eq!(RuntimeRequest::decode(&caps, CAPACITY, 0), None);
         for mask in 0..8 {
-            let allowed = matches!(mask, 1 | 4 | 5);
-            let before = config.masks;
-            assert_eq!(
-                config.request(&caps, SET_AFFINITY | 2, mask).is_some(),
-                allowed
-            );
-            assert_eq!(config.masks, if allowed { [mask] } else { before });
+            let expected = matches!(mask, 1 | 4 | 5).then_some(RuntimeRequest::Placement { vm: 0, mask });
+            assert_eq!(RuntimeRequest::decode(&caps, SET_AFFINITY | 2, mask), expected);
+            assert_eq!(RuntimeRequest::decode(&caps, SET_AFFINITY, mask), None);
         }
-        assert!(!config.ready());
-        assert_eq!(config.request(&caps, SET_QUANTUM | 2, 4), Some(0));
-        assert!(config.ready());
     }
 }

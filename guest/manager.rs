@@ -69,7 +69,6 @@ pub fn run() -> ! {
         let operand = abi::PAGE_BASE << 8 | 1;
         assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE, operand).eax, 0);
     }
-    __cpuid_count(abi::READY, 0);
     // Establish auxiliary VMs and their reply channels before any service runs.
     if counts[0] != 0 {
         create_suspended(0, if sql_test { boot::SQL_RECOVERY } else { boot::MAIN }, sql_test && !reader_held);
@@ -84,6 +83,8 @@ pub fn run() -> ! {
         #[cfg(linux_diagnostic)]
         assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE + 2, abi::DEVICE_SLOT as u32).eax, u32::MAX);
         create_suspended(2, boot::MAIN, false);
+        #[cfg(linux_diagnostic)]
+        assert_eq!(__cpuid_count(abi::SET_AFFINITY + 2, 1).eax, u32::MAX);
         #[cfg(linux_diagnostic)]
         assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE, abi::DEVICE_SLOT as u32).eax, u32::MAX);
         assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE + 2, abi::DEVICE_SLOT as u32).eax, 0);

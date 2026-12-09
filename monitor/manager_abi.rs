@@ -4,7 +4,6 @@
 // scheduling capability in the manager's private namespace.
 pub const SET_QUANTUM: u32 = 0x4000_7100;
 pub const SET_AFFINITY: u32 = 0x4000_7200;
-pub const READY: u32 = 0x4000_7300;
 pub const CAPACITY: u32 = 0x4000_7400;
 pub const WAIT: u32 = 0x4000_7600;
 pub const WAIT_SLOT: u32 = 5;
