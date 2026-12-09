@@ -63,6 +63,23 @@ impl<const WORDS: usize> RunQueue<WORDS> {
     }
 }
 
+/// Filter VM-local queue words using the corresponding global vCPU IDs.
+/// A bank may begin at any ID, including one beyond the first machine word.
+pub fn eligible<const N: usize>(
+    bases: &[usize; N], mut candidates: [usize; N], mut runnable: impl FnMut(usize, usize) -> bool,
+) -> [usize; N] {
+    for (bank, word) in candidates.iter_mut().enumerate() {
+        let mut pending = *word;
+        while pending != 0 {
+            let slot = pending.trailing_zeros() as usize;
+            let bit = 1usize << slot;
+            if !runnable(bank, bases[bank] + slot) { *word &= !bit; }
+            pending &= !bit;
+        }
+    }
+    candidates
+}
+
 pub struct Turn<'a> {
     ready: &'a AtomicUsize,
     bit: usize,
@@ -158,6 +175,9 @@ impl<const BANKS: usize> Doorbells<BANKS> {
     pub fn sleeping(&self, bank: usize) -> u32 {
         self.states[bank].load(Ordering::Acquire) as u32
     }
+    pub fn is_sleeping(&self, id: usize) -> bool {
+        self.sleeping(id / BELL_BANK_SLOTS) & (1 << (id % BELL_BANK_SLOTS)) != 0
+    }
     // Idle cores sample epoch before scanning all banks. A waker publishes
     // its state first and then changes the line observed by MONITOR/MWAIT.
     pub fn tick(&self) {
@@ -203,4 +223,21 @@ fn independent_parked_slots_and_early_notifications() {
     assert_ne!(bells.epoch.load(Ordering::Acquire), before);
     assert!(!bells.wake_socket(67));
     assert_eq!(bells.sleeping(2), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn wake_selects_the_correct_vcpu_above_the_first_word() {
+    let bases = [0, 64];
+    let candidates = [2, 2];
+    let queue = RunQueue::new(candidates);
+    let bells = Doorbells::<3>::new();
+    let claim = || queue.claim(eligible(&bases, candidates, |_, id| !bells.is_sleeping(id)), 0);
+    bells.wait(1);
+    bells.wait(65);
+    assert!(claim().is_none());
+    bells.ring(65);
+    let turn = claim().unwrap();
+    assert_eq!(bases[turn.id() / usize::BITS as usize] + turn.id() % usize::BITS as usize, 65);
+    assert!(bells.is_sleeping(1));
 }

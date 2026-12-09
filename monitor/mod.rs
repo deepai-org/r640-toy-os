@@ -60,8 +60,13 @@ use super::runqueue::Doorbells;
 const BELL_BANKS: usize = (VCPUS + 1).div_ceil(super::runqueue::BELL_BANK_SLOTS);
 static BELLS: Doorbells<BELL_BANKS> = Doorbells::new();
 static CLOCK_SLOTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static TIMED_FUTEXES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static FUTEX_SLEEPERS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+// The thread-group lock serializes parking and waking. The timer only
+// uses this published hint to decide which groups to visit.
+const FUTEX_IDLE: u8 = 0;
+const FUTEX_WAITING: u8 = 1;
+const FUTEX_TIMED: u8 = 2;
+static FUTEX_STATE: [core::sync::atomic::AtomicU8; VCPUS] =
+    [const { core::sync::atomic::AtomicU8::new(FUTEX_IDLE) }; VCPUS];
 fn socket_vcpu(slot: usize) -> usize {
     if slot == channel::THREAD_SLOTS - 1 && (SSH || SQL_RECOVERY_TEST) { 3 }
     else if SQL_RECOVERY_TEST && slot == 2 { 0 }
@@ -92,9 +97,8 @@ static IDLE_RETURNS: AtomicU64 = AtomicU64::new(0);
 static INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
 
 fn wake_finished_futex(group: &super::threads::Threads, id: usize) {
-    if FUTEX_SLEEPERS.load(Relaxed) & (1 << id) != 0 && !group.futex_waiting(id.saturating_sub(LINUX_ID)) {
-        FUTEX_SLEEPERS.fetch_and(!(1 << id), Relaxed);
-        TIMED_FUTEXES.fetch_and(!(1 << id), Relaxed);
+    if FUTEX_STATE[id].load(Relaxed) != FUTEX_IDLE && !group.futex_waiting(id.saturating_sub(LINUX_ID)) {
+        FUTEX_STATE[id].store(FUTEX_IDLE, Relaxed);
         BELLS.ring(id);
     }
 }
@@ -116,9 +120,8 @@ fn service_timers(ms: u64) {
             }
         }
     }
-    let sleepers = TIMED_FUTEXES.load(core::sync::atomic::Ordering::Acquire);
-    for id in 0..VCPUS {
-        if sleepers & (1 << id) == 0 { continue; }
+    for (id, state) in FUTEX_STATE.iter().enumerate() {
+        if state.load(core::sync::atomic::Ordering::Acquire) != FUTEX_TIMED { continue; }
         let group = if id >= LINUX_ID { &THREADS } else if id == 0 { &RECOVERY_THREADS } else { &SHELL_THREADS };
         group.with(|group| wake_finished_futex(group, id));
     }
@@ -141,22 +144,16 @@ fn install_boot_caps() -> Option<()> {
 }
 // A queue bank is a VM namespace. The current images retain their original
 // external vCPU numbers for the guest ABI and hardware diagnostics.
-static RUN_QUEUE: super::runqueue::RunQueue<6> =
-    super::runqueue::RunQueue::new([1, 1, 1, 1, (1 << channel::THREAD_SLOTS) - 1, 1]);
+const QUEUE_SLOTS: [usize; 6] = [1, 1, 1, 1, (1 << channel::THREAD_SLOTS) - 1, 1];
+static RUN_QUEUE: super::runqueue::RunQueue<6> = super::runqueue::RunQueue::new(QUEUE_SLOTS);
 const MANAGER_BANK: usize = 5;
 const MANAGER_VCPU: usize = VCPUS;
-fn eligible_banks(mask: usize, manager_ready: bool) -> [usize; 6] {
-    core::array::from_fn(|vm| match vm {
-        MANAGER_BANK => usize::from(manager_ready),
-        LINUX_ID => mask >> vm,
-        _ => (mask >> vm) & 1,
-    })
-}
+const QUEUE_BASES: [usize; 6] = [0, 1, 2, 3, LINUX_ID, MANAGER_VCPU];
 
 fn run_core(
     hw: &vmx::Hardware,
     core: usize,
-    eligible: usize,
+    affinity_slots: [usize; 6],
     mut run: impl FnMut(usize, &mut Option<Role>) -> Option<bool>,
 ) -> Option<()> {
     let mut cursor = 0;
@@ -171,26 +168,24 @@ fn run_core(
                 if ms != last_tick { last_tick = ms; service_timers(ms); }
             }
         }
-        let live = ((1 << LINUX_ID) - 1)
-            | (LIVE_THREADS.load(core::sync::atomic::Ordering::Acquire) << LINUX_ID);
-        let live = ADMISSION.iter().enumerate().fold(live, |mask, (slot, state)|
-            if state.runnable() { mask } else { mask & !(1 << slot) });
-        let sleeping = (0..BELL_BANKS).fold(0usize, |mask, bank|
-            mask | ((BELLS.sleeping(bank) as usize) << (bank * super::runqueue::BELL_BANK_SLOTS)));
-        // The diagnostic recovery fixture deliberately withholds the writer's
-        // reply. Its crash notification must reach the parked writer too.
-        let sleeping = if SQL_RECOVERY_TEST && memory::socket_endpoint(3)?.peer.injected_crash.load(core::sync::atomic::Ordering::Acquire) == 1 {
-            sleeping & !(1 << 3)
-        } else { sleeping };
-        let staged = if SQL_RECOVERY_TEST {
+        let mut candidates = affinity_slots;
+        candidates[LINUX_ID] &= LIVE_THREADS.load(core::sync::atomic::Ordering::Acquire);
+        // The recovery fixture stages its three independent workload VMs.
+        let crash = if SQL_RECOVERY_TEST {
+            memory::socket_endpoint(3)?.peer.injected_crash.load(core::sync::atomic::Ordering::Acquire)
+        } else { 0 };
+        if SQL_RECOVERY_TEST {
             match SQL_STAGE.load(core::sync::atomic::Ordering::Acquire) {
-                0 => !(1 | 1 << 3),
-                1 if channel::SQL_CONTENTION && memory::socket_endpoint(3)?.peer.injected_crash.load(core::sync::atomic::Ordering::Acquire) == 2 => usize::MAX,
-                1 => !1,
-                _ => usize::MAX,
+                0 => { candidates[0] = 0; candidates[3] = 0; }
+                1 if !(channel::SQL_CONTENTION && crash == 2) => candidates[0] = 0,
+                _ => {}
             }
-        } else { usize::MAX };
-        if let Some(turn) = RUN_QUEUE.claim(eligible_banks(eligible & live & staged & !sleeping, core == 0 && sleeping & (1 << MANAGER_VCPU) == 0), cursor) {
+        }
+        let ready = super::runqueue::eligible(&QUEUE_BASES, candidates, |vm, id| {
+            (vm == MANAGER_BANK || ADMISSION[id].runnable())
+                && (!BELLS.is_sleeping(id) || id == 3 && crash == 1)
+        });
+        if let Some(turn) = RUN_QUEUE.claim(ready, cursor) {
             let banked = turn.id();
             cursor = banked + 1;
             let vm = banked / usize::BITS as usize;
@@ -201,7 +196,7 @@ fn run_core(
                 previous = Some(Role::Manager);
                 continue;
             }
-            let id = vm + banked % usize::BITS as usize;
+            let id = QUEUE_BASES[vm] + banked % usize::BITS as usize;
             match run(id, &mut previous) {
                 Some(true) => turn.yield_now(),
                 retired => {
@@ -246,9 +241,9 @@ fn serve_core(core: usize, hw: &vmx::Hardware, mut device: Option<&mut nic::Devi
     // One generation per EPT on this logical processor. The cache stays
     // on the core when a pooled VMCS moves to another processor.
     let mut ept_seen = [u64::MAX; ROLES.len()];
-    let eligible = (0..VCPUS)
-        .filter(|&id| affinity(id) & (1 << core) != 0)
-        .fold(0, |mask, id| mask | (1 << id));
+    let eligible = super::runqueue::eligible(&QUEUE_BASES, QUEUE_SLOTS, |vm, id| {
+        if vm == MANAGER_BANK { core == 0 } else { affinity(id) & (1 << core) != 0 }
+    });
     run_core(hw, core, eligible, |id, previous| {
         CPUS[id].with(|cpu| {
             // A queue claim grants execution time. The storage lock independently
@@ -592,8 +587,8 @@ fn step(
                         BELLS.wake_socket(id);
                     }
                 } else if g.futex_waiting(slot) {
-                    if g.timed_futex(slot) { TIMED_FUTEXES.fetch_or(1 << id, Relaxed); }
-                    FUTEX_SLEEPERS.fetch_or(1 << id, core::sync::atomic::Ordering::Release);
+                    let state = if g.timed_futex(slot) { FUTEX_TIMED } else { FUTEX_WAITING };
+                    FUTEX_STATE[id].store(state, core::sync::atomic::Ordering::Release);
                     BELLS.wait(id);
                 }
             } else {
@@ -710,8 +705,7 @@ fn step(
                         let vcpu = if shell { id } else { LINUX_ID + peer };
                         memory::socket_endpoint(endpoint)?.own.waiting_for_reply.store(0, Relaxed);
                         CLOCK_SLOTS.fetch_and(!(1 << endpoint), Relaxed);
-                        TIMED_FUTEXES.fetch_and(!(1 << vcpu), Relaxed);
-                        FUTEX_SLEEPERS.fetch_and(!(1 << vcpu), Relaxed);
+                        FUTEX_STATE[vcpu].store(FUTEX_IDLE, Relaxed);
                     }
                     group.retire_group();
                     if !shell {
