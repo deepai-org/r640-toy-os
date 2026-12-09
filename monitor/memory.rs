@@ -620,6 +620,15 @@ impl Ram {
             (ENTRY as u64, (STACK_TOP - 8) as u64)
         }
     }
+    // Called under the VM's mapping lock. The interrupt stack has a guard
+    // page below it and private thread state above RSP0.
+    pub fn copy_shim_output(&self, slot: usize, dst: usize, source: usize, len: usize) -> bool {
+        let mut scratch = [0; 256];
+        let Some(bytes) = scratch.get_mut(..len) else { return false };
+        slot < super::channel::THREAD_SLOTS && source >= trap_stack_top(slot) - PAGE
+            && source.checked_add(len).is_some_and(|end| end <= shim_context(slot))
+            && self.user_range(dst, len, true) && self.read(source, bytes) && self.write(dst, bytes)
+    }
     pub fn user_range(&self, addr: usize, size: usize, write: bool) -> bool {
         self.permitted(addr, size, if write { WRITE } else { READ })
     }

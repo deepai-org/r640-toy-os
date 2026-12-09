@@ -95,10 +95,10 @@ exchange_record:
     pop %rbx
     ret
 
-.global write_pair
-write_pair:
+.global copy_out
+copy_out:
     push %rbx
-    mov ${write_pair}, %eax
+    mov ${copy_out}, %eax
     cpuid
     pop %rbx
     ret

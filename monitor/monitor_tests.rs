@@ -226,6 +226,18 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             u64::from_le_bytes(bytes)
         };
         if role.linux_abi() {
+            let source = memory::shim_context(0) - 16;
+            let dst = RAM[i].start(role).1 as usize - 64;
+            assert!(RAM[i].write(source, &[0x5a; 16]));
+            for (slot, ptr, len) in [(1, source, 16), (0, source + 1, 16),
+                (0, source - PAGE, 16), (0, usize::MAX, 16), (0, source, 257)] {
+                assert!(!RAM[i].copy_shim_output(slot, dst, ptr, len));
+            }
+            assert!(!RAM[i].copy_shim_output(0, memory::SHIM_ENTRY, source, 16));
+            assert!(RAM[i].copy_shim_output(0, dst, source, 16));
+            let mut copied = [0; 16];
+            assert!(RAM[i].read(dst, &mut copied));
+            assert_eq!(copied, [0x5a; 16]);
             let handoff = memory::SHIM_STACK_TOP - PAGE;
             let mut dirs = [[0; 512]; memory::shim_paging::DIRECTORY_PAGES];
             let root = memory::shim_paging::PROCESS_ROOT;

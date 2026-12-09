@@ -659,12 +659,9 @@ fn step(
         cpu.regs.gpr[3] = seconds >> 32;
         return vmx::advance();
     }
-    if in_shim && reason == CPUID_EXIT && cpu.regs.gpr[0] == u64::from(super::shim_syscalls::WRITE_PAIR) {
-        let dst = cpu.regs.gpr[5] as usize;
-        let mut bytes = [0; 16];
-        bytes[..8].copy_from_slice(&cpu.regs.gpr[4].to_le_bytes());
-        bytes[8..].copy_from_slice(&cpu.regs.gpr[3].to_le_bytes());
-        let copied = threads.wait(|_| ram.user_range(dst, bytes.len(), true) && ram.write(dst, &bytes));
+    if in_shim && reason == CPUID_EXIT && cpu.regs.gpr[0] == u64::from(super::shim_syscalls::COPY_OUT) {
+        let (dst, source, len) = (cpu.regs.gpr[5] as usize, cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize);
+        let copied = threads.wait(|_| ram.copy_shim_output(slot, dst, source, len));
         cpu.regs.gpr[0] = u64::from(!copied);
         return vmx::advance();
     }

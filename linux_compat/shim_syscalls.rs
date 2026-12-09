@@ -23,7 +23,7 @@ pub fn action_offset(signal: u64, installing: bool) -> Option<usize> {
 
 // Shim-only hypercall: copy in one optional user word, then copy out another.
 pub const EXCHANGE_RECORD: u32 = 0x4000_a200;
-pub const WRITE_PAIR: u32 = 0x4000_a400;
+pub const COPY_OUT: u32 = 0x4000_a400;
 // ECX selects realtime (0) or elapsed (1). EDX:EAX returns seconds and EBX
 // nanoseconds from the same sample. All-ones seconds indicates no sample.
 pub const CLOCK_SAMPLE: u32 = 0x4000_a300;
