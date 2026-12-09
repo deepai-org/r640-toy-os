@@ -26,7 +26,6 @@ const IMAGES: [&[u8]; 5] = [
 ];
 const LINUX_ID: usize = 4;
 const VCPUS: usize = LINUX_ID + channel::THREAD_SLOTS;
-static LIVE_THREADS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
 static THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
     super::threads::Threads::with_endpoint(0, if SQL_RECOVERY_TEST { 1 } else { channel::THREAD_SLOTS - SSH as usize }),
 );
@@ -150,6 +149,14 @@ const MANAGER_BANK: usize = 5;
 const MANAGER_VCPU: usize = VCPUS;
 const QUEUE_BASES: [usize; 6] = [0, 1, 2, 3, LINUX_ID, MANAGER_VCPU];
 
+fn publish_thread_contexts(group: &super::threads::Threads) {
+    let live = group.live_mask();
+    for (slot, admission) in ADMISSION[LINUX_ID..].iter().enumerate() {
+        admission.set_context_ready(live & (1 << slot) != 0);
+    }
+    BELLS.tick();
+}
+
 fn run_core(
     hw: &vmx::Hardware,
     core: usize,
@@ -168,11 +175,9 @@ fn run_core(
                 if ms != last_tick { last_tick = ms; service_timers(ms); }
             }
         }
-        let threads = LIVE_THREADS.load(core::sync::atomic::Ordering::Acquire);
         let ready = super::runqueue::eligible(&QUEUE_BASES, affinity_slots, |vm, id| {
             if vm == MANAGER_BANK { return !BELLS.is_sleeping(id); }
-            ADMISSION[id].retiring() || (ADMISSION[id].runnable() && !BELLS.is_sleeping(id)
-                && (vm != LINUX_ID || threads & (1 << (id - LINUX_ID)) != 0))
+            ADMISSION[id].retiring() || (ADMISSION[id].runnable() && !BELLS.is_sleeping(id))
         });
         if let Some(turn) = RUN_QUEUE.claim(ready, cursor) {
             let banked = turn.id();
@@ -492,6 +497,7 @@ impl Monitor {
             }
             for id in i..i + allocation.counts[i] {
                 init_vcpu(&hw, i, id, pointer, allocation.quanta[i], false)?;
+                ADMISSION[id].set_context_ready(id == i);
                 ADMISSION[id].provision()?;
                 if id == i {
                     use super::allocation::Start;
@@ -685,8 +691,7 @@ fn step(
                         }
                     }
                     if !shell && matches!(nr, 56 | 60) {
-                        LIVE_THREADS
-                            .store(group.live_mask(), core::sync::atomic::Ordering::Release);
+                        publish_thread_contexts(group);
                     }
                     return Some(true);
                 }
@@ -704,7 +709,7 @@ fn step(
                     EXIT_CODES[id.min(LINUX_ID)].store(u32::from(arg as u8), core::sync::atomic::Ordering::Release);
                     group.retire_group();
                     if !shell {
-                        LIVE_THREADS.store(0, core::sync::atomic::Ordering::Release);
+                        publish_thread_contexts(group);
                     }
                 }
                 Some(alive)

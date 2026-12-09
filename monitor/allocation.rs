@@ -43,7 +43,10 @@ impl RuntimeRequest {
 
 // A slot starts vacant. Retirement is terminal until its VMCS is explicitly
 // provisioned again. Each transition is atomic with a simultaneous retirement.
-pub struct Admission(core::sync::atomic::AtomicU8);
+pub struct Admission {
+    state: core::sync::atomic::AtomicU8,
+    has_context: core::sync::atomic::AtomicBool,
+}
 impl Admission {
     const VACANT: u8 = 0;
     const RUNNABLE: u8 = 1;
@@ -51,21 +54,30 @@ impl Admission {
     const RETIRING: u8 = 3;
     pub fn request_retirement(&self) -> Option<()> {
         use core::sync::atomic::Ordering::*;
-        self.0.fetch_update(AcqRel, Acquire, |state| {
+        self.state.fetch_update(AcqRel, Acquire, |state| {
             (state != Self::VACANT).then_some(Self::RETIRING)
         }).ok().map(|_| ())
     }
-    pub fn retiring(&self) -> bool { self.0.load(core::sync::atomic::Ordering::Acquire) == Self::RETIRING }
-    pub const fn new() -> Self { Self(core::sync::atomic::AtomicU8::new(Self::VACANT)) }
+    pub fn retiring(&self) -> bool { self.state.load(core::sync::atomic::Ordering::Acquire) == Self::RETIRING }
+    pub const fn new() -> Self { Self { state: core::sync::atomic::AtomicU8::new(Self::VACANT), has_context: core::sync::atomic::AtomicBool::new(false) } }
     pub fn provision(&self) -> Option<()> {
         use core::sync::atomic::Ordering::*;
-        self.0.compare_exchange(Self::VACANT, Self::RUNNABLE, AcqRel, Acquire).ok().map(|_| ())
+        self.state.compare_exchange(Self::VACANT, Self::RUNNABLE, AcqRel, Acquire).ok().map(|_| ())
     }
-    pub fn retire(&self) { self.0.store(Self::VACANT, core::sync::atomic::Ordering::Release); }
-    pub fn runnable(&self) -> bool { self.0.load(core::sync::atomic::Ordering::Acquire) == Self::RUNNABLE }
+    pub fn retire(&self) {
+        self.set_context_ready(false);
+        self.state.store(Self::VACANT, core::sync::atomic::Ordering::Release);
+    }
+    pub fn set_context_ready(&self, ready: bool) {
+        self.has_context.store(ready, core::sync::atomic::Ordering::Release);
+    }
+    pub fn runnable(&self) -> bool {
+        use core::sync::atomic::Ordering::Acquire;
+        self.state.load(Acquire) == Self::RUNNABLE && self.has_context.load(Acquire)
+    }
     pub fn activate(&self, enabled: bool) -> Option<()> {
         use core::sync::atomic::Ordering::*;
-        self.0.fetch_update(AcqRel, Acquire, |state| {
+        self.state.fetch_update(AcqRel, Acquire, |state| {
             matches!(state, Self::RUNNABLE | Self::SUSPENDED).then_some(if enabled { Self::RUNNABLE } else { Self::SUSPENDED })
         }).ok().map(|_| ())
     }
@@ -143,6 +155,19 @@ pub fn install_reply_sources<const S: usize, const M: usize>(
 mod tests {
     use super::*;
     #[test]
+    fn publishing_a_context_cannot_resume_a_suspended_vcpu() {
+        let slot = Admission::new();
+        slot.provision().unwrap();
+        assert!(!slot.runnable());
+        slot.activate(false).unwrap();
+        slot.set_context_ready(true);
+        assert!(!slot.runnable());
+        slot.activate(true).unwrap();
+        assert!(slot.runnable());
+        slot.set_context_ready(false);
+        assert!(!slot.runnable());
+    }
+    #[test]
     fn runtime_creation_requires_a_secondary_slot_in_the_scheduling_grant() {
         let mut caps = Space::<2>::new();
         caps.install(1, Right::Schedule { vm: 4, vcpus: 3, cores: 1 }).unwrap();
@@ -169,6 +194,7 @@ mod tests {
         let slot = Admission::new();
         assert!(slot.request_retirement().is_none());
         slot.provision().unwrap();
+        slot.set_context_ready(true);
         slot.activate(false).unwrap();
         slot.request_retirement().unwrap();
         assert!(slot.retiring());
@@ -183,6 +209,7 @@ mod tests {
         let slot = Admission::new();
         assert_eq!(slot.activate(true), None);
         slot.provision().unwrap();
+        slot.set_context_ready(true);
         assert!(slot.runnable());
         slot.activate(false).unwrap();
         assert!(!slot.runnable());
