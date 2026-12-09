@@ -47,9 +47,7 @@ pub fn run() -> ! {
             assert_eq!(__cpuid_count(op + slot as u32, value).eax, 0);
         }
     }
-    #[cfg(linux_diagnostic)]
-    assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE, abi::DEVICE_SLOT as u32).eax, u32::MAX);
-    assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE + 2, abi::DEVICE_SLOT as u32).eax, 0);
+    if counts[2] != 0 { assert_eq!(__cpuid_count(abi::SUSPEND + 2, 0).eax, 0); }
     let variants: &[(u32, u64)] = if sql_test {
         &[(0, boot::SQL_RECOVERY), (3, boot::SQL_WRITER)]
     } else if option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") {
@@ -88,6 +86,12 @@ pub fn run() -> ! {
         grant_reply(crate::link::channel::THREAD_SLOTS as u32 - 1, 3, 0);
     }
     __cpuid_count(abi::READY, 0);
+    if counts[2] != 0 {
+        #[cfg(linux_diagnostic)]
+        assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE, abi::DEVICE_SLOT as u32).eax, u32::MAX);
+        assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE + 2, abi::DEVICE_SLOT as u32).eax, 0);
+        assert_eq!(__cpuid_count(abi::RESUME + 2, 0).eax, 0);
+    }
     create_suspended(1);
     assert_eq!(__cpuid_count(abi::RESUME + 1, 0).eax, 0);
     if !sql_test && counts[0] != 0 {

@@ -142,14 +142,17 @@ mod config {
             (index < 4 && FUNCTIONS.load(Relaxed) & (1 << index) != 0)
                 .then(|| Self(NIC.load(Relaxed) as u16 + index))
         }
-        pub(super) fn command(&self, enable: bool) {
+        pub(super) fn command(&self, mode: DeviceAccess) {
             PORTS.wait(|ports| {
                 let old = ports.read(self.0, COMMAND) as u16;
-                let bits = if enable && self.0 == NIC.load(Relaxed) as u16 {
-                    (old | INTX_DISABLE | MEMORY_SPACE | BUS_MASTER) & !IO_SPACE
-                } else {
-                    (old | INTX_DISABLE) & !(IO_SPACE | MEMORY_SPACE | BUS_MASTER)
-                };
+                let decode = if self.0 == NIC.load(Relaxed) as u16 {
+                    match mode {
+                        DeviceAccess::Disabled => 0,
+                        DeviceAccess::Registers => MEMORY_SPACE,
+                        DeviceAccess::Dma => MEMORY_SPACE | BUS_MASTER,
+                    }
+                } else { 0 };
+                let bits = ((old | INTX_DISABLE) & !(IO_SPACE | MEMORY_SPACE | BUS_MASTER)) | decode;
                 ports.write(self, ConfigWrite::Command(bits));
             });
         }
@@ -174,9 +177,11 @@ mod config {
     }
 }
 use config::{pci, NicFunction};
-pub fn command(enable: bool) {
+#[derive(Clone, Copy)]
+pub enum DeviceAccess { Disabled, Registers, Dma }
+pub fn command(mode: DeviceAccess) {
     for function in (0..4).filter_map(NicFunction::discovered) {
-        function.command(enable);
+        function.command(mode);
     }
 }
 // Called after firmware exit with I/O, memory decoding and bus mastering disabled.

@@ -193,7 +193,7 @@ fn run_core(
                         // Keep failed VMCS storage pinned and re-establish the domain.
                         previous = None;
                         if role == Role::Nic {
-                            platform::command(false);
+                            platform::command(platform::DeviceAccess::Disabled);
                         }
                     }
                 }
@@ -315,13 +315,6 @@ impl Manager {
             let value = self.cpu.regs.gpr[2] as u32;
             let result = if matches!(op & !255, GRANT | REVOKE) {
                 self.transfer(op, value)
-            } else if !sealed && op & !255 == ASSIGN_DEVICE {
-                let ns = u64::from(op & 255);
-                match self.authority.get(ns) {
-                    Some(Right::Namespace(vm)) => CAPS[vm].wait(|dest|
-                        super::capability::assign_device(&mut self.authority, ns, value as usize, vm, dest)).map(|()| 0),
-                    _ => None,
-                }
             } else if !sealed && op == SEAL_ALLOCATION && allocation.ready() {
                 let mut created = [false; VCPUS];
                 for (vm, count) in allocation.counts.iter().copied().enumerate() {
@@ -428,6 +421,19 @@ impl Manager {
                 QUANTA.get(vm)?.store(ticks, core::sync::atomic::Ordering::Release);
                 0
             }
+            None if op & !255 == ASSIGN_DEVICE => {
+                let ns = u64::from(op & 255);
+                match self.authority.get(ns) {
+                    Some(Right::Namespace(vm)) if ROLES[vm] == Role::Nic && REMAINING[vm].load(Relaxed) != 0 =>
+                        CAPS[vm].wait(|dest| {
+                            super::capability::assign_device(&mut self.authority, ns, value as usize, vm, dest)?;
+                            // The BSP enters the scheduler only after installing this NIC's DMA domain.
+                            platform::command(platform::DeviceAccess::Dma);
+                            Some(())
+                        }).map_or(u32::MAX, |()| 0),
+                    _ => u32::MAX,
+                }
+            }
             None if matches!(op & !255, BIND_REPLY | UNBIND_REPLY) => self.reply_binding(op, value).unwrap_or(u32::MAX),
             None if matches!(op & !255, GRANT | REVOKE) => self.transfer(op, value).unwrap_or(u32::MAX),
             None => u32::MAX,
@@ -500,13 +506,13 @@ pub fn run() -> ! {
         domain: vtd::Domain::new(),
     };
     monitor.start();
-    platform::command(false);
+    platform::command(platform::DeviceAccess::Disabled);
     // Hardware can still hold addresses into this frame after a failed start.
     crate::cpu::halt(&monitor)
 }
 impl Monitor {
     fn start(&mut self) -> Option<()> {
-        platform::command(false);
+        platform::command(platform::DeviceAccess::Disabled);
         platform::isolate_port()?;
         let bar = platform::aperture()?;
         let hw = vmx::Hardware::enable(&mut self.vmxon, &mut self.tss, &crate::cpu::GDT)?;
@@ -521,7 +527,6 @@ impl Monitor {
             if allocation.counts[i] == 0 { continue; }
             let (size, pointer) = initialize_image(i, allocation.arguments[i])?;
             if role == Role::Nic {
-                if CAPS[i].wait(|s| s.get(0)) != Some(Right::Device) { return None; }
                 dma_size = size;
             }
             for id in i..i + allocation.counts[i] {
@@ -554,7 +559,7 @@ impl Monitor {
             }
         }
         if dma_size == 0 { return serve_core(0, &hw, None); }
-        platform::command(true);
+        platform::command(platform::DeviceAccess::Registers);
         let mut device = nic::Device::open(bar)?;
         serve_core(0, &hw, Some(&mut device))
     }
@@ -949,7 +954,7 @@ fn step(
         }
         cpu.alive = false;
         if role == Role::Nic {
-            platform::command(false);
+            platform::command(platform::DeviceAccess::Disabled);
         }
     }
     Some(())
