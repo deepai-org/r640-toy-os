@@ -583,8 +583,14 @@ impl Files {
         Self::write_stat(out, 0, inode, mode, len)
     }
 
+    pub fn package_open(dir: u64, path: &[u8], flags: u64) -> Option<Result<u64, i64>> {
+        if dir as u32 != AT_FDCWD || path.len() >= 256 { return None; }
+        let index = package::PACKAGE_META.iter().position(|(name, _)| name.as_bytes() == path)?;
+        Some(if flags & !(0x80000 | 0x8000) == 0 { Ok(index as u64) } else { Err(-13) })
+    }
+
     pub fn package_stat(index: u64, out: &mut [u8]) -> i64 {
-        let Some(&len) = package::PACKAGE_SIZES.get(index as usize) else { return -9; };
+        let Some(&(_, len)) = package::PACKAGE_META.get(index as usize) else { return -9; };
         Self::write_stat(out, 2, index + 1, 0o100444, len)
     }
 
@@ -604,6 +610,10 @@ impl Files {
 fn packaged_stat_preserves_the_linux_record_layout() {
     let mut record = [0xff; 144];
     for (index, (_, data)) in package::FILES.iter().enumerate() {
+        let name = package::FILES[index].0.as_bytes();
+        assert_eq!(Files::package_open(u64::from(AT_FDCWD), name, 0x80000), Some(Ok(index as u64)));
+        assert_eq!(Files::package_open(u64::from(AT_FDCWD), name, 2), Some(Err(-13)));
+        assert_eq!(Files::package_open(3, name, 0), None);
         assert_eq!(Files::package_stat(index as u64, &mut record), 0);
         let mut expected = [0u8; 144];
         expected[..8].copy_from_slice(&2u64.to_le_bytes());

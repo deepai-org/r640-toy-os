@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 use super::memory::{workload::FILES, Ram};
-use super::socket_abi::{CLOSE, OPENAT, PREAD, READ};
+use super::socket_abi::{CLOSE, PREAD, READ};
 use core::sync::atomic::{AtomicUsize, Ordering::{Acquire, AcqRel, Relaxed, Release}};
 
 // This range sits between the sibling filesystem and epoll descriptor ranges.
@@ -18,7 +18,7 @@ impl Descriptors {
         }
     }
 
-    fn open(&self, index: usize) -> Result<usize, i32> {
+    pub(super) fn open(&self, index: usize) -> Result<usize, i32> {
         // Reserve before initializing the cursor. Readers cannot resolve the
         // reserved sentinel to a package entry.
         let i = self.files.iter().position(|fd|
@@ -51,22 +51,11 @@ pub(super) fn descriptor(ram: &Ram, fd: u64) -> Option<(usize, usize)> {
 }
 
 pub fn syscall(ram: &Ram, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>> {
-    if FILES.is_empty() || !matches!(nr, OPENAT | CLOSE | READ | PREAD | 9) {
+    if FILES.is_empty() || !matches!(nr, CLOSE | READ | PREAD | 9) {
         return None;
     }
     let [a, b, c, d, e, f] = args;
     let table = &ram.6;
-    if nr == OPENAT && a as i32 == -100 {
-        let mut path = [0; 256];
-        let n = name_at(ram, b as usize, &mut path)?;
-        let index = FILES
-            .iter()
-            .position(|(name, _)| name.as_bytes() == &path[..n])?;
-        if c & !(0x80000 | 0x8000) != 0 {
-            return Some(Err(13));
-        }
-        return Some(table.open(index));
-    }
     let fd = if nr == 9 { e } else { a };
     let (i, index) = descriptor(ram, fd)?;
     let entry = &table.files[i];

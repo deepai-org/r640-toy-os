@@ -57,6 +57,7 @@ pub fn cpuid(leaf: u32) -> [u32; 4] {
 enum Reply {
     StreamMessage { header: usize, dst: usize, capacity: usize },
     Scalar,
+    Open,
     Connect,
     Select {
         ptr: [usize; 3],
@@ -250,7 +251,16 @@ impl Process {
                     true
                 }
                 Reply::Connect => ret == 0 && data.is_empty(),
-                Reply::Scalar => data.is_empty(),
+                Reply::Open if !data.is_empty() => {
+                    // A package reply names one entry in this image's immutable manifest.
+                    let Ok(bytes) = <[u8; 8]>::try_from(data) else { return true };
+                    let index = u64::from_le_bytes(bytes) as usize;
+                    if ret == 0 && index < super::memory::workload::FILES.len() {
+                        *result = ram.6.open(index).map_or_else(|e| (-i64::from(e)) as u64, |fd| fd as u64);
+                    }
+                    return true;
+                }
+                Reply::Open | Reply::Scalar => data.is_empty(),
             }
         };
         if valid {
@@ -543,6 +553,7 @@ impl Process {
                         if packet[HEADER + i] == 0 {
                             size = HEADER + i;
                             args[2] = 0;
+                            if nr == OPENAT { expected = Reply::Open; }
                             if nr == NEWFSTATAT {
                                 args[3] = stat_flags;
                                 expected = Reply::Fixed {
@@ -935,6 +946,10 @@ mod tests {
                 0,
                 -5,
             ),
+            (Reply::Open, 16, 0, 16),
+            (Reply::Open, 0, 7, -5),
+            (Reply::Open, 1, 8, -5),
+            (Reply::Open, 0, 8, -5), // all-ones index is outside every manifest
             (Reply::Scalar, 3, 0, 3),
             (Reply::Scalar, 1, 1, -5),
             (Reply::Write { capacity: 2 }, 2, 0, 2),
@@ -945,7 +960,7 @@ mod tests {
                 pending: Some(expected),
                 socket_io: false,
             };
-            let mut packet = [0; 16];
+            let mut packet = [0xff; 16];
             packet[..8].copy_from_slice(&ret.to_le_bytes());
             let mut result = 0;
             assert!(process.complete(&RAM, &mut result, Received::Message(8 + bytes), &packet));

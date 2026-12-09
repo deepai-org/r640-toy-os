@@ -756,7 +756,15 @@ impl Sockets {
                 self.call_len = 0;
                 return None;
             }
-            OPENAT => self.files.open(fd, body, c),
+            OPENAT => match crate::files::Files::package_open(fd, body, c) {
+                Some(Ok(index)) => {
+                    self.reply[8..16].copy_from_slice(&index.to_le_bytes());
+                    copied = 8;
+                    0
+                }
+                Some(Err(errno)) => errno,
+                None => self.files.open(fd, body, c),
+            },
             PACKAGE_STAT => {
                 let ret = crate::files::Files::package_stat(fd, &mut self.reply[8..8 + STAT_BYTES]);
                 if ret == 0 { copied = STAT_BYTES; }
