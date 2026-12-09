@@ -7,6 +7,7 @@
 pub enum Right {
     Signal(usize),
     Namespace(usize),
+    Page { vm: usize, index: usize },
     Reply { mailbox: usize, vcpu: usize },
     Schedule { vm: usize, vcpus: usize, cores: u32 },
     Wait,
@@ -48,7 +49,11 @@ impl Transfer {
     pub fn resolve<const N: usize>(caller: &Space<N>, namespace: u64, operand: u32) -> Option<Self> {
         let Right::Namespace(vm) = caller.get(namespace)? else { return None };
         let right = caller.get(u64::from(operand >> 8))?;
-        if !matches!(right, Right::Wait | Right::Signal(_) | Right::Reply { .. }) { return None; }
+        match right {
+            Right::Page { vm: owner, .. } if owner == vm => (),
+            Right::Wait | Right::Signal(_) | Right::Reply { .. } => (),
+            _ => return None,
+        }
         Some(Self { vm, slot: (operand & 255) as usize, right })
     }
     pub fn apply<const N: usize>(&self, dest: &mut Space<N>, revoke: bool) -> Option<()> {

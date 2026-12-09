@@ -35,5 +35,6 @@ SECTIONS {
         . = ALIGN(4096); } :dma
     ASSERT(SIZEOF(.dma) == 0 || (rx_ring_end == 0x180100 && tx_ring_end == 0x180200 && rx_start == 0x181000 && tx_start == 0x189000 && . == 0x191000), "unexpected I350 DMA layout")
     ASSERT(. <= 0x1c0000, "DMA pool overlaps guest stack")
+    .grant_probe 0x1c0000 (NOLOAD) : { KEEP(*(.grant_probe)) } :NONE
     /DISCARD/ : { *(.eh_frame*) *(.comment*) *(.note*) }
 }

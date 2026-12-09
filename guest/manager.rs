@@ -30,6 +30,10 @@ pub fn run() -> ! {
         let signal = ((abi::SIGNAL_BASE + vm) << 8) | vm;
         assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, signal).eax, 0);
     }
+    if cfg!(linux_diagnostic) && !sql_test {
+        let operand = abi::PAGE_BASE << 8 | 1;
+        assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE, operand).eax, 0);
+    }
     let mut replies = __cpuid_count(abi::SEAL_ALLOCATION, 0).eax;
     assert_ne!(replies, u32::MAX);
     while replies != 0 {

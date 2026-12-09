@@ -39,7 +39,7 @@ static RECOVERY_THREADS: super::lock::Lock<super::threads::Threads> = super::loc
 // The initializer, interrupted writer and recovery reader each own a new
 // process image. Only the kernel guest and its RAM filesystem survive.
 static SQL_STAGE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-static LINUX_TRANSLATIONS: super::rendezvous::Rendezvous = super::rendezvous::Rendezvous::new();
+static TRANSLATIONS: [super::rendezvous::Rendezvous; 5] = [const { super::rendezvous::Rendezvous::new() }; 5];
 static LINUX_PAGES: super::memory::LinuxPages = super::memory::LinuxPages::new();
 static SHELL_PAGES: [super::memory::LinuxPages; (SSH || SQL_RECOVERY_TEST) as usize] =
     [const { super::memory::LinuxPages::new() }; (SSH || SQL_RECOVERY_TEST) as usize];
@@ -72,13 +72,18 @@ const DIAGNOSTIC: bool = matches!(option_env!("LINUX_DIAGNOSTIC"), Some(v) if ma
 use core::sync::atomic::AtomicU64;
 const CHECK_TABLES: bool = matches!(option_env!("CHECK_GUEST_TABLES"), Some(v) if matches!(v.as_bytes(), b"1"));
 const _: () = assert!(!CHECK_TABLES || DIAGNOSTIC);
-static CHECKED_EPTS: [super::lock::Lock<Ept>; if CHECK_TABLES { 5 } else { 0 }] =
-    [const { super::lock::Lock::new(Ept::new()) }; if CHECK_TABLES { 5 } else { 0 }];
+static EPTS: [super::lock::Lock<Ept>; 5] = [const { super::lock::Lock::new(Ept::new()) }; 5];
 fn check_tables(index: usize) {
     if CHECK_TABLES {
-        CHECKED_EPTS[index].wait(|ept| ept.check_isolation(&RAM[index], ROLES[index]));
+        EPTS[index].wait(|ept| ept.check_isolation(&RAM[index], ROLES[index]));
         TABLE_CHECKS.fetch_add(1, Relaxed);
     }
+}
+fn change_grant(vm: usize, index: usize, writable: Option<bool>) -> Option<()> {
+    let _closed = TRANSLATIONS.get(vm)?.stop(crate::smp::kick);
+    EPTS.get(vm)?.wait(|ept| ept.set_grant(&RAM[vm], index, writable))?;
+    check_tables(vm);
+    Some(())
 }
 static TABLE_CHECKS: AtomicU64 = AtomicU64::new(0);
 static PARKS: AtomicU64 = AtomicU64::new(0);
@@ -233,9 +238,9 @@ fn affinity(id: usize) -> usize {
     PLACEMENT[id.min(LINUX_ID)].load(core::sync::atomic::Ordering::Acquire) as usize
 }
 fn serve_core(core: usize, hw: &vmx::Hardware, mut device: Option<&mut nic::Device>) -> Option<()> {
-    // One generation per vCPU on this logical processor. The cache stays
+    // One generation per EPT on this logical processor. The cache stays
     // on the core when a pooled VMCS moves to another processor.
-    let mut ept_seen = [u64::MAX; VCPUS];
+    let mut ept_seen = [u64::MAX; ROLES.len()];
     let eligible = (0..VCPUS)
         .filter(|&id| affinity(id) & (1 << core) != 0)
         .fold(0, |mask, id| mask | (1 << id));
@@ -251,7 +256,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, mut device: Option<&mut nic::Devi
                 cpu.attach(hw)?;
             }
             cpu.set_quantum(QUANTA[id.min(LINUX_ID)].load(core::sync::atomic::Ordering::Acquire));
-            let result = step(cpu, id, device.as_deref_mut(), previous, core, &mut ept_seen[id]);
+            let result = step(cpu, id, device.as_deref_mut(), previous, core, &mut ept_seen[id.min(LINUX_ID)]);
             if migrates {
                 cpu.detach()?;
             }
@@ -272,7 +277,7 @@ static REMAINING: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
 static QUANTA: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
-struct Manager { cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::REPLY_BASE as usize + channel::THREAD_SLOTS }> }
+struct Manager { cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::PAGE_BASE as usize + ROLES.len() * super::manager_abi::PAGE_SLOTS }> }
 static MANAGER: super::lock::Lock<Manager> =
     super::lock::Lock::new(Manager { cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
@@ -283,6 +288,9 @@ impl Manager {
         for (vm, vcpus) in capacities.into_iter().enumerate() {
             let cores = if CAPS[vm].wait(|s| s.get(0)) == Some(Right::Device) { 1 }
                 else { u32::MAX >> (32 - super::CORES) };
+            for index in 0..PAGE_SLOTS {
+                self.authority.install(PAGE_BASE as usize + vm * PAGE_SLOTS + index, Right::Page { vm, index })?;
+            }
             self.authority.install(NAMESPACE_BASE as usize + vm, Right::Namespace(vm))?;
             self.authority.install(vm, Right::Schedule { vm, vcpus, cores })?;
         }
@@ -357,6 +365,8 @@ impl Manager {
         use super::allocation::RuntimeRequest;
         let result = match RuntimeRequest::decode(&self.authority, op, value) {
             Some(RuntimeRequest::Wait) => { BELLS.wait(MANAGER_VCPU); 0 }
+            Some(RuntimeRequest::Page { vm, index, writable }) =>
+                change_grant(vm, index, writable).map_or(u32::MAX, |()| 0),
             Some(RuntimeRequest::Count(vm)) =>
                 REMAINING.get(vm)?.load(core::sync::atomic::Ordering::Acquire),
             Some(RuntimeRequest::Quantum { vm, ticks }) => {
@@ -380,7 +390,6 @@ impl Manager {
 struct Monitor {
     vmxon: Table,
     tss: vmx::HostTss,
-    epts: [Ept; 5],
     domain: vtd::Domain,
 }
 // Leave room in the former EFI map for page alignment and nested monitor calls.
@@ -390,7 +399,6 @@ pub fn run() -> ! {
     let mut monitor = Monitor {
         vmxon: Table::empty(),
         tss: vmx::HostTss::new(),
-        epts: [const { Ept::new() }; 5],
         domain: vtd::Domain::new(),
     };
     monitor.start();
@@ -415,11 +423,7 @@ impl Monitor {
         let mut dma_size = 0;
         for (i, role) in ROLES.into_iter().enumerate() {
             let initialize = |ept: &mut Ept| Some((ept.init(&RAM[i], role, IMAGES[i])?, ept.pointer()));
-            let (size, pointer) = if CHECK_TABLES {
-                CHECKED_EPTS[i].wait(initialize)?
-            } else {
-                initialize(&mut self.epts[i])?
-            };
+            let (size, pointer) = EPTS[i].wait(initialize)?;
             check_tables(i);
             if role.linux_abi() {
                 for word in 0..2 {
@@ -519,16 +523,10 @@ fn step(
             }
         }
     }
-    let (reason, ring3) = if role.linux_abi() {
-        let _guest = if shell {
-            None // The shell VM has a single vCPU.
-        } else {
-            let Some(permit) = LINUX_TRANSLATIONS.enter(core) else {
-                return Some(());
-            };
-            Some(permit)
-        };
-        cpu.select()?;
+    let translations = &TRANSLATIONS[id.min(LINUX_ID)];
+    let Some(permit) = translations.enter(core) else { return Some(()); };
+    cpu.select()?;
+    if role.linux_abi() {
         if !threads.wait(|g| {
             let ready = g.prepare(slot, &mut cpu.generation, ram, &mut cpu.regs)?;
             if !ready {
@@ -561,21 +559,18 @@ fn step(
         })? {
             return Some(());
         }
-        if let Some(current) = ram.ept_generation() {
-            // INVEPT is local to a logical processor. Pooled vCPUs migrate.
-            if current != *ept_seen || current == u64::MAX {
-                vmx::invalidate_current_ept()?;
-                if DIAGNOSTIC { INVALIDATIONS.fetch_add(1, Relaxed); }
-                *ept_seen = current;
-            }
-        }
         if option_env!("LINUX_DIAGNOSTIC") == Some("1") && role == Role::Linux && id == LINUX_ID && RUN_START.load(Relaxed) == 0 {
             RUN_START.store(elapsed_ms()?.saturating_add(1), Relaxed);
         }
-        cpu.run(changed_vm)?
-    } else {
-        cpu.run(changed_vm)?
-    };
+    }
+    let current = ram.ept_generation();
+    if current != *ept_seen || current == u64::MAX {
+        vmx::invalidate_current_ept()?;
+        if DIAGNOSTIC { INVALIDATIONS.fetch_add(1, Relaxed); }
+        *ept_seen = current;
+    }
+    let (reason, ring3) = cpu.run(changed_vm)?;
+    drop(permit);
     if CHECK_TABLES && ring3 && role.linux_abi() {
         assert_eq!(vmx::read(fields::GUEST_CR3)?, memory::shim_paging::PROCESS_ROOT as u64);
     }
@@ -592,8 +587,8 @@ fn step(
         && vmx::read(fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0306;
     let stop_for_syscall = syscall_exit && !super::linux::can_run_with_peers(cpu.regs.gpr[0]);
     let mut peers = 0;
-    let _exclusive = (role == Role::Linux && (stop_for_syscall || reason == 48)).then(|| {
-        LINUX_TRANSLATIONS.stop(|mask| {
+    let _exclusive = (role.linux_abi() && (stop_for_syscall || reason == 48)).then(|| {
+        translations.stop(|mask| {
             peers = mask;
             crate::smp::kick(mask);
         })
@@ -748,6 +743,30 @@ fn step(
     }
     const CPUID_EXIT: u64 = 10;
     let caps = &CAPS[id.min(LINUX_ID)];
+    if ring3 && reason == CPUID_EXIT {
+        use super::manager_abi::{MAP_READ, MAP_WRITE, UNMAP};
+        let op = cpu.regs.gpr[0] as u32;
+        if matches!(op & !255, MAP_READ | MAP_WRITE | UNMAP) {
+            let vm = id.min(LINUX_ID);
+            let access = match op & !255 { MAP_READ => Some(false), MAP_WRITE => Some(true), _ => None };
+            // Close admission before checking the handle. An authorized call
+            // and its EPT update are serialized against capability revocation.
+            let handle = u64::from(op & 255);
+            if cpu.regs.gpr[2] != 0 || !caps.wait(|s| matches!(s.get(handle), Some(Right::Page { vm: owner, .. }) if owner == vm)) {
+                cpu.regs.gpr[..4].copy_from_slice(&[u64::from(u32::MAX), 0, 0, 0]);
+                return vmx::advance();
+            }
+            let _closed = TRANSLATIONS[vm].stop(crate::smp::kick);
+            let ok = caps.wait(|s| match s.get(handle) {
+                Some(Right::Page { vm: owner, index }) if owner == vm =>
+                    EPTS[vm].wait(|ept| ept.set_grant(ram, index, access)),
+                _ => None,
+            });
+            if ok.is_some() { check_tables(vm); }
+            cpu.regs.gpr[..4].copy_from_slice(&[if ok.is_some() { 0 } else { u64::from(u32::MAX) }, 0, 0, 0]);
+            return vmx::advance();
+        }
+    }
     if ring3 && reason == CPUID_EXIT && cpu.regs.gpr[0] as u32 == channel::DOORBELL_LEAF {
         let handled = caps.wait(|space| {
             match space.get(cpu.regs.gpr[2]) {

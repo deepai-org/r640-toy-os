@@ -10,6 +10,9 @@ use channel::{Direction, Endpoint, Page, MAX_FRAME};
 #[cfg_attr(not(test), link_section = ".ipc.rx")]
 #[cfg_attr(not(test), no_mangle)]
 pub static RX_PAGE: Page = Page::empty();
+#[cfg(all(role = "app", linux_diagnostic))]
+#[link_section = ".grant_probe"]
+pub static PROBE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 #[cfg_attr(not(test), link_section = ".ipc.tx")]
 #[cfg_attr(not(test), no_mangle)]
 pub static TX_PAGE: Page = Page::empty();

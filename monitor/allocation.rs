@@ -9,11 +9,20 @@ use super::{
 pub enum RuntimeRequest {
     Wait,
     Count(usize),
+    Page { vm: usize, index: usize, writable: Option<bool> },
     Quantum { vm: usize, ticks: u32 },
 }
 
 impl RuntimeRequest {
     pub fn decode<const S: usize>(space: &Space<S>, op: u32, value: u32) -> Option<Self> {
+        if matches!(op & !255, MAP_READ | MAP_WRITE | UNMAP) {
+            let Right::Namespace(vm) = space.get(u64::from(op & 255))? else { return None };
+            let Right::Page { vm: owner, index } = space.get(u64::from(value))? else { return None };
+            if vm != owner || index >= PAGE_SLOTS { return None; }
+            return Some(Self::Page { vm, index, writable: match op & !255 {
+                MAP_READ => Some(false), MAP_WRITE => Some(true), _ => None,
+            }});
+        }
         match (op & !255, space.get(u64::from(op & 255))?) {
             (WAIT, Right::Wait) => Some(Self::Wait),
             (REMAINING_COUNT, Right::Schedule { vm, .. }) => Some(Self::Count(vm)),
@@ -80,6 +89,18 @@ pub fn install_reply_sources<const S: usize, const M: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_mapping_requires_the_matching_namespace_and_owned_frame() {
+        let mut caps = Space::<4>::new();
+        caps.install(0, Right::Namespace(3)).unwrap();
+        caps.install(1, Right::Namespace(1)).unwrap();
+        caps.install(2, Right::Page { vm: 3, index: 2 }).unwrap();
+        for (op, writable) in [(MAP_READ, Some(false)), (MAP_WRITE, Some(true)), (UNMAP, None)] {
+            assert_eq!(RuntimeRequest::decode(&caps, op, 2), Some(RuntimeRequest::Page { vm: 3, index: 2, writable }));
+            assert_eq!(RuntimeRequest::decode(&caps, op | 1, 2), None);
+            assert_eq!(RuntimeRequest::decode(&caps, op, 3), None);
+        }
+    }
     #[test]
     fn only_allocated_recipients_get_reply_sources_and_conflicts_roll_back_the_batch() {
         let mut caps = Space::<20>::new();

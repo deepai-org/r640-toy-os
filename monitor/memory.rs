@@ -64,7 +64,6 @@ struct FileViews {
     data: [LeafTable; FILE_BANKS],
     exec: [LeafTable; FILE_BANKS],
     active: AtomicBool,
-    generation: AtomicU64,
 }
 impl FileViews {
     const fn new() -> Self {
@@ -72,18 +71,17 @@ impl FileViews {
             data: [const { LeafTable::empty() }; FILE_BANKS],
             exec: [const { LeafTable::empty() }; FILE_BANKS],
             active: AtomicBool::new(false),
-            generation: AtomicU64::new(0),
         }
     }
 
-    fn protect(&self, page: usize, physical: OwnedPage, execute: bool) {
+    fn protect(&self, page: usize, physical: OwnedPage, execute: bool) -> bool {
         let bank = page / STACK_TOP;
         let slot = page % STACK_TOP / PAGE;
         let data = &self.data[bank].0[slot];
         let exec = &self.exec[bank].0[slot];
 
         let alias = if execute { physical.leaf(Perms::Execute) } else { EptLeaf::EMPTY };
-        if exec.get() == alias { return; }
+        if exec.get() == alias { return false; }
         if execute {
             data.set(physical.leaf(Perms::Read));
             exec.set(physical.leaf(Perms::Execute));
@@ -91,13 +89,7 @@ impl FileViews {
             exec.set(EptLeaf::EMPTY);
             data.set(physical.leaf(Perms::Write));
         }
-        // Mapping writers hold the translation rendezvous. Saturation forces
-        // every later entry to invalidate instead of reusing an old generation.
-        self.changed();
-    }
-    fn changed(&self) {
-        let generation = self.generation.load(Relaxed);
-        self.generation.store(generation.saturating_add(1), core::sync::atomic::Ordering::Release);
+        true
     }
 }
 #[repr(C, align(4096))]
@@ -129,6 +121,7 @@ pub struct Ram(
     AtomicUsize, // initial process break
     AtomicUsize, // current process break
     pub(super) super::package::Descriptors,
+    AtomicU64, // EPT generation for this VM, including native images
 );
 const LINUX_SP: usize = STACK_TOP - 8192;
 pub const LINUX_RANDOM: usize = LINUX_SP + 384;
@@ -152,6 +145,7 @@ impl Ram {
             AtomicUsize::new(0),
             AtomicUsize::new(0),
             super::package::Descriptors::new(),
+            AtomicU64::new(0),
         )
     }
     pub const fn with_linux_pages(high: &'static LinuxPages) -> Self {
@@ -239,7 +233,7 @@ impl Ram {
             _ => data.0[i].set(backing.leaf(Perms::Write)),
         }
         self.word(JIT_PT + i * 8, pte);
-        high.3.changed();
+        self.mapping_changed();
     }
     pub fn code_fault(&self, physical: usize, access: u64) -> bool {
         if !NODE || self.3.is_none() {
@@ -337,17 +331,20 @@ impl Ram {
         self.3.map(|high| &high.3).filter(|v| v.active.load(Relaxed))
     }
 
-    pub fn ept_generation(&self) -> Option<u64> {
-        let high = self.3?;
-        if !NODE && !self.has_file_views() { return None; }
-        Some(high.3.generation.load(core::sync::atomic::Ordering::Acquire))
+    pub fn ept_generation(&self) -> u64 {
+        self.7.load(core::sync::atomic::Ordering::Acquire)
+    }
+    fn mapping_changed(&self) {
+        // EPT writers are serialized by this VM's translation rendezvous.
+        // Saturation permanently forces a local invalidation before re-entry.
+        self.7.store(self.7.load(Relaxed).saturating_add(1), core::sync::atomic::Ordering::Release);
     }
 
     pub fn has_file_views(&self) -> bool { self.file_views().is_some() }
 
     fn revoke_file_exec(&self, page: usize) {
         if let (Some(views), Some(physical)) = (self.file_views(), OwnedPage::ram(self, page)) {
-            views.protect(page, physical, false);
+            if views.protect(page, physical, false) { self.mapping_changed(); }
         }
     }
 
@@ -415,7 +412,7 @@ impl Ram {
         self.write(dest, &source[..source.len().min(size)]);
         for page in (dest..dest + size).step_by(PAGE) {
             if prot == 5 {
-                self.file_views().ok_or(22)?.protect(page, OwnedPage::ram(self, page).ok_or(12)?, true);
+                if self.file_views().ok_or(22)?.protect(page, OwnedPage::ram(self, page).ok_or(12)?, true) { self.mapping_changed(); }
             }
             self.anon_protection(page, prot);
         }
@@ -617,8 +614,28 @@ impl Ept {
     pub fn pointer(&self) -> u64 {
         self.root.addr() | (3 << 3) | 6
     }
+    // The caller holds this VM's translation rendezvous. The reserved frame
+    // remains owned by this RAM even while unmapped, and has no DMA grant.
+    pub fn set_grant(&self, ram: &Ram, index: usize, writable: Option<bool>) -> Option<()> {
+        use super::manager_abi::{PAGE_SLOTS, PAGE_WINDOW};
+        if index >= PAGE_SLOTS { return None; }
+        let address = PAGE_WINDOW + index * PAGE;
+        let page = address / PAGE;
+        let leaf = &self.ram[0].0[page];
+        let next = match writable {
+            Some(write) => OwnedPage::ram(ram, address)?.leaf(if write { Perms::Write } else { Perms::Read }),
+            None => EptLeaf::EMPTY,
+        };
+        if next == leaf.get() { return Some(()); }
+        leaf.set(next);
+        ram.1[page].store((next.bits() & 7) as u8, Relaxed);
+        ram.mapping_changed();
+        Some(())
+    }
     fn map(&mut self, ram: &Ram, addr: usize, end: usize, perms: Perms) -> Option<()> {
-        if addr % PAGE != 0
+        use super::manager_abi::{PAGE_SLOTS, PAGE_WINDOW};
+        if (addr < PAGE_WINDOW + PAGE_SLOTS * PAGE && end > PAGE_WINDOW)
+            || addr % PAGE != 0
             || end > ram.limit()
             || addr >= end
             || (end > STACK_TOP && addr < HIGH_BASE)

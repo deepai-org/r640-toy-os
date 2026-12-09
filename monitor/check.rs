@@ -26,6 +26,31 @@ mod vtd;
 use memory::{Ept, Ram, DMA, ENTRY, PAGE, STACK_TOP};
 
 #[test]
+fn reserved_page_permissions_follow_the_grant_and_retain_private_contents() {
+    use manager_abi::{PAGE_SLOTS, PAGE_WINDOW};
+    static RAM: Ram = Ram::new();
+    let mut ept = Ept::new();
+    let role = channel::Role::Manager;
+    ept.init(&RAM, role, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf"))).unwrap();
+    assert_eq!(ept.permissions(PAGE_WINDOW), 0);
+    assert_eq!(ept.set_grant(&RAM, PAGE_SLOTS, Some(true)), None);
+    for (i, (access, rights)) in [(Some(true), 3), (Some(false), 1), (None, 0)].into_iter().enumerate() {
+        ept.set_grant(&RAM, 0, access).unwrap();
+        assert_eq!(ept.permissions(PAGE_WINDOW), rights);
+        assert_eq!(RAM.user_range(PAGE_WINDOW, 1, false), access.is_some());
+        assert_eq!(RAM.user_range(PAGE_WINDOW, 1, true), access == Some(true));
+        assert_eq!(ept.permissions(PAGE_WINDOW + PAGE), 0);
+        if i == 0 { assert!(RAM.write(PAGE_WINDOW, &[42])); }
+        let mut value = [0];
+        assert!(RAM.read(PAGE_WINDOW, &mut value));
+        assert_eq!(value, [42]);
+        ept.set_grant(&RAM, 0, access).unwrap();
+        assert_eq!(RAM.ept_generation(), i as u64 + 1);
+        ept.check_isolation(&RAM, role);
+    }
+}
+
+#[test]
 fn first_guest_has_private_code_stack_and_no_channel_grants() {
     static RAM: Ram = Ram::new();
     let mut ept = Ept::new();
@@ -267,9 +292,9 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert_ne!(rip, values[9]);
                 assert_eq!(ept.permissions(values[9] as usize), 5);
                 assert_eq!(values[4], 56);
-                let initial = ram.ept_generation().unwrap();
+                let initial = ram.ept_generation();
                 let addr = ram.map_file(loader, PAGE, 0, PAGE, 5, false).unwrap();
-                assert_eq!(ram.ept_generation(), Some(initial + 1));
+                assert_eq!(ram.ept_generation(), initial + 1);
                 ept.check_isolation(ram, role);
                 let mut first = [0; 8];
                 assert!(ram.read(addr, &mut first));
@@ -286,10 +311,10 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 ram.change_anonymous(addr, PAGE, Some(3)).unwrap();
                 assert_eq!((ept.permissions(addr), ept.permissions(alias)), (3, 0));
                 assert!(ram.user_range(addr, 1, true) && ram.write(addr, &[0x42]));
-                assert_eq!(ram.ept_generation(), Some(initial + 2));
+                assert_eq!(ram.ept_generation(), initial + 2);
                 ept.check_isolation(ram, role);
                 ram.change_anonymous(addr, PAGE, Some(1)).unwrap();
-                assert_eq!(ram.ept_generation(), Some(initial + 2));
+                assert_eq!(ram.ept_generation(), initial + 2);
                 assert_eq!(entry(0x6000 + addr / PAGE * 8) & !4095, addr as u64);
                 assert_eq!(ept.permissions(alias), 0);
                 assert!(!ram.user_range(addr, 1, true));

@@ -7,7 +7,30 @@ use crate::link::{
 
 // The monitor starts this entire guest at CPL3. Its only endpoint is the
 // kernel service, and its protocol exposes only length and prefix.
+#[cfg(linux_diagnostic)]
+#[path = "../monitor/manager_abi.rs"]
+#[allow(dead_code)]
+mod abi;
+#[cfg(linux_diagnostic)]
+use crate::link::PROBE;
+
 pub fn run() -> ! {
+    #[cfg(linux_diagnostic)]
+    {
+        use core::arch::x86_64::__cpuid_count;
+        use core::sync::atomic::Ordering::Relaxed;
+        assert_eq!(core::ptr::addr_of!(PROBE) as usize, abi::PAGE_WINDOW);
+        let map = |op| assert_eq!(__cpuid_count(op + 1, 0).eax, 0);
+        map(abi::MAP_WRITE);
+        PROBE.store(0xb017, Relaxed);
+        map(abi::MAP_READ);
+        assert_eq!(PROBE.load(Relaxed), 0xb017);
+        map(abi::UNMAP);
+        map(abi::MAP_READ);
+        assert_eq!(PROBE.load(Relaxed), 0xb017);
+        map(abi::UNMAP);
+    }
+
     let mut kernel = Link::first();
     let mut reply = [0; RESPONSE_BYTES];
     loop {

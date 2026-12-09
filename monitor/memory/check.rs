@@ -148,6 +148,13 @@ impl Ept {
                 } else {
                     self.ram[bank].0[i].get().bits()
                 };
+                use super::super::manager_abi::{PAGE_SLOTS, PAGE_WINDOW};
+                if (PAGE_WINDOW..PAGE_WINDOW + PAGE_SLOTS * PAGE).contains(&gpa) {
+                    let rights = ram.1[gpa / PAGE].load(Relaxed);
+                    assert!(matches!(rights, 0 | 1 | 3));
+                    assert_eq!(leaf, if rights == 0 { 0 } else { ram.physical(gpa).unwrap() | WB | u64::from(rights) });
+                    continue;
+                }
                 if base == 0 {
                     if let Some(expected) = mailbox[i] {
                         assert_eq!(leaf, expected);
