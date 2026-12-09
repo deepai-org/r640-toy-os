@@ -71,6 +71,16 @@ pub const LINUX_END: usize = if NODE {
 } else {
     48 << 20
 };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapBudget(usize);
+impl HeapBudget {
+    pub const FULL: Self = Self(LINUX_END - HIGH_BASE);
+    pub fn pages(count: u32) -> Option<Self> {
+        let bytes = (count as usize).checked_mul(PAGE)?;
+        (bytes <= Self::FULL.0).then_some(Self(bytes))
+    }
+}
+
 const JIT_BYTES: usize = if NODE { jit::BACKED } else { 0 };
 // One guest page table covers the entire physically backed code window.
 const JIT_PT: usize = 0x50000;
@@ -347,11 +357,8 @@ impl Ram {
             STACK_TOP
         }
     }
-    pub fn set_heap_pages(&self, pages: u32) -> Option<()> {
-        let bytes = (pages as usize).checked_mul(PAGE)?;
-        if self.4.load(Relaxed) != 0 || bytes > LINUX_END - HIGH_BASE { return None; }
-        self.8.store(bytes, Relaxed);
-        Some(())
+    pub fn set_heap_budget(&self, budget: HeapBudget) {
+        self.8.store(budget.0, Relaxed);
     }
     fn heap_end(&self) -> usize {
         self.4.load(Relaxed).saturating_add(self.8.load(Relaxed)).min(self.limit())

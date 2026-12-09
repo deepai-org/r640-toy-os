@@ -642,8 +642,8 @@ fn physical_bank_assignment_has_one_owner() {
 fn workload_heap_grant_bounds_both_linux_allocations_and_ept_backing() {
     static HIGH: memory::LinuxPages = memory::LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
-    assert!(RAM.set_heap_pages(u32::MAX).is_none());
-    RAM.set_heap_pages(3).unwrap();
+    assert!(memory::HeapBudget::pages(u32::MAX).is_none());
+    RAM.set_heap_budget(memory::HeapBudget::pages(3).unwrap());
     let mut ept = Ept::new();
     ept.init(&RAM, channel::Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
     let start = RAM.program_break(0);

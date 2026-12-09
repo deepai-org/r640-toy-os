@@ -330,7 +330,10 @@ impl Manager {
                 } else {
                     let _closed = TRANSLATIONS[vm].stop(crate::smp::kick);
                     let pointer = if primary {
-                        if let Some(reservation) = self.banks[vm].take() { RAM[vm].assign_bank(reservation.bank)?; }
+                        if let Some(reservation) = self.banks[vm].take() {
+                            RAM[vm].assign_bank(reservation.bank)?;
+                            RAM[vm].set_heap_budget(reservation.heap);
+                        }
                         let (size, pointer) = initialize_image(vm, u32::from(argument))?;
                         if ROLES[vm] == Role::Nic { self.dma_size = size; }
                         if vm == LINUX_ID { THREADS.wait(|threads| threads.limit_before_start(1))?; }
@@ -358,9 +361,10 @@ impl Manager {
             Some(RuntimeRequest::ExitStatus(vm)) => EXIT_CODES[vm].load(core::sync::atomic::Ordering::Acquire),
             Some(RuntimeRequest::Count(vm)) =>
                 REMAINING.get(vm)?.load(core::sync::atomic::Ordering::Acquire),
-            Some(RuntimeRequest::HeapPages { vm, pages }) if self.banks[vm].is_some() =>
-                RAM[vm].set_heap_pages(pages).map_or(u32::MAX, |()| 0),
-            Some(RuntimeRequest::HeapPages { .. }) => u32::MAX,
+            Some(RuntimeRequest::HeapPages { vm, pages }) => match (self.banks[vm].as_mut(), memory::HeapBudget::pages(pages)) {
+                (Some(reservation), Some(budget)) => { reservation.heap = budget; 0 }
+                _ => u32::MAX,
+            },
             Some(RuntimeRequest::Capacity(count)) => u32::try_from(count).ok()?,
             // Once a VMCS is attached to a core, changing its affinity requires
             // an explicit detach on that core. Placement is fixed at creation.

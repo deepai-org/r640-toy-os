@@ -64,13 +64,13 @@ pub fn assign_device<const S: usize, const D: usize>(
 // While a bank is reserved, its capability lives here and the physical pages
 // remain unbound. Taking the reservation at image creation makes it permanent.
 #[derive(Clone, Copy)]
-pub struct BankReservation { pub bank: usize, handle: usize }
+pub struct BankReservation { pub bank: usize, handle: usize, pub heap: super::memory::HeapBudget }
 impl BankReservation {
     pub fn reserve<const N: usize>(slot: &mut Option<Self>, issuer: &mut Space<N>, handle: usize) -> Option<()> {
         if slot.is_some() { return None; }
         let right @ Right::MemoryBank(bank) = issuer.get(handle as u64)? else { return None };
         issuer.remove(handle, right)?;
-        *slot = Some(Self { bank, handle });
+        *slot = Some(Self { bank, handle, heap: super::memory::HeapBudget::FULL });
         Some(())
     }
     pub fn cancel<const N: usize>(slot: &mut Option<Self>, issuer: &mut Space<N>, handle: usize) -> Option<()> {
@@ -112,6 +112,21 @@ impl Transfer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancelling_a_bank_discards_its_heap_budget_only_on_success() {
+        use super::super::memory::HeapBudget;
+        let mut issuer = Space::<2>::new();
+        issuer.install(1, Right::MemoryBank(0)).unwrap();
+        let mut slot = None;
+        BankReservation::reserve(&mut slot, &mut issuer, 1).unwrap();
+        let small = HeapBudget::pages(1).unwrap();
+        slot.as_mut().unwrap().heap = small;
+        assert!(BankReservation::cancel(&mut slot, &mut issuer, 0).is_none());
+        assert_eq!(slot.unwrap().heap, small);
+        BankReservation::cancel(&mut slot, &mut issuer, 1).unwrap();
+        BankReservation::reserve(&mut slot, &mut issuer, 1).unwrap();
+        assert_eq!(slot.unwrap().heap, HeapBudget::FULL);
+    }
     #[test]
     fn device_assignment_is_bound_to_the_dma_owner_and_consumed_on_success() {
         let mut issuer = Space::<3>::new();
