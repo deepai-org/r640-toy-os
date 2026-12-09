@@ -15,7 +15,17 @@ pub struct ThreadContext {
 pub type SignalAction = [u8; 32];
 pub const SIGNAL_COUNT: usize = 64;
 // Supervisor-only guest address, privately backed for each Linux VM.
-pub const SIGNAL_ACTIONS: usize = 0x91000;
+pub const LARGE_PREFORK: bool = match option_env!("LINUX_PREFORK_MIB") {
+    None => false,
+    Some(value) => match value.as_bytes() {
+        b"128" => false,
+        b"448" => true,
+        _ => panic!("unsupported prefork memory size"),
+    }
+};
+// Leave room below the shim for one leaf table per 2 MiB of workload memory.
+pub const SHIM_ENTRY: usize = if LARGE_PREFORK { 0xe8000 } else { 0x80000 };
+pub const SIGNAL_ACTIONS: usize = SHIM_ENTRY + 17 * 4096;
 pub type Dispositions = [SignalAction; SIGNAL_COUNT];
 pub fn action_offset(signal: u64, installing: bool) -> Option<usize> {
     if installing && matches!(signal, 9 | 19) { return None; }

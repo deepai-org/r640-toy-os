@@ -14,6 +14,7 @@ COPY monitor ./monitor
 COPY --from=linux-payload / /tmp/extra-linux/
 ARG LINUX_EXECUTABLE=httpd
 ARG LINUX_MODE=arithmetic
+ARG LINUX_PREFORK_MIB=128
 ARG LINUX_BIND=10.0.2.15
 ARG LINUX_DIAGNOSTIC=0
 ARG CHECK_GUEST_TABLES=0
@@ -43,7 +44,7 @@ RUN --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
     for socket_mode in httpd dropbearmulti; do \
         LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
     done && \
-    rustc --edition=2021 -C opt-level=2 -C debug-assertions=yes -C overflow-checks=yes --test monitor/monitor_tests.rs -o /tmp/check && /tmp/check && \
+    rustc --edition=2021 -C opt-level=2 -C debug-assertions=yes -C overflow-checks=yes --test monitor/monitor_tests.rs -o /tmp/check && RUST_MIN_STACK=8388608 /tmp/check && \
     cargo clippy --locked --release --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks -D clippy::missing_safety_doc -D clippy::multiple_unsafe_ops_per_block && \
     cargo build --locked --release --target x86_64-unknown-uefi && \
     mkdir /tmp/selected-linux && cp "$LINUX_HTTPD" /tmp/selected-linux/

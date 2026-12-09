@@ -2,6 +2,8 @@
 /* Initial non-root CPL0 entry on the private shim stack. The boot
  * record starts one page below RSP. */
 .section .text.entry,"ax"
+.global shim_load_base
+.set shim_load_base, {load_base}
 .global shim_start
 shim_start:
     mov %rdi, %r12 /* private first-thread context supplied at VM creation */

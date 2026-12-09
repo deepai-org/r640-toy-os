@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 // Guest physical address. Each workload EPT backs this page with its own RAM.
-pub const PROCESS_ROOT: usize = 0x85000;
+pub const PROCESS_ROOT: usize = super::shim_syscalls::SHIM_ENTRY + 5 * PAGE;
 
 pub const FIRST_USER_TABLE: usize = 0x6000;
 pub type LeafTable = [u64; 512];

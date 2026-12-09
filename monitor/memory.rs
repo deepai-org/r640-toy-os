@@ -32,7 +32,8 @@ pub fn clear_tid_slot(slot: usize) -> usize {
 pub fn signal_mask_slot(slot: usize) -> usize {
     shim_context(slot) + core::mem::offset_of!(super::shim_syscalls::ThreadContext, signal_mask)
 }
-pub const SHIM_ENTRY: usize = 0x80000;
+use super::shim_syscalls;
+pub use shim_syscalls::SHIM_ENTRY;
 pub const SHIM_STACK_TOP: usize = SHIM_ENTRY + 2 * PAGE;
 #[repr(C, align(4096))]
 struct SharedCode([u8; 5 * PAGE]);
@@ -66,7 +67,10 @@ const LIBRARY_BYTES: usize = include_bytes!(env!("PYTHON_ZIP")).len();
 pub(super) static JIT_PUBLISH: AtomicU64 = AtomicU64::new(0);
 pub(super) static JIT_REOPEN: AtomicU64 = AtomicU64::new(0);
 pub const NODE: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node");
-pub const LINUX_END: usize = if NODE || super::channel::PREFORK || matches!(env!("LINUX_MODE").as_bytes(), b"python-web") {
+pub const LINUX_END: usize = if shim_syscalls::LARGE_PREFORK {
+    assert!(super::channel::PREFORK);
+    448 << 20
+} else if NODE || super::channel::PREFORK || matches!(env!("LINUX_MODE").as_bytes(), b"python-web") {
     128 << 20
 } else if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server" | b"haproxy" | b"memcached") {
     64 << 20
@@ -91,8 +95,10 @@ const JIT_PT: usize = 0x50000;
 const USER_PTE: u64 = 0x67; // present, writable, user, accessed, dirty
 const STAGING_PTE: u64 = USER_PTE | (1 << 9); // software-owned marker
 
-const _: () = assert!(0x6000 + (LINUX_END / STACK_TOP) * PAGE <= JIT_PT);
+const LEAF_TABLE_END: usize = shim_paging::FIRST_USER_TABLE + LINUX_END / STACK_TOP * PAGE;
+const _: () = assert!(LEAF_TABLE_END <= SHIM_ENTRY && (!NODE || LEAF_TABLE_END <= JIT_PT));
 const FILE_BANKS: usize = if workload::FILES.is_empty() { 0 } else { LINUX_END / STACK_TOP };
+const _: () = assert!(LINUX_END / STACK_TOP + FILE_BANKS <= 512);
 const _: () = assert!(!NODE || LINUX_END / STACK_TOP + FILE_BANKS <= jit::BASE / STACK_TOP);
 
 #[repr(C, align(4096))]
@@ -134,18 +140,25 @@ impl FileViews {
         true
     }
 }
+#[cfg(test)]
+mod test_backing;
 #[repr(C, align(4096))]
 pub struct LinuxPages(
-    [AtomicU8; LINUX_END - HIGH_BASE],
+    #[cfg(not(test))] [AtomicU8; LINUX_END - HIGH_BASE],
+    #[cfg(test)] test_backing::TestBacking,
     [AtomicU8; JIT_BYTES],
     AtomicUsize,
     FileViews,
     [LeafTable; if NODE { 2 } else { 0 }],
 );
+const _: () = assert!(core::mem::offset_of!(LinuxPages, 1) % PAGE == 0);
 impl LinuxPages {
     pub const fn new() -> Self {
         Self(
+            #[cfg(not(test))]
             [const { AtomicU8::new(0) }; LINUX_END - HIGH_BASE],
+            #[cfg(test)]
+            test_backing::TestBacking::new(),
             [const { AtomicU8::new(0) }; JIT_BYTES],
             AtomicUsize::new(0),
             FileViews::new(),
