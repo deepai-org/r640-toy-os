@@ -9,6 +9,7 @@ pub enum Right {
     Retire(usize),
     Namespace(usize),
     Page { vm: usize, index: usize },
+    Mailbox(usize),
     Reply { mailbox: usize, vcpu: usize },
     Schedule { vm: usize, vcpus: usize, cores: u32 },
     Wait,

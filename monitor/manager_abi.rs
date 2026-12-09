@@ -29,3 +29,5 @@ pub const RETIRE_BASE: u32 = 40;
 pub const SET_BOOT_ARGUMENT: u32 = 0x4000_8400;
 pub const START_PARKED: u32 = 0x4000_8200;
 pub const EXIT_STATUS: u32 = 0x4000_8100;
+pub const BIND_REPLY: u32 = 0x4000_8500;
+pub const MAILBOX_BASE: u32 = 45;

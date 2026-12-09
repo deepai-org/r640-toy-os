@@ -66,12 +66,6 @@ const FUTEX_WAITING: u8 = 1;
 const FUTEX_TIMED: u8 = 2;
 static FUTEX_STATE: [core::sync::atomic::AtomicU8; VCPUS] =
     [const { core::sync::atomic::AtomicU8::new(FUTEX_IDLE) }; VCPUS];
-fn socket_vcpu(slot: usize) -> usize {
-    if slot == channel::THREAD_SLOTS - 1 && (SSH || SQL_RECOVERY_TEST) { 3 }
-    else if SQL_RECOVERY_TEST && slot == 2 { 0 }
-    else { LINUX_ID + slot }
-}
-
 const DIAGNOSTIC: bool = matches!(option_env!("LINUX_DIAGNOSTIC"), Some(v) if matches!(v.as_bytes(), b"1"));
 use core::sync::atomic::AtomicU64;
 const CHECK_TABLES: bool = matches!(option_env!("CHECK_GUEST_TABLES"), Some(v) if matches!(v.as_bytes(), b"1"));
@@ -273,7 +267,7 @@ static REMAINING: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
 static QUANTA: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
-struct Manager { created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::RETIRE_BASE as usize + ROLES.len() }> }
+struct Manager { created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::MAILBOX_BASE as usize + channel::THREAD_SLOTS }> }
 static MANAGER: super::lock::Lock<Manager> =
     super::lock::Lock::new(Manager { created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
@@ -289,6 +283,9 @@ impl Manager {
             }
             self.authority.install(NAMESPACE_BASE as usize + vm, Right::Namespace(vm))?;
             self.authority.install(vm, Right::Schedule { vm, vcpus, cores })?;
+        }
+        for mailbox in 0..channel::THREAD_SLOTS {
+            self.authority.install(MAILBOX_BASE as usize + mailbox, Right::Mailbox(mailbox))?;
         }
         for id in 0..ROLES.len() {
             self.authority.install(RETIRE_BASE as usize + id, Right::Retire(id))?;
@@ -329,17 +326,21 @@ impl Manager {
                     let bank = created.get_mut(QUEUE_BASES[vm]..QUEUE_BASES[vm + 1])?;
                     bank.get_mut(..count)?.fill(true);
                 }
-                let recipients = core::array::from_fn::<_, { channel::THREAD_SLOTS }, _>(socket_vcpu);
-                let present = super::allocation::install_reply_sources(&mut self.authority, recipients, &created)?;
                 self.created = created;
                 sealed = true;
-                Some(present)
+                Some(0)
+            } else if sealed && op & !255 == BIND_REPLY {
+                self.bind_reply(op, value)
             } else if !sealed {
                 allocation.request(&self.authority, op, value)
             } else { None }.unwrap_or(u32::MAX);
             self.cpu.regs.gpr[..4].copy_from_slice(&[u64::from(result), 0, 0, 0]);
             vmx::advance()?;
         }
+    }
+    fn bind_reply(&mut self, op: u32, value: u32) -> Option<u32> {
+        super::allocation::bind_reply(&mut self.authority, op & 255, value, &QUEUE_BASES, &self.created)?;
+        Some(0)
     }
     fn transfer(&self, op: u32, operand: u32) -> Option<u32> {
         let t = super::capability::Transfer::resolve(&self.authority, u64::from(op & 255), operand)?;
@@ -386,7 +387,6 @@ impl Manager {
                     let pointer = EPTS[vm].wait(|ept| ept.pointer());
                     init_vcpu(hw, vm, id, pointer, QUANTA[vm].load(Relaxed), true)?;
                     self.cpu.select()?; // VMCS initialization selected the new vCPU.
-                    self.authority.install(REPLY_BASE as usize + slot, Right::Reply { mailbox: slot, vcpu: id })?;
                     ADMISSION[id].provision(false, false)?;
                     self.created[id] = true;
                     let count = REMAINING[vm].fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
@@ -410,6 +410,7 @@ impl Manager {
                 QUANTA.get(vm)?.store(ticks, core::sync::atomic::Ordering::Release);
                 0
             }
+            None if op & !255 == BIND_REPLY => self.bind_reply(op, value).unwrap_or(u32::MAX),
             None if matches!(op & !255, GRANT | REVOKE) => self.transfer(op, value).unwrap_or(u32::MAX),
             None => u32::MAX,
         };

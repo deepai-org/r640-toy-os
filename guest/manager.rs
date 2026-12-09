@@ -9,6 +9,14 @@ mod policy;
 mod boot;
 use core::arch::x86_64::__cpuid_count;
 
+fn grant_reply(mailbox: u32, vm: u32, slot: u32) {
+    let binding = (abi::MAILBOX_BASE + mailbox) << 8 | slot;
+    assert_eq!(__cpuid_count(abi::BIND_REPLY + vm, binding).eax, 0);
+    let destination = crate::link::channel::SOCKET_BELL_BASE + mailbox;
+    let grant = (abi::REPLY_BASE + mailbox) << 8 | destination;
+    assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, grant).eax, 0);
+}
+
 pub fn run() -> ! {
     let mut counts = [0; policy::QUANTA.len()];
     for (slot, &quantum) in policy::QUANTA.iter().enumerate() {
@@ -59,23 +67,18 @@ pub fn run() -> ! {
         let operand = abi::PAGE_BASE << 8 | 1;
         assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE, operand).eax, 0);
     }
-    let mut replies = __cpuid_count(abi::SEAL_ALLOCATION, 0).eax;
-    assert_ne!(replies, u32::MAX);
-    while replies != 0 {
-        let mailbox = replies.trailing_zeros();
-        let source = abi::REPLY_BASE + mailbox;
-        let destination = crate::link::channel::SOCKET_BELL_BASE + mailbox;
-        assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, source << 8 | destination).eax, 0);
-        replies &= replies - 1;
+    assert_eq!(__cpuid_count(abi::SEAL_ALLOCATION, 0).eax, 0);
+    grant_reply(0, 4, 0);
+    if sql_test { grant_reply(2, 0, 0); }
+    if sql_test || option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") {
+        grant_reply(crate::link::channel::THREAD_SLOTS as u32 - 1, 3, 0);
     }
     __cpuid_count(abi::READY, 0);
     for slot in (1..counts[4]).rev() {
         assert_eq!(__cpuid_count(abi::CREATE_VCPU + 4, slot).eax, 0);
         #[cfg(linux_diagnostic)]
         assert_eq!(__cpuid_count(abi::CREATE_VCPU + 4, slot).eax, u32::MAX);
-        let source = abi::REPLY_BASE + slot;
-        let destination = crate::link::channel::SOCKET_BELL_BASE + slot;
-        assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, source << 8 | destination).eax, 0);
+        grant_reply(slot, 4, slot);
         assert_eq!(__cpuid_count(abi::RESUME + 4, slot).eax, 0);
     }
     assert_eq!(__cpuid_count(abi::RESUME + 4, 0).eax, 0);

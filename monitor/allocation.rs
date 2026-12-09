@@ -140,19 +140,17 @@ impl<const N: usize> Allocation<N> {
     }
 }
 
-// Publish a batch only after every destination slot has been validated.
-pub fn install_reply_sources<const S: usize, const M: usize>(
-    authority: &mut Space<S>, recipients: [usize; M], created: &[bool],
-) -> Option<u32> {
-    let mut next = *authority;
-    let mut present = 0u32;
-    for (mailbox, vcpu) in recipients.into_iter().enumerate() {
-        if !*created.get(vcpu)? { continue; }
-        present |= 1u32.checked_shl(mailbox.try_into().ok()?)?;
-        next.install(REPLY_BASE as usize + mailbox, Right::Reply { mailbox, vcpu })?;
-    }
-    *authority = next;
-    Some(present)
+// Both object identities come from manager capabilities. The operand names
+// a mailbox handle and a VM-local vCPU slot, never a global vCPU number.
+pub fn bind_reply<const S: usize>(
+    authority: &mut Space<S>, schedule: u32, operand: u32, bases: &[usize], created: &[bool],
+) -> Option<()> {
+    let Right::Schedule { vm, vcpus, .. } = authority.get(u64::from(schedule))? else { return None };
+    let Right::Mailbox(mailbox) = authority.get(u64::from(operand >> 8))? else { return None };
+    let slot = (operand & 255) as usize;
+    let id = bases.get(vm)?.checked_add(slot)?;
+    if slot >= vcpus || !*created.get(id)? { return None; }
+    authority.install(REPLY_BASE as usize + mailbox, Right::Reply { mailbox, vcpu: id })
 }
 
 #[cfg(test)]
@@ -259,20 +257,18 @@ mod tests {
         }
     }
     #[test]
-    fn only_allocated_recipients_get_reply_sources_and_conflicts_roll_back_the_batch() {
-        // Slot 1 is vacant even though higher IDs exist.
-        let created = [true, false, false, true, true];
-        let mut caps = Space::<20>::new();
-        assert_eq!(install_reply_sources(&mut caps, [4, 5], &created), None);
-        assert_eq!(caps.get(16), None);
-        caps.install(19, Right::Wait).unwrap();
-        assert_eq!(install_reply_sources(&mut caps, [4, 1, 0, 3], &created), None);
-        assert_eq!(caps.get(16), None);
-        assert_eq!(caps.get(18), None);
-        let mut caps = Space::<20>::new();
-        assert_eq!(install_reply_sources(&mut caps, [4, 1, 0, 3], &created), Some(0b1101));
-        assert_eq!(caps.get(17), None);
-        assert_eq!(caps.get(18), Some(Right::Reply { mailbox: 2, vcpu: 0 }));
+    fn binding_requires_mailbox_and_schedule_rights_and_a_created_local_slot() {
+        let mut caps = Space::<48>::new();
+        caps.install(0, Right::Schedule { vm: 1, vcpus: 2, cores: 1 }).unwrap();
+        caps.install(45, Right::Mailbox(0)).unwrap();
+        let created = [true, false, true, true];
+        for (schedule, operand) in [(1, 45 << 8), (0, 44 << 8), (0, 45 << 8), (0, 45 << 8 | 2)] {
+            assert_eq!(bind_reply(&mut caps, schedule, operand, &[0, 1], &created), None);
+            assert_eq!(caps.get(16), None);
+        }
+        assert_eq!(bind_reply(&mut caps, 0, 45 << 8 | 1, &[0, 1], &created), Some(()));
+        assert_eq!(caps.get(16), Some(Right::Reply { mailbox: 0, vcpu: 2 }));
+        assert_eq!(bind_reply(&mut caps, 0, 45 << 8 | 1, &[0, 1], &created), None);
     }
     #[test]
     fn runtime_requests_resolve_the_object_from_the_capability() {
