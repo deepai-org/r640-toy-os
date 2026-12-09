@@ -711,7 +711,7 @@ fn step(
         && vmx::read(fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0306;
     // Reflection updates only this VMCS. Keep the translation permit until
     // instruction validation finishes; mapping changes still rendezvous.
-    let reflect = syscall_exit && ring3 && super::identity::handles(cpu.regs.gpr[0]);
+    let reflect = syscall_exit && ring3 && super::identity::handles_syscall(cpu.regs.gpr[0]);
     if reflect {
         let rip = usize::try_from(vmx::read(fields::GUEST_RIP)?).ok()?;
         if threads.wait(|_| ram.is_syscall(rip)) { return vmx::reflect_invalid_opcode(); }

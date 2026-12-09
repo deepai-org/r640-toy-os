@@ -28,8 +28,8 @@ pub extern "C" fn initial_stack(out: &mut launch::InitialStack, boot: &boot::Boo
 }
 
 #[no_mangle]
-pub extern "C" fn identity_syscall(arg: u64, second: u64, third: u64, nr: u64, thread: &mut identity::ThreadContext, fourth: u64) -> i64 {
-    if nr == 13 {
+pub extern "C" fn dispatch_shim_syscall(arg: u64, second: u64, third: u64, nr: u64, thread: &mut identity::ThreadContext, fourth: u64) -> i64 {
+    if nr == identity::RT_SIGACTION {
         if fourth != 8 { return -22; }
         let Some(offset) = identity::action_offset(arg, second != 0) else { return -22 };
         unsafe extern "C" { fn exchange_record(input: u64, output: u64, offset: usize) -> u64; }
@@ -37,7 +37,7 @@ pub extern "C" fn identity_syscall(arg: u64, second: u64, third: u64, nr: u64, t
         // monitor, which checks both user buffers and the private record offset.
         return if unsafe { exchange_record(second, third, offset) } == 0 { 0 } else { -14 };
     }
-    if nr == 14 {
+    if nr == identity::RT_SIGPROCMASK {
         return identity::signal_mask(arg, second, third, fourth, thread, exchange_user_word);
     }
     if nr == identity::TIME {
@@ -52,7 +52,7 @@ pub extern "C" fn identity_syscall(arg: u64, second: u64, third: u64, nr: u64, t
             unsafe { write_pair(dst, first, second) == 0 }
         });
     }
-    identity::dispatch(arg, second as u32, third as u32, nr, thread)
+    identity::process_identity(arg, second as u32, third as u32, nr, thread)
 }
 
 fn exchange_user_word(input: u64, output: u64, old: u64) -> Option<u64> {

@@ -40,12 +40,12 @@ shim_start:
 .Linvalid:
     ud2
 
-/* The monitor reflects a native SYSCALL #UD for identity queries.
+/* The monitor reflects a native SYSCALL #UD for calls handled by this shim.
  * The interrupt gate switches to this vCPU's RSP0. RCX and R11 are
  * the only syscall-clobbered registers besides the result in RAX. */
 .org 128
-.global shim_identity
-shim_identity:
+.global shim_syscall_entry
+shim_syscall_entry:
     /* Preserve syscall arguments across the SysV Rust call. Hardware pushed
      * five words on the aligned RSP0 stack, so one more word aligns CALL. */
     push %rdi
@@ -60,7 +60,7 @@ shim_identity:
     lea 12*8(%rsp), %r8
     mov %r10, %r9
     mov %rax, %rcx
-    call identity_syscall
+    call dispatch_shim_syscall
     add $8, %rsp
     pop %r10
     pop %r9
