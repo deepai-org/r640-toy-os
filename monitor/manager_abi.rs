@@ -30,7 +30,8 @@ pub const MAILBOX_BASE: u32 = 45;
 pub const UNBIND_REPLY: u32 = 0x4000_8600;
 pub const CREATE_VM: u32 = 0x4000_8700;
 pub const ASSIGN_DEVICE: u32 = 0x4000_8800;
-pub const DEVICE_SLOT: usize = 49;
+// Return the live device assignment handle for the selected namespace.
+pub const FIND_DEVICE: u32 = 0x4000_8d00;
 
 // CREATE_VM packs the scheduling handle, workload argument and initial wait
 // bit into ECX. Bits 24..30 are reserved and must be zero.

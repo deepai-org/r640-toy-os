@@ -47,6 +47,12 @@ impl<const N: usize> Space<N> {
         u32::try_from(slot).ok()
     }
 
+    pub fn device_grant(&self, namespace: u64) -> Option<u32> {
+        let Right::Namespace(vm) = self.get(namespace)? else { return None };
+        let slot = self.0.iter().position(|entry| *entry == Some(Right::DeviceGrant { vm }))?;
+        u32::try_from(slot).ok()
+    }
+
     pub fn contains(&self, right: Right) -> bool { self.0.contains(&Some(right)) }
 
     pub fn get(&self, handle: u64) -> Option<Right> {
@@ -153,6 +159,9 @@ mod tests {
         issuer.install(0, Right::Namespace(0)).unwrap();
         issuer.install(1, Right::Namespace(1)).unwrap();
         issuer.install(2, Right::DeviceGrant { vm: 1 }).unwrap();
+        assert_eq!(issuer.device_grant(0), None);
+        assert_eq!(issuer.device_grant(2), None);
+        assert_eq!(issuer.device_grant(1), Some(2));
         let mut dest = Space::<1>::new();
         assert!(assign_device(&mut issuer, 0, 2, 0, &mut dest).is_none());
         assert!(assign_device(&mut issuer, 0, 2, 1, &mut dest).is_none());
@@ -162,6 +171,7 @@ mod tests {
         assign_device(&mut issuer, 1, 2, 1, &mut dest).unwrap();
         assert_eq!(dest.get(0), Some(Right::Device));
         assert_eq!(issuer.get(2), None);
+        assert_eq!(issuer.device_grant(1), None);
     }
     #[test]
     fn all_transitions_of_a_three_slot_two_frame_namespace_match_the_model() {

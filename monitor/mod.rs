@@ -240,7 +240,8 @@ static REMAINING: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
 static QUANTA: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
-const MEMORY_BASE: usize = super::manager_abi::DEVICE_SLOT + 1;
+const DEVICE_SLOT: usize = 49;
+const MEMORY_BASE: usize = DEVICE_SLOT + 1;
 struct Manager { banks: [Option<BankReservation>; ROLES.len()], dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ MEMORY_BASE + memory::MEMORY_BANKS }> }
 static MANAGER: super::lock::Lock<Manager> =
     super::lock::Lock::new(Manager { banks: [None; ROLES.len()], dma_size: 0, created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
@@ -396,6 +397,8 @@ impl Manager {
                     _ => u32::MAX,
                 }
             }
+            None if op & !255 == FIND_DEVICE && value == 0 =>
+                self.authority.device_grant(u64::from(op & 255)).unwrap_or(u32::MAX),
             None if op & !255 == ASSIGN_DEVICE => {
                 let ns = u64::from(op & 255);
                 match self.authority.get(ns) {

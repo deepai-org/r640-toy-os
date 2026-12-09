@@ -108,14 +108,16 @@ pub fn run() -> ! {
     if sql_test { grant_reply(2, 0, 0); }
     if sql_test || shell { grant_reply(crate::link::channel::THREAD_SLOTS as u32 - 1, 3, 0); }
     if counts[2] != 0 {
+        let device = __cpuid_count(abi::FIND_DEVICE + abi::NAMESPACE_BASE + 2, 0).eax;
+        assert_ne!(device, u32::MAX);
         #[cfg(linux_diagnostic)]
-        assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE + 2, abi::DEVICE_SLOT as u32).eax, u32::MAX);
+        assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE + 2, device).eax, u32::MAX);
         create_suspended(2, boot::MAIN, false);
         #[cfg(linux_diagnostic)]
         assert_eq!(__cpuid_count(abi::SET_AFFINITY + 2, 1).eax, u32::MAX);
         #[cfg(linux_diagnostic)]
-        assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE, abi::DEVICE_SLOT as u32).eax, u32::MAX);
-        assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE + 2, abi::DEVICE_SLOT as u32).eax, 0);
+        assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE, device).eax, u32::MAX);
+        assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE + 2, device).eax, 0);
         assert_eq!(__cpuid_count(abi::RESUME + 2, 0).eax, 0);
     }
     create_suspended(1, boot::MAIN, false);
