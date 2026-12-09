@@ -42,8 +42,7 @@ pub fn run() -> ! {
         // thread per VM. Other workloads use the configured scheduling policy.
         let count = if slot == 4 && sql_test { 1 } else { capacity.min(policy::VCPUS[slot]) };
         counts[slot] = count;
-        let initial = if matches!(slot, 1 | 2 | 4) || (slot == 0 && !sql_test) { 0 } else { count };
-        for (op, value) in [(abi::SET_AFFINITY, mask), (abi::SET_QUANTUM, quantum), (abi::SET_COUNT, initial)] {
+        for (op, value) in [(abi::SET_AFFINITY, mask), (abi::SET_QUANTUM, quantum)] {
             assert_eq!(__cpuid_count(op + slot as u32, value).eax, 0);
         }
     }
@@ -63,11 +62,9 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, signal).eax, 0);
     }
     if writer_held {
-        assert_eq!(__cpuid_count(abi::SUSPEND + 3, 0).eax, 0);
         let right = ((abi::RETIRE_BASE + 3) << 8) | crate::link::channel::WRITER_RETIRE_HANDLE;
         assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, right).eax, 0);
     }
-    if reader_held { assert_eq!(__cpuid_count(abi::SUSPEND, 0).eax, 0); }
     for vm in [0, 3] {
         if counts[vm as usize] == 0 || sql_test || vm == 3 && shell { continue; }
         // Install wait in the receiver and the matching signal in the kernel service.
@@ -79,12 +76,13 @@ pub fn run() -> ! {
         let operand = abi::PAGE_BASE << 8 | 1;
         assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE, operand).eax, 0);
     }
-    assert_eq!(__cpuid_count(abi::SEAL_ALLOCATION, 0).eax, 0);
-    if sql_test { grant_reply(2, 0, 0); }
-    if sql_test || option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") {
-        grant_reply(crate::link::channel::THREAD_SLOTS as u32 - 1, 3, 0);
-    }
     __cpuid_count(abi::READY, 0);
+    // Establish auxiliary VMs and their reply channels before any service runs.
+    for vm in [0, 3] {
+        if counts[vm] != 0 { create_suspended(vm as u32); }
+    }
+    if sql_test { grant_reply(2, 0, 0); }
+    if sql_test || shell { grant_reply(crate::link::channel::THREAD_SLOTS as u32 - 1, 3, 0); }
     if counts[2] != 0 {
         #[cfg(linux_diagnostic)]
         assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE + 2, abi::DEVICE_SLOT as u32).eax, u32::MAX);
@@ -96,8 +94,8 @@ pub fn run() -> ! {
     }
     create_suspended(1);
     assert_eq!(__cpuid_count(abi::RESUME + 1, 0).eax, 0);
-    if !sql_test && counts[0] != 0 {
-        create_suspended(0);
+    if counts[3] != 0 && !writer_held { assert_eq!(__cpuid_count(abi::RESUME + 3, 0).eax, 0); }
+    if counts[0] != 0 && !reader_held {
         assert_eq!(__cpuid_count(abi::RESUME, 0).eax, 0);
     }
     create_suspended(4);

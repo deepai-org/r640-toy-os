@@ -259,12 +259,12 @@ static REMAINING: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
 static QUANTA: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
-struct Manager { dma_size: usize, arguments: [u32; ROLES.len()], created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::DEVICE_SLOT + 1 }> }
+struct Manager { parked: [bool; ROLES.len()], dma_size: usize, arguments: [u32; ROLES.len()], created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::manager_abi::DEVICE_SLOT + 1 }> }
 static MANAGER: super::lock::Lock<Manager> =
-    super::lock::Lock::new(Manager { dma_size: 0, arguments: [0; ROLES.len()], created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
+    super::lock::Lock::new(Manager { parked: [false; ROLES.len()], dma_size: 0, arguments: [0; ROLES.len()], created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
 impl Manager {
-    fn configure(&mut self, hw: &vmx::Hardware, capacities: [usize; 5]) -> Option<Allocation<5>> {
+    fn configure(&mut self, hw: &vmx::Hardware, capacities: [usize; 5]) -> Option<()> {
         use super::manager_abi::*;
         self.authority.install(WAIT_SLOT as usize, Right::Wait)?;
         for (vm, vcpus) in capacities.into_iter().enumerate() {
@@ -286,8 +286,7 @@ impl Manager {
             self.authority.install(RETIRE_BASE as usize + id, Right::Retire(id))?;
             self.authority.install(SIGNAL_BASE as usize + id, Right::Signal(id))?;
         }
-        let mut allocation = Allocation::new();
-        let mut sealed = false;
+        let mut allocation = Allocation::<5>::new();
         self.ept.init(&MANAGER_RAM, Role::Manager, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf")))?;
         if CHECK_TABLES { self.ept.check_isolation(&MANAGER_RAM, Role::Manager); }
         self.cpu.init(hw, self.ept.pointer(), None, vmx::Entry::User(MANAGER_RAM.start(Role::Manager)), 64000)?;
@@ -299,11 +298,8 @@ impl Manager {
             }
             let op = self.cpu.regs.gpr[0] as u32;
             if op == READY {
-                if !sealed { return None; }
+                if !allocation.ready() { return None; }
                 vmx::advance()?;
-                for (target, count) in REMAINING.iter().zip(allocation.counts) {
-                    target.store(count as u32, core::sync::atomic::Ordering::Release);
-                }
                 for (target, value) in QUANTA.iter().zip(allocation.quanta) {
                     target.store(value, core::sync::atomic::Ordering::Release);
                 }
@@ -311,25 +307,13 @@ impl Manager {
                     placement.store(mask, core::sync::atomic::Ordering::Release);
                 }
                 self.arguments = allocation.arguments;
-                return Some(allocation);
+                self.parked = allocation.parked;
+                return Some(());
             }
             let value = self.cpu.regs.gpr[2] as u32;
             let result = if matches!(op & !255, GRANT | REVOKE) {
                 self.transfer(op, value)
-            } else if !sealed && op == SEAL_ALLOCATION && allocation.ready() {
-                let mut created = [false; VCPUS];
-                for (vm, count) in allocation.counts.iter().copied().enumerate() {
-                    let bank = created.get_mut(QUEUE_BASES[vm]..QUEUE_BASES[vm + 1])?;
-                    bank.get_mut(..count)?.fill(true);
-                }
-                self.created = created;
-                sealed = true;
-                Some(0)
-            } else if sealed && matches!(op & !255, BIND_REPLY | UNBIND_REPLY) {
-                self.reply_binding(op, value)
-            } else if !sealed {
-                allocation.request(&self.authority, op, value)
-            } else { None }.unwrap_or(u32::MAX);
+            } else { allocation.request(&self.authority, op, value) }.unwrap_or(u32::MAX);
             self.cpu.regs.gpr[..4].copy_from_slice(&[u64::from(result), 0, 0, 0]);
             vmx::advance()?;
         }
@@ -397,8 +381,9 @@ impl Manager {
                         if vm == LINUX_ID { THREADS.wait(|threads| threads.limit_before_start(1))?; }
                         pointer
                     } else { EPTS[vm].wait(|ept| ept.pointer()) };
-                    init_vcpu(hw, vm, id, pointer, QUANTA[vm].load(Relaxed), true)?;
+                    init_vcpu(hw, vm, id, pointer, QUANTA[vm].load(Relaxed))?;
                     self.cpu.select()?; // VMCS initialization selected the new vCPU.
+                    if primary && self.parked[vm] { BELLS.wait(id); }
                     ADMISSION[id].provision(false, primary)?;
                     self.created[id] = true;
                     let count = REMAINING[vm].fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
@@ -472,7 +457,7 @@ fn initialize_image(i: usize, argument: u32) -> Option<(usize, u64)> {
     Some((size, pointer))
 }
 
-fn init_vcpu(hw: &vmx::Hardware, i: usize, id: usize, pointer: u64, quantum: u32, runtime: bool) -> Option<()> {
+fn init_vcpu(hw: &vmx::Hardware, i: usize, id: usize, pointer: u64, quantum: u32) -> Option<()> {
     let role = ROLES[i];
     CPUS[id].with(|cpu| {
         cpu.init(
@@ -489,7 +474,7 @@ fn init_vcpu(hw: &vmx::Hardware, i: usize, id: usize, pointer: u64, quantum: u32
         } else {
             0
         };
-        cpu.needs_attach = runtime && affinity(id) != 1;
+        cpu.needs_attach = affinity(id) != 1;
         if affinity(id) != 1 {
             cpu.detach()?;
         }
@@ -545,24 +530,7 @@ impl Monitor {
         // These images still reserve disjoint legacy socket mailboxes. Limit
         // the initial CPU grants to the backing each image actually owns.
         let limit = channel::primary_socket_capacity(&ROLES);
-        let allocation = MANAGER.wait(|manager| manager.configure(&hw, [1, 1, 1, 1, limit]))?;
-        let linux_count = allocation.counts[LINUX_ID];
-        if linux_count != 0 { THREADS.wait(|threads| threads.limit_before_start(linux_count))?; }
-        for (i, role) in ROLES.into_iter().enumerate() {
-            if allocation.counts[i] == 0 { continue; }
-            let (size, pointer) = initialize_image(i, allocation.arguments[i])?;
-            if role == Role::Nic {
-                MANAGER.wait(|manager| manager.dma_size = size);
-            }
-            for id in i..i + allocation.counts[i] {
-                init_vcpu(&hw, i, id, pointer, allocation.quanta[i], false)?;
-                use super::allocation::Start;
-                let primary = id == i;
-                if primary && allocation.start[i] == Start::Waiting { BELLS.wait(id); }
-                ADMISSION[id].provision(!primary || allocation.start[i] != Start::Suspended, primary)?;
-                if DIAGNOSTIC { RAM[1].write(channel::TEST_REPORT + channel::REPORT_VCPUS + i, &[(id - i + 1) as u8]); }
-            }
-        }
+        MANAGER.wait(|manager| manager.configure(&hw, [1, 1, 1, 1, limit]))?;
         if crate::smp::enabled() {
             for index in 1..super::CORES {
                 crate::smp::launch(index)?;
@@ -987,14 +955,6 @@ pub fn ap(index: usize) -> ! {
     let mut vmxon = Table::empty();
     let mut tss = vmx::HostTss::new();
     if let Some(hw) = vmx::Hardware::enable(&mut vmxon, &mut tss, gdt) {
-        // Pinned APs load their VMCS once. Pooled vCPUs attach on each claim.
-        for id in 0..VCPUS {
-            if ADMISSION[id].provisioned() && affinity(id) == 1 << index
-                && CPUS[id].with(|cpu| cpu.attach(&hw)).flatten().is_none()
-            {
-                crate::cpu::halt(&(&vmxon, &tss));
-            }
-        }
         crate::smp::ready(index);
         let _ = serve_core(index, &hw, NicSlot::default());
     }
