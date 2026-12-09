@@ -318,19 +318,20 @@ impl Manager {
                 for (placement, mask) in PLACEMENT.iter().zip(allocation.masks) {
                     placement.store(mask, core::sync::atomic::Ordering::Release);
                 }
-                for (vm, count) in allocation.counts.iter().copied().enumerate() {
-                    let base = QUEUE_BASES[vm];
-                    self.created.get_mut(base..base.checked_add(count)?)?.fill(true);
-                }
                 return Some(allocation);
             }
             let value = self.cpu.regs.gpr[2] as u32;
             let result = if matches!(op & !255, GRANT | REVOKE) {
                 self.transfer(op, value)
             } else if !sealed && op == SEAL_ALLOCATION && allocation.ready() {
-                let active = LINUX_ID + allocation.counts[LINUX_ID];
+                let mut created = [false; VCPUS];
+                for (vm, count) in allocation.counts.iter().copied().enumerate() {
+                    let bank = created.get_mut(QUEUE_BASES[vm]..QUEUE_BASES[vm + 1])?;
+                    bank.get_mut(..count)?.fill(true);
+                }
                 let recipients = core::array::from_fn::<_, { channel::THREAD_SLOTS }, _>(socket_vcpu);
-                let present = super::allocation::install_reply_sources(&mut self.authority, recipients, active)?;
+                let present = super::allocation::install_reply_sources(&mut self.authority, recipients, &created)?;
+                self.created = created;
                 sealed = true;
                 Some(present)
             } else if !sealed {

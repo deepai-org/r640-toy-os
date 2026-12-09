@@ -142,12 +142,12 @@ impl<const N: usize> Allocation<N> {
 
 // Publish a batch only after every destination slot has been validated.
 pub fn install_reply_sources<const S: usize, const M: usize>(
-    authority: &mut Space<S>, recipients: [usize; M], active: usize,
+    authority: &mut Space<S>, recipients: [usize; M], created: &[bool],
 ) -> Option<u32> {
     let mut next = *authority;
     let mut present = 0u32;
     for (mailbox, vcpu) in recipients.into_iter().enumerate() {
-        if vcpu >= active { continue; }
+        if !*created.get(vcpu)? { continue; }
         present |= 1u32.checked_shl(mailbox.try_into().ok()?)?;
         next.install(REPLY_BASE as usize + mailbox, Right::Reply { mailbox, vcpu })?;
     }
@@ -260,13 +260,17 @@ mod tests {
     }
     #[test]
     fn only_allocated_recipients_get_reply_sources_and_conflicts_roll_back_the_batch() {
+        // Slot 1 is vacant even though higher IDs exist.
+        let created = [true, false, false, true, true];
         let mut caps = Space::<20>::new();
+        assert_eq!(install_reply_sources(&mut caps, [4, 5], &created), None);
+        assert_eq!(caps.get(16), None);
         caps.install(19, Right::Wait).unwrap();
-        assert_eq!(install_reply_sources(&mut caps, [4, 5, 0, 3], 5), None);
+        assert_eq!(install_reply_sources(&mut caps, [4, 1, 0, 3], &created), None);
         assert_eq!(caps.get(16), None);
         assert_eq!(caps.get(18), None);
         let mut caps = Space::<20>::new();
-        assert_eq!(install_reply_sources(&mut caps, [4, 5, 0, 3], 5), Some(0b1101));
+        assert_eq!(install_reply_sources(&mut caps, [4, 1, 0, 3], &created), Some(0b1101));
         assert_eq!(caps.get(17), None);
         assert_eq!(caps.get(18), Some(Right::Reply { mailbox: 2, vcpu: 0 }));
     }
