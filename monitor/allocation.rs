@@ -14,7 +14,7 @@ pub enum RuntimeRequest {
     Activate { vm: usize, slot: usize, enabled: bool },
     Page { vm: usize, index: usize, writable: Option<bool> },
     HeapPages { vm: usize, pages: u32 },
-    Capacity(usize),
+    Capacity { vcpus: usize, cores: u32 },
     Placement { vm: usize, mask: u32 },
     Quantum { vm: usize, ticks: u32 },
 }
@@ -41,7 +41,7 @@ impl RuntimeRequest {
             (EXIT_STATUS, Right::Schedule { vm, .. }) => Some(Self::ExitStatus(vm)),
             (REMAINING_COUNT, Right::Schedule { vm, .. }) => Some(Self::Count(vm)),
             (SET_HEAP_PAGES, Right::Namespace(vm)) => Some(Self::HeapPages { vm, pages: value }),
-            (CAPACITY, Right::Schedule { vcpus, .. }) => Some(Self::Capacity(vcpus)),
+            (CAPACITY, Right::Schedule { vcpus, cores, .. }) => Some(Self::Capacity { vcpus, cores }),
             (SET_AFFINITY, Right::Schedule { vm, cores, .. }) if value != 0 && value & !cores == 0 =>
                 Some(Self::Placement { vm, mask: value }),
             (SET_QUANTUM, Right::Schedule { vm, .. }) if value != 0 =>
@@ -302,7 +302,7 @@ mod tests {
         )
         .unwrap();
         caps.install(0, Right::Wait).unwrap();
-        assert_eq!(RuntimeRequest::decode(&caps, CAPACITY | 2, 0), Some(RuntimeRequest::Capacity(3)));
+        assert_eq!(RuntimeRequest::decode(&caps, CAPACITY | 2, 0), Some(RuntimeRequest::Capacity { vcpus: 3, cores: 0b101 }));
         assert_eq!(RuntimeRequest::decode(&caps, CAPACITY, 0), None);
         for mask in 0..8 {
             let expected = matches!(mask, 1 | 4 | 5).then_some(RuntimeRequest::Placement { vm: 0, mask });

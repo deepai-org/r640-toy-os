@@ -314,6 +314,7 @@ impl Manager {
         let op = self.cpu.regs.gpr[0] as u32;
         let value = self.cpu.regs.gpr[2] as u32;
         use super::allocation::RuntimeRequest;
+        let mut granted_cores = 0;
         let result = match RuntimeRequest::decode(&self.authority, op, value) {
             Some(RuntimeRequest::Wait) => { BELLS.wait(MANAGER_VCPU); 0 }
             Some(RuntimeRequest::Page { vm, .. }) if !self.created[QUEUE_BASES[vm]] => u32::MAX,
@@ -366,7 +367,10 @@ impl Manager {
                 (Some(reservation), Some(budget)) => { reservation.heap = budget; 0 }
                 _ => u32::MAX,
             },
-            Some(RuntimeRequest::Capacity(count)) => u32::try_from(count).ok()?,
+            Some(RuntimeRequest::Capacity { vcpus, cores }) => {
+                granted_cores = cores;
+                u32::try_from(vcpus).ok()?
+            }
             // Once a VMCS is attached to a core, changing its affinity requires
             // an explicit detach on that core. Placement is fixed at creation.
             Some(RuntimeRequest::Placement { vm, mask }) if !self.created[QUEUE_BASES[vm]] => {
@@ -419,7 +423,7 @@ impl Manager {
                 RAM[1].write(channel::TEST_REPORT + channel::REPORT_VCPUS + offset, &[1]);
             }
         }
-        self.cpu.regs.gpr[..4].copy_from_slice(&[u64::from(result), 0, 0, 0]);
+        self.cpu.regs.gpr[..4].copy_from_slice(&[u64::from(result), u64::from(granted_cores), 0, 0]);
         vmx::advance()
     }
 

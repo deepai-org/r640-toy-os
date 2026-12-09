@@ -46,15 +46,18 @@ pub fn run() -> ! {
     assert!(!(sql_test || shell) || policy::VCPUS[3] > 0);
     let mut counts = [0; policy::QUANTA.len()];
     for (slot, &quantum) in policy::QUANTA.iter().enumerate() {
+        let grant = __cpuid_count(abi::CAPACITY + slot as u32, 0);
+        assert!(grant.eax != u32::MAX && grant.ebx != 0);
         let mask = match option_env!("SMP") {
+            Some("pool") if option_env!("VM_CPU_MASKS").unwrap_or("").is_empty() => grant.ebx,
             Some("pool") => policy::MASKS[slot],
             Some("1" | "cross") => [4, 2, 1, 8, 16][slot],
             _ => 1,
         };
-        let capacity = __cpuid_count(abi::CAPACITY + slot as u32, 0).eax;
+        assert_eq!(mask & grant.ebx, mask);
         // The SQLite contention and recovery workloads each run a single
         // thread per VM. Other workloads use the configured scheduling policy.
-        let count = if slot == 4 && sql_test { 1 } else { capacity.min(policy::VCPUS[slot]) };
+        let count = if slot == 4 && sql_test { 1 } else { grant.eax.min(policy::VCPUS[slot]) };
         counts[slot] = count;
         for (op, value) in [(abi::SET_AFFINITY, mask), (abi::SET_QUANTUM, quantum)] {
             assert_eq!(__cpuid_count(op + slot as u32, value).eax, 0);
