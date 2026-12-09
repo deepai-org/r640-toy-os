@@ -757,6 +757,11 @@ impl Sockets {
                 return None;
             }
             OPENAT => self.files.open(fd, body, c),
+            PACKAGE_STAT => {
+                let ret = crate::files::Files::package_stat(fd, &mut self.reply[8..8 + STAT_BYTES]);
+                if ret == 0 { copied = STAT_BYTES; }
+                ret
+            }
             NEWFSTATAT => {
                 let ret = self
                     .files

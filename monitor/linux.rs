@@ -494,6 +494,18 @@ impl Process {
             }
             158 => Some(22),
             60 | 231 => return Some(false),
+            5 | NEWFSTATAT if let Some((_, index)) = super::package::descriptor(ram, a) => {
+                let dst = if nr == 5 { b } else { c } as usize;
+                if nr == NEWFSTATAT && (stat_flags != 0x1000 || super::package::name_at(ram, b as usize, &mut [0]) != Some(0)) {
+                    Some(22)
+                } else if !ram.user_range(dst, STAT_BYTES, true) {
+                    Some(14)
+                } else {
+                    args = [PACKAGE_STAT, index as u64, 0, 0];
+                    expected = Reply::Fixed { dst, len: STAT_BYTES };
+                    None
+                }
+            }
             5 if !ram.user_range(b as usize, STAT_BYTES, true) => Some(14),
             5 => {
                 args = [NEWFSTATAT, a, 0, 0x1000];

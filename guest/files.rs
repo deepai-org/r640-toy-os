@@ -3,6 +3,8 @@
 // Immutable filesystem. Each open descriptor has an independent cursor.
 #[path = "ram_file.rs"]
 mod ram_file;
+#[allow(dead_code)]
+mod package { include!(env!("WORKLOAD_FILES")); }
 const SQLITE_FILES: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"sqlite3");
 const RAM_FILE_CAPACITY: usize = if SQLITE_FILES { 64 * 1024 } else { 0 };
 static DB_FILES: [ram_file::Storage<RAM_FILE_CAPACITY>; 2] = [const { ram_file::Storage::new() }; 2];
@@ -578,7 +580,17 @@ impl Files {
                 },
             )
         };
+        Self::write_stat(out, 0, inode, mode, len)
+    }
+
+    pub fn package_stat(index: u64, out: &mut [u8]) -> i64 {
+        let Some(&len) = package::PACKAGE_SIZES.get(index as usize) else { return -9; };
+        Self::write_stat(out, 2, index + 1, 0o100444, len)
+    }
+
+    fn write_stat(out: &mut [u8], device: u64, inode: u64, mode: u32, len: u64) -> i64 {
         out.fill(0);
+        out[..8].copy_from_slice(&device.to_ne_bytes());
         out[8..16].copy_from_slice(&inode.to_ne_bytes());
         out[16..24].copy_from_slice(&1u64.to_ne_bytes());
         out[24..28].copy_from_slice(&mode.to_ne_bytes());
@@ -586,4 +598,21 @@ impl Files {
         out[56..64].copy_from_slice(&4096u64.to_ne_bytes());
         0
     }
+}
+
+#[test]
+fn packaged_stat_preserves_the_linux_record_layout() {
+    let mut record = [0xff; 144];
+    for (index, (_, data)) in package::FILES.iter().enumerate() {
+        assert_eq!(Files::package_stat(index as u64, &mut record), 0);
+        let mut expected = [0u8; 144];
+        expected[..8].copy_from_slice(&2u64.to_le_bytes());
+        expected[8..16].copy_from_slice(&(index as u64 + 1).to_le_bytes());
+        expected[16..24].copy_from_slice(&1u64.to_le_bytes());
+        expected[24..28].copy_from_slice(&0o100444u32.to_le_bytes());
+        expected[48..56].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        expected[56..64].copy_from_slice(&4096u64.to_le_bytes());
+        assert_eq!(record, expected);
+    }
+    assert_eq!(Files::package_stat(package::FILES.len() as u64, &mut record), -9);
 }

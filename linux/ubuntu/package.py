@@ -37,5 +37,6 @@ if len(dict(rows)) != len(rows):
 output.write_text("pub const FILES: &[(&str, &[u8])] = &[\n" + "".join(
     f"    ({json.dumps(name)}, include_bytes!({json.dumps(path)})),\n"
     for name, path in rows) + "];\n" +
+    "pub const PACKAGE_SIZES: &[u64] = &[" + ", ".join(str(pathlib.Path(path).stat().st_size) for _, path in rows) + "];\n" +
     "pub const ARGS: &[&[u8]] = &[" + ", ".join(
         "&[" + ",".join(map(str, arg)) + "]" for arg in args) + "];\n")

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 use super::memory::{workload::FILES, Ram};
-use super::socket_abi::{CLOSE, NEWFSTATAT, OPENAT, PREAD, READ, STAT_BYTES};
+use super::socket_abi::{CLOSE, OPENAT, PREAD, READ};
 use core::sync::atomic::{AtomicUsize, Ordering::{Acquire, AcqRel, Relaxed, Release}};
 
 // This range sits between the sibling filesystem and epoll descriptor ranges.
@@ -30,7 +30,7 @@ impl Descriptors {
     }
 }
 
-fn name_at(ram: &Ram, ptr: usize, out: &mut [u8]) -> Option<usize> {
+pub(super) fn name_at(ram: &Ram, ptr: usize, out: &mut [u8]) -> Option<usize> {
     for i in 0..out.len() {
         let address = ptr.checked_add(i)?;
         if !ram.user_range(address, 1, false) || !ram.read(address, &mut out[i..=i]) {
@@ -43,8 +43,15 @@ fn name_at(ram: &Ram, ptr: usize, out: &mut [u8]) -> Option<usize> {
     None
 }
 
+pub(super) fn descriptor(ram: &Ram, fd: u64) -> Option<(usize, usize)> {
+    let i = (fd as usize).checked_sub(FIRST)?;
+    let index = ram.6.files.get(i)?.load(Acquire).checked_sub(1)?;
+    FILES.get(index)?;
+    Some((i, index))
+}
+
 pub fn syscall(ram: &Ram, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>> {
-    if FILES.is_empty() {
+    if FILES.is_empty() || !matches!(nr, OPENAT | CLOSE | READ | PREAD | 9) {
         return None;
     }
     let [a, b, c, d, e, f] = args;
@@ -61,9 +68,8 @@ pub fn syscall(ram: &Ram, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>>
         return Some(table.open(index));
     }
     let fd = if nr == 9 { e } else { a };
-    let i = (fd as usize).checked_sub(FIRST)?;
-    let entry = table.files.get(i)?;
-    let index = entry.load(Acquire).checked_sub(1)?;
+    let (i, index) = descriptor(ram, fd)?;
+    let entry = &table.files[i];
     let data = FILES.get(index)?.1;
     Some(match nr {
         CLOSE => {
@@ -86,24 +92,6 @@ pub fn syscall(ram: &Ram, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>>
                     table.offsets[i].store(offset.saturating_add(n), Relaxed);
                 }
                 Ok(n)
-            }
-        }
-        5 | NEWFSTATAT => {
-            let ptr = if nr == 5 { b } else { c } as usize;
-            if nr == NEWFSTATAT && (d != 0x1000 || name_at(ram, b as usize, &mut [0]) != Some(0)) {
-                Err(22)
-            } else if !ram.user_range(ptr, STAT_BYTES, true) {
-                Err(14)
-            } else {
-                let mut stat = [0u8; STAT_BYTES];
-                stat[..8].copy_from_slice(&2u64.to_le_bytes());
-                stat[8..16].copy_from_slice(&(index as u64 + 1).to_le_bytes());
-                stat[16..24].copy_from_slice(&1u64.to_le_bytes());
-                stat[24..28].copy_from_slice(&0o100444u32.to_le_bytes());
-                stat[48..56].copy_from_slice(&(data.len() as u64).to_le_bytes());
-                stat[56..64].copy_from_slice(&4096u64.to_le_bytes());
-                ram.write(ptr, &stat);
-                Ok(0)
             }
         }
         9 if d & !(0x10 | 0x800) == 2 && matches!(c, 1 | 3 | 5) => ram.map_file(
