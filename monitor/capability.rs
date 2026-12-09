@@ -75,6 +75,53 @@ impl Transfer {
 mod tests {
     use super::*;
     #[test]
+    fn all_transitions_of_a_three_slot_two_frame_namespace_match_the_model() {
+        // Every slot is empty or names one of two frames. Enumerating all 27
+        // states also covers every successor, regardless of operation history.
+        let mut issuer = Space::<3>::new();
+        issuer.install(0, Right::Namespace(0)).unwrap();
+        let page = |index| Right::Page { vm: 0, index };
+        for frame in 0..2 { issuer.install(frame + 1, page(frame)).unwrap(); }
+        for state in 0..27usize {
+            let model: [usize; 3] = core::array::from_fn(|i| state / 3usize.pow(i as u32) % 3);
+            let mut initial = Space::<3>::new();
+            for (slot, &value) in model.iter().enumerate() {
+                if value != 0 { initial.install(slot, page(value - 1)).unwrap(); }
+            }
+            for frame in 0..2 {
+                let value = frame + 1;
+                for slot in 0..3 {
+                    let transfer = Transfer::resolve(&issuer, 0, ((value << 8) | slot) as u32).unwrap();
+                    for (grant, unmap_ok) in [(true, true), (false, true), (false, false)] {
+                        let mut actual = initial;
+                        let mut unmapped = Vec::new();
+                        let result = if grant {
+                            transfer.grant(&mut actual)
+                        } else {
+                            transfer.revoke(&mut actual, |index| {
+                                unmapped.push(index);
+                                unmap_ok.then_some(())
+                            })
+                        };
+                        let last = !grant && model[slot] == value
+                            && model.iter().filter(|&&v| v == value).count() == 1;
+                        let accepted = if grant { model[slot] == 0 }
+                            else { model[slot] == value && (!last || unmap_ok) };
+                        assert_eq!(result.is_some(), accepted);
+                        assert_eq!(unmapped.as_slice(), if last { core::slice::from_ref(&frame) } else { &[] });
+                        for (i, &old) in model.iter().enumerate() {
+                            let expected = if i == slot && accepted {
+                                if grant { value } else { 0 }
+                            } else { old };
+                            assert_eq!(actual.get(i as u64), expected.checked_sub(1).map(page));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_reply_grant_preserves_the_mailbox_and_vcpu_selected_by_the_issuer() {
         let mut issuer = Space::<3>::new();
         let mut receiver = Space::<4>::new();
