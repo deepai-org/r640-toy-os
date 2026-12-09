@@ -461,6 +461,9 @@ fn init_vcpu(hw: &vmx::Hardware, i: usize, id: usize, pointer: u64, quantum: u32
             } else { vmx::Entry::User(RAM[i].start(role)) },
             quantum,
         )?;
+        if role.linux_abi() && id == i {
+            cpu.regs.gpr[5] = memory::shim_context(0) as u64;
+        }
         cpu.generation = if id == LINUX_ID || role.linux_abi() && id < LINUX_ID {
             1
         } else {

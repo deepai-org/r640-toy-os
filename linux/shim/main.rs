@@ -21,7 +21,8 @@ pub extern "C" fn startup_stack_writable(table: &paging::LeafTable) -> bool {
 }
 
 #[no_mangle]
-pub extern "C" fn initial_stack(out: &mut launch::InitialStack, boot: &boot::Boot, dispositions: &mut identity::Dispositions) -> u64 {
+pub extern "C" fn initial_stack(out: &mut launch::InitialStack, boot: &boot::Boot, dispositions: &mut identity::Dispositions, first: &mut identity::ThreadContext) -> u64 {
+    *first = identity::ThreadContext { tid: 1, ..Default::default() };
     dispositions.fill(identity::SignalAction::default());
     out.initialize(boot).and_then(|()| boot.first_pc()).unwrap_or(0)
 }

@@ -807,9 +807,6 @@ impl Ept {
                 self.map(ram, top - PAGE, top, Perms::Write)?;
                 // RSP0 follows the reserved first four bytes of a 64-bit TSS.
                 let context = shim_context(slot);
-                ram.word(context, u64::from(slot == 0));
-                ram.word(clear_tid_slot(slot), 0);
-                ram.word(signal_mask_slot(slot), 0);
                 ram.write(base + 4, &(context as u64).to_le_bytes()).then_some(())?;
             }
         }

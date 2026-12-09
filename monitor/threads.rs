@@ -96,7 +96,6 @@ impl Threads {
         }
         if *generation != t.id {
             t.state.restore()?;
-            ram.write(super::memory::shim_context(slot), &u64::from(t.id).to_le_bytes()).then_some(())?;
             *regs = t.regs.clone();
             *generation = t.id;
         }
@@ -165,6 +164,7 @@ impl Threads {
                 state.fs = e;
                 let mut child = regs.clone();
                 child.gpr[0] = 0;
+                ram.write(super::memory::shim_context(i), &u64::from(id).to_le_bytes()).then_some(())?;
                 ram.write(super::memory::clear_tid_slot(i), &d.to_le_bytes()).then_some(())?;
                 let mask = read64(ram, super::memory::signal_mask_slot(self.active));
                 ram.write(super::memory::signal_mask_slot(i), &mask.to_ne_bytes()).then_some(())?;

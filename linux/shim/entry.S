@@ -4,6 +4,7 @@
 .section .text.entry,"ax"
 .global shim_start
 shim_start:
+    mov %rdi, %r12 /* private first-thread context supplied at VM creation */
     leaq -4096+{shape}(%rsp), %rsi
     mov ${process_root}, %edi
     call initial_address_space
@@ -17,6 +18,8 @@ shim_start:
     mov ${user_sp}, %edi
     leaq -4096(%rsp), %rsi
     mov ${signal_actions}, %edx
+    mov %r12, %rcx
+    xor %r12d, %r12d
     call initial_stack
     test %rax, %rax
     jz .Linvalid
