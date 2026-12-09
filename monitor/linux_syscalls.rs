@@ -10,6 +10,7 @@ use super::{
     vmx,
 };
 
+pub const SCHED_GETAFFINITY: u64 = 204;
 const WRITEV: u64 = 20;
 const IOV_MAX: usize = 1024; // Linux UIO_MAXIOV. IPC still carries at most LIMIT bytes.
 

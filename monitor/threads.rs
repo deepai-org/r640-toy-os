@@ -118,6 +118,19 @@ impl Threads {
         *self.admitted.get_mut(slot)? = true;
         Some(())
     }
+    /// Linux CPU numbers are local to this workload. Each admitted vCPU may
+    /// run on any core in its group's placement mask.
+    pub fn get_affinity(&self, ram: &Ram, tid: i32, size: usize, dst: usize, cores: usize) -> u64 {
+        if tid < 0 || (tid != 0 && !self.slots.iter().any(|thread| thread.id == tid as u32)) {
+            return (-3i64) as u64; // ESRCH
+        }
+        let word = size_of::<u64>();
+        if size < word || !size.is_multiple_of(word) { return EINVAL; }
+        let count = self.admitted.iter().filter(|&&v| v).count().min(cores.count_ones() as usize);
+        let mask = u64::MAX.checked_shl(count as u32).map_or(u64::MAX, |bits| !bits);
+        if !ram.user_range(dst, word, true) || !ram.write(dst, &mask.to_le_bytes()) { return EFAULT; }
+        word as u64
+    }
     pub fn live_mask(&self) -> usize {
         self.slots
             .iter()

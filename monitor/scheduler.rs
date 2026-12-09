@@ -758,6 +758,11 @@ fn step(
                     cpu.regs.gpr[0] = ret;
                     return Some(true);
                 }
+                if nr == super::linux_syscalls::SCHED_GETAFFINITY {
+                    cpu.regs.gpr[0] = group.get_affinity(ram, arg as i32, cpu.regs.gpr[4] as usize,
+                        cpu.regs.gpr[3] as usize, affinity(id));
+                    return Some(true);
+                }
                 if let Some(ret) = group.call(ram, &mut cpu.regs) {
                     cpu.regs.gpr[0] = ret;
                     if matches!(nr, 202 | 60) {

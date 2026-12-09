@@ -701,6 +701,21 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
     let mut pool = threads::Threads::new();
     pool.limit_before_start(1).unwrap();
     pool.admit_slot(2).unwrap();
+    let dst = STACK_TOP - 128;
+    assert!(RAM.write(dst, &[0xff; 16]));
+    assert_eq!(pool.get_affinity(&RAM, 0, 128, dst, 0b10100), 8);
+    let mut output = [0; 16];
+    assert!(RAM.read(dst, &mut output));
+    assert_eq!(&output[..8], &3u64.to_le_bytes());
+    assert_eq!(&output[8..], &[0xff; 8]);
+    assert_eq!(pool.get_affinity(&RAM, 1, 8, dst, 0b10000), 8);
+    assert!(RAM.read(dst, &mut output));
+    assert_eq!(&output[..8], &1u64.to_le_bytes());
+    assert_eq!(pool.get_affinity(&RAM, 0, 7, dst, 1) as i64, -22);
+    assert_eq!(pool.get_affinity(&RAM, 0, 9, dst, 1) as i64, -22);
+    assert_eq!(pool.get_affinity(&RAM, 99, 8, dst, 1) as i64, -3);
+    assert_eq!(pool.get_affinity(&RAM, 0, 8, usize::MAX, 1) as i64, -14);
+
     let mut regs = vmx::Registers::new();
     let sp = STACK_TOP as u64 - 4096;
     regs.gpr[0] = 56;
