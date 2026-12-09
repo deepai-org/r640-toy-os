@@ -623,17 +623,51 @@ impl Files {
         self.position(h.description, h.pos);
         Ok(used)
     }
+    fn packaged_child(directory: &[u8]) -> Option<usize> {
+        package::PACKAGE_META.iter().position(|(name, _)| {
+            name.as_bytes().strip_prefix(directory).is_some_and(|suffix| suffix.starts_with(b"/"))
+        })
+    }
+
+    // ELF libraries frequently use $ORIGIN/../lib. Walk only the immutable
+    // package namespace; an absent component or regular file cannot be traversed.
+    fn package_path<'a>(path: &'a [u8], scratch: &'a mut [u8; 256]) -> Option<&'a [u8]> {
+        if !path.starts_with(b"/") || path.len() >= scratch.len() { return None; }
+        if !path.windows(2).any(|w| matches!(w, b"/." | b"//")) { return Some(path); }
+        let mut end = 0;
+        for component in path.split(|&c| c == b'/').filter(|part| !part.is_empty()) {
+            match component {
+                b"." | b".." => {
+                    if end != 0 && Self::packaged_child(&scratch[..end]).is_none() { return None; }
+                    if component == b".." {
+                        end = scratch[..end].iter().rposition(|&c| c == b'/').unwrap_or(0);
+                    }
+                }
+                _ => {
+                    scratch[end] = b'/';
+                    end += 1;
+                    scratch[end..end + component.len()].copy_from_slice(component);
+                    end += component.len();
+                }
+            }
+        }
+        if end == 0 || path.ends_with(b"/") {
+            scratch[end] = b'/';
+            end += 1;
+        }
+        Some(&scratch[..end])
+    }
+
     pub fn stat(&self, dir: u64, path: &[u8], flags: u64, out: &mut [u8]) -> i64 {
-        if dir as u32 == AT_FDCWD && matches!(flags, 0 | 0x100) {
+        let mut scratch = [0; 256];
+        if let Some(path) = (dir as u32 == AT_FDCWD && matches!(flags, 0 | 0x100))
+            .then(|| Self::package_path(path, &mut scratch)).flatten() {
             if let Some(index) = package::PACKAGE_META.iter().position(|(name, _)| name.as_bytes() == path) {
                 return Self::package_stat(index as u64, out);
             }
             let directory = path.strip_suffix(b"/").unwrap_or(path);
             if !directory.is_empty() && Node::lookup(path).is_none() {
-                let child = package::PACKAGE_META.iter().position(|(name, _)| {
-                    name.as_bytes().strip_prefix(directory).is_some_and(|suffix| suffix.starts_with(b"/"))
-                });
-                if let Some(index) = child {
+                if let Some(index) = Self::packaged_child(directory) {
                     // A child can identify multiple ancestors. Include the prefix length
                     // so each read-only directory gets a distinct inode on this device.
                     let inode = ((index as u64) << 32) | directory.len() as u64;
@@ -683,7 +717,9 @@ impl Files {
     }
 
     pub fn package_open(dir: u64, path: &[u8], flags: u64) -> Option<Result<u64, i64>> {
-        if dir as u32 != AT_FDCWD || path.len() >= 256 { return None; }
+        if dir as u32 != AT_FDCWD { return None; }
+        let mut scratch = [0; 256];
+        let path = Self::package_path(path, &mut scratch)?;
         let index = package::PACKAGE_META.iter().position(|(name, _)| name.as_bytes() == path)?;
         Some(if flags & !(0x80000 | 0x8000) == 0 { Ok(index as u64) } else { Err(-13) })
     }
@@ -752,7 +788,14 @@ fn stat_reports_implicit_packaged_directories_at_component_boundaries() {
     let Some((path, _)) = package::PACKAGE_META.iter().find(|(p, _)| {
         p.rsplit_once('/').is_some_and(|(parent, _)| parent.len() > 1 && Node::lookup(parent.as_bytes()).is_none())
     }) else { return };
-    let (parent, _) = path.rsplit_once('/').unwrap();
+    let (parent, leaf) = path.rsplit_once('/').unwrap();
+    let back = parent.rsplit('/').next().unwrap();
+    let rpath = format!("{parent}/../{back}/{leaf}");
+    let cwd = u64::from(AT_FDCWD);
+    assert_eq!(Files::package_open(cwd, rpath.as_bytes(), 0), Files::package_open(cwd, path.as_bytes(), 0));
+    for bad in [format!("{path}/../{leaf}"), format!("{parent}/missing-component/../{leaf}")] {
+        assert_eq!(Files::package_open(cwd, bad.as_bytes(), 0), None);
+    }
     let files = Files::new();
     let mut stat = [0; 144];
     for name in [parent.to_string(), format!("{parent}/")] {
