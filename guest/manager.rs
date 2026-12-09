@@ -18,6 +18,7 @@ fn grant_reply(mailbox: u32, vm: u32, slot: u32) {
 }
 
 pub fn run() -> ! {
+    let sql_test = crate::link::channel::SQL_RECOVERY_TEST;
     let mut counts = [0; policy::QUANTA.len()];
     for (slot, &quantum) in policy::QUANTA.iter().enumerate() {
         let mask = match option_env!("SMP") {
@@ -26,15 +27,15 @@ pub fn run() -> ! {
             _ => 1,
         };
         let capacity = __cpuid_count(abi::CAPACITY + slot as u32, 0).eax;
-        let count = capacity.min(policy::VCPUS[slot]);
+        // The SQLite contention and recovery workloads each run a single
+        // thread per VM. Other workloads use the configured scheduling policy.
+        let count = if slot == 4 && sql_test { 1 } else { capacity.min(policy::VCPUS[slot]) };
         counts[slot] = count;
         for (op, value) in [(abi::SET_AFFINITY, mask), (abi::SET_QUANTUM, quantum), (abi::SET_COUNT, if slot == 4 { 1 } else { count })] {
             assert_eq!(__cpuid_count(op + slot as u32, value).eax, 0);
         }
     }
     assert_eq!(__cpuid_count(abi::SUSPEND + 4, 0).eax, 0);
-    let sql_test = cfg!(linux_diagnostic) && option_env!("LINUX_EXECUTABLE") == Some("sqlite3")
-        && matches!(option_env!("LINUX_MODE"), Some("sqlite-file" | "sqlite-contention"));
     let variants: &[(u32, u64)] = if sql_test {
         &[(0, boot::SQL_RECOVERY), (3, boot::SQL_WRITER)]
     } else if option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") {

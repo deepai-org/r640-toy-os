@@ -53,10 +53,32 @@ pub const SQL_RECOVERY_TEST: bool = (SQL_CONTENTION || matches!(option_env!("LIN
     && matches!(option_env!("LINUX_EXECUTABLE"), Some(name) if matches!(name.as_bytes(), b"sqlite3"))
     && matches!(option_env!("LINUX_DIAGNOSTIC"), Some(v) if matches!(v.as_bytes(), b"1"));
 impl Role {
+    pub const fn primary_socket_slot(self) -> Option<usize> {
+        match self {
+            Self::Linux => Some(0),
+            Self::Shell | Self::SqlWriter => Some(THREAD_SLOTS - 1),
+            Self::SqlRecovery => Some(2),
+            _ => None,
+        }
+    }
     pub fn linux_abi(self) -> bool {
         matches!(self, Self::Linux | Self::Shell | Self::SqlWriter | Self::SqlRecovery)
     }
 }
+// Secondary threads in the primary Linux VM use their local slot as their
+// socket endpoint. Its contiguous grant must end before any sibling's slot.
+pub fn primary_socket_capacity(roles: &[Role]) -> usize {
+    roles.iter().filter_map(|role| role.primary_socket_slot())
+        .filter(|slot| *slot != 0).min().unwrap_or(THREAD_SLOTS)
+}
+
+#[test]
+fn primary_socket_grant_stops_at_the_first_sibling_mailbox() {
+    assert_eq!(primary_socket_capacity(&[Role::App, Role::Linux]), THREAD_SLOTS);
+    assert_eq!(primary_socket_capacity(&[Role::Shell, Role::Linux]), THREAD_SLOTS - 1);
+    assert_eq!(primary_socket_capacity(&[Role::SqlWriter, Role::Linux, Role::SqlRecovery]), 2);
+}
+
 #[derive(Clone, Copy)]
 pub enum Direction {
     Rx,

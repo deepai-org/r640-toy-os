@@ -27,13 +27,13 @@ const IMAGES: [&[u8]; 5] = [
 const LINUX_ID: usize = 4;
 const VCPUS: usize = LINUX_ID + channel::THREAD_SLOTS;
 static THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
-    super::threads::Threads::with_endpoint(0, if SQL_RECOVERY_TEST { 1 } else { channel::THREAD_SLOTS - SSH as usize }),
+    super::threads::Threads::new(),
 );
 static SHELL_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
-    super::threads::Threads::with_endpoint(channel::THREAD_SLOTS - 1, 1),
+    super::threads::Threads::with_endpoint(Role::Shell.primary_socket_slot().unwrap(), 1),
 );
 static RECOVERY_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
-    super::threads::Threads::with_endpoint(2, 1),
+    super::threads::Threads::with_endpoint(Role::SqlRecovery.primary_socket_slot().unwrap(), 1),
 );
 // A workload exit publishes its status before its final vCPU retires.
 static EXIT_CODES: [core::sync::atomic::AtomicU32; ROLES.len()] =
@@ -483,7 +483,7 @@ impl Monitor {
         let hw = vmx::Hardware::enable(&mut self.vmxon, &mut self.tss, &crate::cpu::GDT)?;
         // These images still reserve disjoint legacy socket mailboxes. Limit
         // the initial CPU grants to the backing each image actually owns.
-        let limit = if SQL_RECOVERY_TEST { 1 } else { channel::THREAD_SLOTS - SSH as usize };
+        let limit = channel::primary_socket_capacity(&ROLES);
         let allocation = MANAGER.wait(|manager| manager.configure(&hw, [1, 1, 1, 1, limit]))?;
         let linux_count = allocation.counts[LINUX_ID];
         THREADS.wait(|threads| threads.limit_before_start(linux_count))?;
