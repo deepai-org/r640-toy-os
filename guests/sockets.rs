@@ -1106,3 +1106,18 @@ fn process_maps_open(process: usize, dir: u64, path: &[u8], flags: u64) -> Optio
     if path != own && path != b"/proc/self/maps" { return None; }
     Some(if flags & !(0x80000 | 0x8000) == 0 { Ok(PROC_MAPS_INDEX as u64) } else { Err(-13) })
 }
+
+#[test]
+fn prefork_maps_descriptors_are_read_only_and_scoped_to_the_caller() {
+    use crate::link::channel::{PREFORK, PROC_MAPS_INDEX, THREAD_SLOTS};
+    let cwd = -100i64 as u64;
+    for (process, own, peer) in [(0, b"/proc/1/maps", b"/proc/2/maps"),
+        (THREAD_SLOTS - 1, b"/proc/2/maps", b"/proc/1/maps")] {
+        let expected = PREFORK.then_some(Ok(PROC_MAPS_INDEX as u64));
+        assert_eq!(process_maps_open(process, cwd, own, 0), expected);
+        assert_eq!(process_maps_open(process, cwd, b"/proc/self/maps", 0x80000), expected);
+        assert_eq!(process_maps_open(process, cwd, peer, 0), None);
+        assert_eq!(process_maps_open(process, cwd, own, 2), PREFORK.then_some(Err(-13)));
+        assert_eq!(process_maps_open(process, 3, own, 0), None);
+    }
+}
