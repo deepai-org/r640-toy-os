@@ -78,9 +78,6 @@ impl Admission {
             (state != Self::VACANT).then_some(Self::RETIRING)
         }).ok().map(|_| ())
     }
-    pub fn provisioned(&self) -> bool {
-        self.0.load(core::sync::atomic::Ordering::Acquire) & Self::LIVE != 0
-    }
     pub fn retiring(&self) -> bool {
         self.0.load(core::sync::atomic::Ordering::Acquire) == Self::RETIRING
     }
