@@ -16,6 +16,7 @@ shim_start:
     jz .Linvalid
     mov ${user_sp}, %edi
     leaq -4096(%rsp), %rsi
+    mov ${signal_actions}, %edx
     call initial_stack
     test %rax, %rax
     jz .Linvalid

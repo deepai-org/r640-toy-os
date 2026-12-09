@@ -12,6 +12,9 @@ pub struct ThreadContext {
 // x86-64 kernel_sigaction: handler, flags, restorer, and one signal-mask word.
 pub type SignalAction = [u8; 32];
 pub const SIGNAL_COUNT: usize = 64;
+// Supervisor-only guest address, privately backed for each Linux VM.
+pub const SIGNAL_ACTIONS: usize = 0x91000;
+pub type Dispositions = [SignalAction; SIGNAL_COUNT];
 pub fn action_offset(signal: u64, installing: bool) -> Option<usize> {
     if installing && matches!(signal, 9 | 19) { return None; }
     let index = usize::try_from(signal.checked_sub(1)?).ok()?;

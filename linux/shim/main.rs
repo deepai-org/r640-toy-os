@@ -2,7 +2,7 @@
 #![no_std]
 mod boot;
 mod identity;
-core::arch::global_asm!(include_str!("entry.S"), exchange_record = const identity::EXCHANGE_RECORD, exchange_word = const identity::EXCHANGE_WORD, process_root = const paging::PROCESS_ROOT, user_sp = const boot::INITIAL_SP, first_table = const paging::FIRST_USER_TABLE, shape = const core::mem::offset_of!(boot::Boot, paging), options(att_syntax));
+core::arch::global_asm!(include_str!("entry.S"), signal_actions = const identity::SIGNAL_ACTIONS, exchange_record = const identity::EXCHANGE_RECORD, exchange_word = const identity::EXCHANGE_WORD, process_root = const paging::PROCESS_ROOT, user_sp = const boot::INITIAL_SP, first_table = const paging::FIRST_USER_TABLE, shape = const core::mem::offset_of!(boot::Boot, paging), options(att_syntax));
 
 mod paging;
 mod stack;
@@ -21,7 +21,8 @@ pub extern "C" fn startup_stack_writable(table: &paging::LeafTable) -> bool {
 }
 
 #[no_mangle]
-pub extern "C" fn initial_stack(out: &mut launch::InitialStack, boot: &boot::Boot) -> u64 {
+pub extern "C" fn initial_stack(out: &mut launch::InitialStack, boot: &boot::Boot, dispositions: &mut identity::Dispositions) -> u64 {
+    dispositions.fill(identity::SignalAction::default());
     out.initialize(boot).and_then(|()| boot.first_pc()).unwrap_or(0)
 }
 
