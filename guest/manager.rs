@@ -9,12 +9,18 @@ mod policy;
 mod boot;
 use core::arch::x86_64::__cpuid_count;
 
-fn grant_reply(mailbox: u32, vm: u32, slot: u32) {
-    let binding = (abi::MAILBOX_BASE + mailbox) << 8 | slot;
+fn grant_reply(mailbox: u32, vm: u32, slot: u32) -> (u32, u32) {
+    let available = __cpuid_count(abi::FIND_MAILBOX, mailbox);
+    assert_ne!(available.eax, u32::MAX);
+    assert_eq!(available.ebx, u32::MAX);
+    let binding = available.eax << 8 | slot;
     assert_eq!(__cpuid_count(abi::BIND_REPLY + vm, binding).eax, 0);
     let destination = crate::link::channel::SOCKET_BELL_BASE + mailbox;
-    let grant = (abi::REPLY_BASE + mailbox) << 8 | destination;
+    let reply = __cpuid_count(abi::FIND_MAILBOX, mailbox).ebx;
+    assert_ne!(reply, u32::MAX);
+    let grant = reply << 8 | destination;
     assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, grant).eax, 0);
+    (available.eax, grant)
 }
 
 fn create_suspended(vm: u8, argument: u64, parked: bool) {
@@ -135,14 +141,13 @@ pub fn run() -> ! {
     assert_eq!(__cpuid_count(abi::CANCEL_MEMORY + abi::NAMESPACE_BASE + 4, _main_bank).eax, u32::MAX);
     #[cfg(linux_diagnostic)]
     assert_eq!(__cpuid_count(abi::SET_HEAP_PAGES + abi::NAMESPACE_BASE + 4, 0).eax, u32::MAX);
-    grant_reply(0, 4, 0);
+    let (_mailbox, _grant) = grant_reply(0, 4, 0);
     #[cfg(linux_diagnostic)]
     {
         // Slot zero is suspended until these initial bindings are complete.
-        let unbind = abi::UNBIND_REPLY + abi::MAILBOX_BASE;
+        let unbind = abi::UNBIND_REPLY + _mailbox;
         assert_eq!(__cpuid_count(unbind, 0).eax, u32::MAX);
-        let grant = abi::REPLY_BASE << 8 | crate::link::channel::SOCKET_BELL_BASE;
-        assert_eq!(__cpuid_count(abi::REVOKE + abi::NAMESPACE_BASE + 1, grant).eax, 0);
+        assert_eq!(__cpuid_count(abi::REVOKE + abi::NAMESPACE_BASE + 1, _grant).eax, 0);
         assert_eq!(__cpuid_count(unbind, 0).eax, 0);
         grant_reply(0, 4, 0);
     }

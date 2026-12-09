@@ -47,6 +47,13 @@ impl<const N: usize> Space<N> {
         u32::try_from(slot).ok()
     }
 
+    pub fn mailbox_handles(&self, mailbox: usize) -> (u32, u32) {
+        let handle = |predicate: &dyn Fn(&Option<Right>) -> bool|
+            self.0.iter().position(predicate).and_then(|slot| u32::try_from(slot).ok()).unwrap_or(u32::MAX);
+        (handle(&|entry| *entry == Some(Right::Mailbox(mailbox))),
+         handle(&|entry| matches!(entry, Some(Right::Reply { mailbox: id, .. }) if *id == mailbox)))
+    }
+
     pub fn device_grant(&self, namespace: u64) -> Option<u32> {
         let Right::Namespace(vm) = self.get(namespace)? else { return None };
         let slot = self.0.iter().position(|entry| *entry == Some(Right::DeviceGrant { vm }))?;
@@ -123,6 +130,19 @@ impl Transfer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discover_mailbox_and_bound_reply_in_sparse_slots() {
+        let mut caps = Space::<12>::new();
+        caps.install(9, Right::Mailbox(2)).unwrap();
+        caps.install(1, Right::Reply { mailbox: 1, vcpu: 2 }).unwrap();
+        assert_eq!(caps.mailbox_handles(2), (9, u32::MAX));
+        let bound = Right::Reply { mailbox: 2, vcpu: 4 };
+        caps.install(6, bound).unwrap();
+        assert_eq!(caps.mailbox_handles(2), (9, 6));
+        caps.remove(6, bound).unwrap();
+        assert_eq!(caps.mailbox_handles(2), (9, u32::MAX));
+        assert_eq!(caps.mailbox_handles(usize::MAX), (u32::MAX, u32::MAX));
+    }
     #[test]
     fn bank_discovery_follows_live_handles_in_a_sparse_namespace() {
         let mut issuer = Space::<9>::new();

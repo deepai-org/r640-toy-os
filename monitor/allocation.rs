@@ -5,6 +5,8 @@ use super::{
     manager_abi::*,
 };
 
+const REPLY_BASE: usize = 16;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum RuntimeRequest {
     Wait,
@@ -107,7 +109,7 @@ pub fn bind_reply<const S: usize>(
     let slot = (operand & 255) as usize;
     let id = bases.get(vm)?.checked_add(slot)?;
     if slot >= vcpus || !*created.get(id)? { return None; }
-    authority.install(REPLY_BASE as usize + mailbox, Right::Reply { mailbox, vcpu: id })
+    authority.install(REPLY_BASE + mailbox, Right::Reply { mailbox, vcpu: id })
 }
 
 // Only the manager grants capabilities into guest namespaces. Its single
@@ -116,7 +118,7 @@ pub fn unbind_reply<const S: usize>(
     authority: &mut Space<S>, mailbox_handle: u32, delegated: impl FnOnce(Right) -> bool,
 ) -> Option<()> {
     let Right::Mailbox(mailbox) = authority.get(u64::from(mailbox_handle))? else { return None };
-    let slot = (REPLY_BASE as usize).checked_add(mailbox)?;
+    let slot = REPLY_BASE.checked_add(mailbox)?;
     let right = authority.get(slot as u64)?;
     if !matches!(right, Right::Reply { mailbox: bound, .. } if bound == mailbox) || delegated(right) {
         return None;

@@ -240,6 +240,7 @@ static REMAINING: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
 static QUANTA: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
+const MAILBOX_BASE: usize = 45;
 const DEVICE_SLOT: usize = 49;
 const MEMORY_BASE: usize = DEVICE_SLOT + 1;
 struct Manager { banks: [Option<BankReservation>; ROLES.len()], dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ MEMORY_BASE + memory::MEMORY_BANKS }> }
@@ -264,7 +265,7 @@ impl Manager {
         }
         for bank in 0..memory::MEMORY_BANKS { self.authority.install(MEMORY_BASE + bank, Right::MemoryBank(bank))?; }
         for mailbox in 0..channel::THREAD_SLOTS {
-            self.authority.install(MAILBOX_BASE as usize + mailbox, Right::Mailbox(mailbox))?;
+            self.authority.install(MAILBOX_BASE + mailbox, Right::Mailbox(mailbox))?;
         }
         for id in 0..ROLES.len() {
             self.authority.install(RETIRE_BASE as usize + id, Right::Retire(id))?;
@@ -315,7 +316,7 @@ impl Manager {
         let op = self.cpu.regs.gpr[0] as u32;
         let value = self.cpu.regs.gpr[2] as u32;
         use super::allocation::RuntimeRequest;
-        let mut granted_cores = 0;
+        let mut secondary_result = 0;
         let result = match RuntimeRequest::decode(&self.authority, op, value) {
             Some(RuntimeRequest::Wait) => { BELLS.wait(MANAGER_VCPU); 0 }
             Some(RuntimeRequest::Page { vm, .. }) if !self.created[QUEUE_BASES[vm]] => u32::MAX,
@@ -369,7 +370,7 @@ impl Manager {
                 _ => u32::MAX,
             },
             Some(RuntimeRequest::Capacity { vcpus, cores }) => {
-                granted_cores = cores;
+                secondary_result = cores;
                 u32::try_from(vcpus).ok()?
             }
             // Once a VMCS is attached to a core, changing its affinity requires
@@ -382,6 +383,11 @@ impl Manager {
             Some(RuntimeRequest::Quantum { vm, ticks }) => {
                 QUANTA.get(vm)?.store(ticks, core::sync::atomic::Ordering::Release);
                 0
+            }
+            None if op == FIND_MAILBOX => {
+                let (handle, reply) = self.authority.mailbox_handles(value as usize);
+                secondary_result = reply;
+                handle
             }
             None if op == FREE_MEMORY_BANK && value == 0 => self.authority.free_bank().unwrap_or(u32::MAX),
             None if matches!(op & !255, ASSIGN_MEMORY | CANCEL_MEMORY) => {
@@ -426,7 +432,7 @@ impl Manager {
                 RAM[1].write(channel::TEST_REPORT + channel::REPORT_VCPUS + offset, &[1]);
             }
         }
-        self.cpu.regs.gpr[..4].copy_from_slice(&[u64::from(result), u64::from(granted_cores), 0, 0]);
+        self.cpu.regs.gpr[..4].copy_from_slice(&[u64::from(result), u64::from(secondary_result), 0, 0]);
         vmx::advance()
     }
 

@@ -13,7 +13,6 @@ pub const GRANT: u32 = 0x4000_7800;
 pub const REVOKE: u32 = 0x4000_7900;
 pub const NAMESPACE_BASE: u32 = 6;
 pub const SIGNAL_BASE: u32 = 11;
-pub const REPLY_BASE: u32 = 16;
 pub const MAP_READ: u32 = 0x4000_7b00;
 pub const MAP_WRITE: u32 = 0x4000_7c00;
 pub const UNMAP: u32 = 0x4000_7d00;
@@ -26,7 +25,9 @@ pub const CREATE_VCPU: u32 = 0x4000_8000;
 pub const RETIRE_BASE: u32 = 40;
 pub const EXIT_STATUS: u32 = 0x4000_8100;
 pub const BIND_REPLY: u32 = 0x4000_8500;
-pub const MAILBOX_BASE: u32 = 45;
+// ECX selects the logical mailbox. EAX is its handle, EBX the bound reply
+// handle. A missing right is reported as u32::MAX.
+pub const FIND_MAILBOX: u32 = 0x4000_8e00;
 pub const UNBIND_REPLY: u32 = 0x4000_8600;
 pub const CREATE_VM: u32 = 0x4000_8700;
 pub const ASSIGN_DEVICE: u32 = 0x4000_8800;
