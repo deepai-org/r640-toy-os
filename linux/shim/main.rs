@@ -38,13 +38,20 @@ pub extern "C" fn identity_syscall(arg: u64, second: u64, third: u64, nr: u64, t
         return if unsafe { exchange_record(second, third, offset) } == 0 { 0 } else { -14 };
     }
     if nr == 14 {
-        return identity::signal_mask(arg, second, third, fourth, thread, |input, output, old| {
-            unsafe extern "C" { fn exchange_word(input: u64, output: u64, old: u64, result: &mut u64) -> u64; }
-            let mut result = 0;
-            // SAFETY: the assembly follows SysV, writing one word to result. Only the
-            // monitor interprets input/output as addresses, after checking guest access.
-            (unsafe { exchange_word(input, output, old, &mut result) } == 0).then_some(result)
-        });
+        return identity::signal_mask(arg, second, third, fourth, thread, exchange_user_word);
+    }
+    if nr == identity::TIME {
+        let tick = core::arch::x86_64::__cpuid_count(identity::REALTIME_SECONDS, 0);
+        let seconds = u64::from(tick.edx) << 32 | u64::from(tick.eax);
+        return identity::time(arg, seconds, |dst, value| exchange_user_word(0, dst, value).is_some());
     }
     identity::dispatch(arg, second as u32, third as u32, nr, thread)
+}
+
+fn exchange_user_word(input: u64, output: u64, old: u64) -> Option<u64> {
+    unsafe extern "C" { fn exchange_word(input: u64, output: u64, old: u64, result: &mut u64) -> u64; }
+    let mut result = 0;
+    // SAFETY: the assembly follows SysV, writing one word to result. Only the
+    // monitor interprets input/output as addresses, after checking guest access.
+    (unsafe { exchange_word(input, output, old, &mut result) } == 0).then_some(result)
 }

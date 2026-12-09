@@ -10,7 +10,6 @@ use super::{
 
 const WRITEV: u64 = 20;
 const IOV_MAX: usize = 1024; // Linux UIO_MAXIOV. IPC still carries at most LIMIT bytes.
-const TIME: u64 = 201;
 const CLOCK_GETTIME: u64 = 228;
 
 // Every argument form of a listed call must preserve guest mappings and JIT
@@ -450,23 +449,16 @@ impl Process {
                 gpr[0] = ram.program_break(a as usize) as u64;
                 return Some(true);
             }
-            TIME | CLOCK_GETTIME => {
-                let (clock, dst) = if nr == TIME { (0, a) } else { (a, b) };
-                if let Some((sec, ns)) = crate::ticks::clock(clock) {
-                    let seconds_only = nr == TIME;
-                    let len = if seconds_only { 8 } else { 16 };
-                    if seconds_only && dst == 0 {
-                        gpr[0] = sec;
-                    } else if ram.user_range(dst as usize, len, true) {
-                        ram.write(dst as usize, &sec.to_le_bytes());
-                        if !seconds_only { ram.write(dst as usize + 8, &ns.to_le_bytes()); }
-                        gpr[0] = if seconds_only { sec } else { 0 };
-                    } else {
-                        gpr[0] = (-14i64) as u64;
+            CLOCK_GETTIME => {
+                if let Some((sec, ns)) = crate::ticks::clock(a) {
+                    if !ram.user_range(b as usize, 16, true) { Some(14) }
+                    else {
+                        ram.write(b as usize, &sec.to_le_bytes());
+                        ram.write(b as usize + 8, &ns.to_le_bytes());
+                        gpr[0] = 0;
+                        return Some(true);
                     }
-                    return Some(true);
-                }
-                Some(22)
+                } else { Some(22) }
             }
             318 => {
                 let n = b.min(256) as usize;
@@ -1053,18 +1045,10 @@ mod tests {
         assert!(MAPPED.read(dst, &mut old));
         assert_eq!(old, [13; RLIMIT_BYTES]);
         MAPPED.write(dst, &[0; 4]);
-        for (address, expected) in [(0, 1), (STACK_TOP - 4, -14), (usize::MAX, -14)] {
-            let mut regs = [0; 15];
-            regs[0] = TIME;
-            regs[5] = address as u64;
-            assert_eq!(Process::new(0).call(&MAPPED, &mut regs), Some(true));
-            assert_eq!(regs[0] as i64, expected);
-        }
         for nr in (0..=1024).chain([0x4000_0000, u64::MAX]) {
             let mut process = Process::new(0);
             let mut regs = [0; 15];
             regs[0] = nr;
-            if nr == TIME { regs[5] = dst as u64; }
             if nr == 49 {
                 regs[4] = dst as u64;
                 regs[3] = 16;
@@ -1124,12 +1108,6 @@ mod tests {
                         7 | 9 | 10 | 11 | 42 | 233 | 281 => assert!(alive && regs[0] as i64 == -22),
                         12 => assert!(alive && regs[0] >= (4 << 20)),
                         158 => assert!(alive && regs[0] == 0),
-                        201 => {
-                            let mut seconds = [0; 8];
-                            assert!(alive && MAPPED.read(dst, &mut seconds));
-                            assert_eq!(u64::from_le_bytes(seconds), 1);
-                            assert_eq!(regs[0], 1);
-                        }
                         318 => assert!(alive && regs[0] == 0),
                         60 | 231 => assert!(!alive),
                         _ => assert!(alive && regs[0] as i64 == -38, "syscall {nr}"),

@@ -23,6 +23,26 @@ pub fn action_offset(signal: u64, installing: bool) -> Option<usize> {
 
 // Shim-only hypercall: copy in one optional user word, then copy out another.
 pub const EXCHANGE_RECORD: u32 = 0x4000_a200;
+// EDX:EAX returns UTC seconds, or u64::MAX when firmware supplied no epoch.
+pub const REALTIME_SECONDS: u32 = 0x4000_a300;
+pub const TIME: u64 = 201;
+pub fn time(dst: u64, seconds: u64, write: impl FnOnce(u64, u64) -> bool) -> i64 {
+    if seconds == u64::MAX { return -22; }
+    if dst != 0 && !write(dst, seconds) { return -14; }
+    seconds as i64
+}
+
+#[test]
+fn time_optionally_copies_the_same_epoch_it_returns() {
+    assert!(handles(TIME));
+    assert_eq!(time(0, 1, |_, _| panic!()), 1);
+    assert_eq!(time(42, 1, |dst, sec| (dst, sec) == (42, 1)), 1);
+    for dst in [0x200000 - 4, u64::MAX] {
+        assert_eq!(time(dst, 1, |_, _| false), -14);
+    }
+    assert_eq!(time(42, u64::MAX, |_, _| panic!()), -22);
+}
+
 pub const EXCHANGE_WORD: u32 = 0x4000_a100;
 
 pub fn signal_mask(how: u64, input: u64, output: u64, size: u64, thread: &mut ThreadContext,
@@ -38,7 +58,7 @@ pub fn signal_mask(how: u64, input: u64, output: u64, size: u64, thread: &mut Th
 }
 
 pub const USER_ID: u32 = 65534;
-pub fn handles(nr: u64) -> bool { matches!(nr, 13 | 14 | 39 | 102 | 104 | 107 | 108 | 117 | 119 | 186 | 218) }
+pub fn handles(nr: u64) -> bool { matches!(nr, TIME | 13 | 14 | 39 | 102 | 104 | 107 | 108 | 117 | 119 | 186 | 218) }
 
 pub fn dispatch(arg: u64, effective: u32, saved: u32, nr: u64, thread: &mut ThreadContext) -> i64 {
     match nr {

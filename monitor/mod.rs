@@ -650,6 +650,12 @@ fn step(
         let rip = usize::try_from(vmx::read(fields::GUEST_RIP)?).ok()?;
         (memory::SHIM_ENTRY..memory::SHIM_ENTRY + memory::PAGE).contains(&rip)
     };
+    if in_shim && reason == CPUID_EXIT && cpu.regs.gpr[0] == u64::from(super::identity::REALTIME_SECONDS) {
+        let seconds = crate::ticks::clock(0).map_or(u64::MAX, |(s, _)| s);
+        cpu.regs.gpr[0] = u64::from(seconds as u32);
+        cpu.regs.gpr[3] = seconds >> 32;
+        return vmx::advance();
+    }
     if in_shim && reason == CPUID_EXIT && cpu.regs.gpr[0] == u64::from(super::identity::EXCHANGE_RECORD) {
         let (input, output, offset) = (cpu.regs.gpr[5] as usize, cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize);
         let copied = threads.wait(|_| {
