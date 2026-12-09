@@ -20,6 +20,6 @@ pub extern "C" fn initial_stack(out: &mut launch::InitialStack, boot: &boot::Boo
 }
 
 #[no_mangle]
-pub extern "C" fn identity_syscall(real: u32, effective: u32, saved: u32, nr: u64, tid: u32) -> i64 {
-    identity::dispatch(real, effective, saved, nr, tid)
+pub extern "C" fn identity_syscall(arg: u64, effective: u32, saved: u32, nr: u64, thread: &mut identity::ThreadContext) -> i64 {
+    identity::dispatch(arg, effective, saved, nr, thread)
 }

@@ -41,10 +41,10 @@ _start:
     check 104,65534
     check 107,65534
     check 108,65534
-    /* The two TID addresses alias so the parent observes both clone's
-     * published child ID and the zero written at thread exit. */
+    /* The child replaces clone's clear-TID address before exit. */
     sub $32, %rsp
     movl $0, (%rsp)
+    movl $-1, 4(%rsp)
     mov $0x003d0f00, %edi
     lea -4096(%rsp), %rsi
     mov %rsp, %rdx
@@ -59,8 +59,10 @@ _start:
     jne fail
 1:
     pause
-    cmpl $0, (%rsp)
+    cmpl $0, 4(%rsp)
     jne 1b
+    cmpl $2, (%rsp)
+    jne fail
     check 186,1
     jmp passed
 child:
@@ -68,6 +70,8 @@ child:
     cmp %eax, (%rdx)
     jne fail
     check 39,1
+    lea 4(%rdx), %rdi
+    check 218,2
     xor %edi, %edi
     mov $60, %eax
     syscall

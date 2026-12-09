@@ -49,7 +49,7 @@ shim_identity:
     sub $8, %rsp
     cld
     /* 5 frame words, 6 saved arguments and the alignment word below RSP0. */
-    mov 12*8(%rsp), %r8d
+    lea 12*8(%rsp), %r8
     mov %rax, %rcx
     call identity_syscall
     add $8, %rsp

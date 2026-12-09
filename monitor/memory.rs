@@ -22,7 +22,10 @@ pub mod boot;
 pub const BOOT_ROOT: usize = PAGE;
 const BOOT_LEAF: usize = shim_paging::PROCESS_ROOT + shim_paging::DIRECTORY_PAGES * PAGE;
 // Reserve a 16-byte aligned header above the hardware interrupt frame.
-pub fn shim_context(slot: usize) -> usize { trap_stack_top(slot) - 16 }
+pub fn shim_context(slot: usize) -> usize { trap_stack_top(slot) - core::mem::size_of::<super::identity::ThreadContext>() }
+pub fn clear_tid_slot(slot: usize) -> usize {
+    shim_context(slot) + core::mem::offset_of!(super::identity::ThreadContext, clear_tid)
+}
 pub const SHIM_ENTRY: usize = 0x80000;
 pub const SHIM_STACK_TOP: usize = SHIM_ENTRY + 2 * PAGE;
 #[repr(C, align(4096))]
@@ -746,6 +749,7 @@ impl Ept {
                 // RSP0 follows the reserved first four bytes of a 64-bit TSS.
                 let context = shim_context(slot);
                 ram.word(context, u64::from(slot == 0));
+                ram.word(clear_tid_slot(slot), 0);
                 ram.write(base + 4, &(context as u64).to_le_bytes()).then_some(())?;
             }
         }

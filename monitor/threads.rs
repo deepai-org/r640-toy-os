@@ -18,7 +18,6 @@ struct Wait {
 }
 struct Thread {
     id: u32,
-    clear_tid: usize,
     wait: Option<Wait>,
     regs: Registers,
     state: UserState,
@@ -29,7 +28,6 @@ impl Thread {
     const fn empty() -> Self {
         Self {
             id: 0,
-            clear_tid: 0,
             wait: None,
             regs: Registers::new(),
             state: UserState::new(),
@@ -101,7 +99,7 @@ impl Threads {
         }
         if *generation != t.id {
             t.state.restore()?;
-            ram.write(super::memory::shim_context(slot), &t.id.to_le_bytes()).then_some(())?;
+            ram.write(super::memory::shim_context(slot), &u64::from(t.id).to_le_bytes()).then_some(())?;
             *regs = t.regs.clone();
             *generation = t.id;
         }
@@ -164,10 +162,6 @@ impl Threads {
                 0
             }
             13 => EINVAL,
-            218 => {
-                self.slots[self.active].clear_tid = a as usize;
-                self.slots[self.active].id as u64
-            }
             14 if d == 8 => {
                 if (b != 0 && !ram.user_range(b as usize, 8, false))
                     || (c != 0 && !ram.user_range(c as usize, 8, true))
@@ -213,9 +207,9 @@ impl Threads {
                 state.fs = e;
                 let mut child = regs.clone();
                 child.gpr[0] = 0;
+                ram.write(super::memory::clear_tid_slot(i), &d.to_le_bytes()).then_some(())?;
                 self.slots[i] = Thread {
                     id,
-                    clear_tid: d as usize,
                     wait: None,
                     regs: child,
                     state,
@@ -277,7 +271,7 @@ impl Threads {
                 }
             }
             60 if self.slots.iter().filter(|t| t.id != 0).count() > 1 => {
-                let clear = self.slots[self.active].clear_tid;
+                let clear = read64(ram, super::memory::clear_tid_slot(self.active)) as usize;
                 if clear != 0 && ram.user_range(clear, 4, true) {
                     ram.write(clear, &0u32.to_ne_bytes());
                     self.wake(clear, 1, u32::MAX);
