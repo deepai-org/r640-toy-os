@@ -26,6 +26,12 @@ pub fn shim_context(slot: usize) -> usize { trap_stack_top(slot) - core::mem::si
 pub fn clear_tid_slot(slot: usize) -> usize {
     shim_context(slot) + core::mem::offset_of!(super::identity::ThreadContext, clear_tid)
 }
+pub fn signal_mask_slot(slot: usize) -> usize {
+    shim_context(slot) + core::mem::offset_of!(super::identity::ThreadContext, signal_mask)
+}
+pub fn signal_set_slot(slot: usize) -> usize {
+    shim_context(slot) + core::mem::offset_of!(super::identity::ThreadContext, signal_set)
+}
 pub const SHIM_ENTRY: usize = 0x80000;
 pub const SHIM_STACK_TOP: usize = SHIM_ENTRY + 2 * PAGE;
 #[repr(C, align(4096))]
@@ -758,6 +764,7 @@ impl Ept {
                 let context = shim_context(slot);
                 ram.word(context, u64::from(slot == 0));
                 ram.word(clear_tid_slot(slot), 0);
+                ram.word(signal_mask_slot(slot), 0);
                 ram.write(base + 4, &(context as u64).to_le_bytes()).then_some(())?;
             }
         }

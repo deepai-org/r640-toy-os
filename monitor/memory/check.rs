@@ -171,7 +171,9 @@ impl Ept {
                 if role.linux_abi() && (TRAP_STACK_BASE..trap_stack_top(context_count(role) - 1)).contains(&gpa) {
                     let slot = (gpa - TRAP_STACK_BASE) / (2 * PAGE);
                     let top = trap_stack_top(slot);
-                    assert_eq!(ram.table_word(tss_address(slot) + 4), (top - 16) as u64);
+                    let rsp0 = ram.table_word(tss_address(slot) + 4) as usize;
+                    assert_eq!(rsp0 % 16, 0);
+                    assert_eq!(rsp0.checked_add(size_of::<super::super::identity::ThreadContext>()), Some(top));
                     assert_eq!(ram.table_word(0x6000 + gpa / PAGE * 8), gpa as u64 | 0x63);
                     let expected = if gpa == top - PAGE { ram.physical(gpa).unwrap() | WB | 3 } else { 0 };
                     assert_eq!(leaf, expected);

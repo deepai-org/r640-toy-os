@@ -21,7 +21,6 @@ struct Thread {
     wait: Option<Wait>,
     regs: Registers,
     state: UserState,
-    signal_mask: u64,
     syscall: super::linux::Process,
 }
 impl Thread {
@@ -31,7 +30,6 @@ impl Thread {
             wait: None,
             regs: Registers::new(),
             state: UserState::new(),
-            signal_mask: 0,
             syscall: super::linux::Process::new(0),
         }
     }
@@ -169,20 +167,14 @@ impl Threads {
                 {
                     return Some(EFAULT);
                 }
-                let mask = &mut self.slots[self.active].signal_mask;
-                let old = *mask;
+                if b != 0 && a > 2 { return Some(EINVAL); }
+                let old = read64(ram, super::memory::signal_mask_slot(self.active));
+                // Read the input before copying out the old mask: the pointers may alias.
                 if b != 0 {
                     let set = read64(ram, b as usize);
-                    *mask = match a {
-                        0 => old | set,
-                        1 => old & !set,
-                        2 => set,
-                        _ => return Some(EINVAL),
-                    };
+                    ram.write(super::memory::signal_set_slot(self.active), &set.to_ne_bytes()).then_some(())?;
                 }
-                if c != 0 {
-                    ram.write(c as usize, &old.to_ne_bytes());
-                }
+                if c != 0 { ram.write(c as usize, &old.to_ne_bytes()); }
                 0
             }
             56 => {
@@ -209,12 +201,13 @@ impl Threads {
                 let mut child = regs.clone();
                 child.gpr[0] = 0;
                 ram.write(super::memory::clear_tid_slot(i), &d.to_le_bytes()).then_some(())?;
+                let mask = read64(ram, super::memory::signal_mask_slot(self.active));
+                ram.write(super::memory::signal_mask_slot(i), &mask.to_ne_bytes()).then_some(())?;
                 self.slots[i] = Thread {
                     id,
                     wait: None,
                     regs: child,
                     state,
-                    signal_mask: self.slots[self.active].signal_mask,
                     syscall: super::linux::Process::new(i),
                 };
                 ram.write(c as usize, &id.to_ne_bytes());

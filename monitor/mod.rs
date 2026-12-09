@@ -702,10 +702,24 @@ fn step(
             if super::identity::handles(cpu.regs.gpr[0]) {
                 return vmx::reflect_invalid_opcode();
             }
+            // Stage a valid signal set before reflecting the instruction. The shim
+            // mutates its private thread mask without dereferencing userspace pointers.
+            let signal_result = if cpu.regs.gpr[0] == 14 {
+                let result = threads.wait(|group| {
+                    group.select_live(slot, cpu.generation).then_some(())?;
+                    group.call(ram, &mut cpu.regs)
+                }).unwrap_or((-38i64) as u64);
+                if result == 0 && cpu.regs.gpr[4] != 0 { return vmx::reflect_invalid_opcode(); }
+                Some(result)
+            } else { None };
             let next = rip.checked_add(2)? as u64;
             cpu.regs.gpr[2] = next; // RCX and R11 are clobbered by Linux SYSCALL.
             cpu.regs.gpr[10] = vmx::read(fields::GUEST_RFLAGS)?;
             vmx::resume_syscall(next)?;
+            if let Some(result) = signal_result {
+                cpu.regs.gpr[0] = result;
+                return Some(());
+            }
             let nr = cpu.regs.gpr[0];
             let arg = cpu.regs.gpr[5];
             let diagnostic_args = [arg, cpu.regs.gpr[4], cpu.regs.gpr[3]];

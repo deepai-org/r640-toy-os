@@ -43,6 +43,15 @@ _start:
     check 108,65534
     /* The child replaces clone's clear-TID address before exit. */
     sub $32, %rsp
+    /* Set the parent mask using the same address for input and output. */
+    movq $32, 8(%rsp)
+    lea 8(%rsp), %rsi
+    mov %rsi, %rdx
+    mov $2, %edi
+    mov $8, %r10d
+    check 14,0
+    cmpq $0, 8(%rsp)
+    jne fail
     movl $0, (%rsp)
     movl $-1, 4(%rsp)
     mov $0x003d0f00, %edi
@@ -64,6 +73,12 @@ _start:
     cmpl $2, (%rsp)
     jne fail
     check 186,1
+    xor %esi, %esi
+    lea 8(%rsp), %rdx
+    mov $8, %r10d
+    check 14,0
+    cmpq $32, 8(%rsp)
+    jne fail
     jmp passed
 child:
     check 186,2
@@ -72,6 +87,19 @@ child:
     check 39,1
     lea 4(%rdx), %rdi
     check 218,2
+    /* The child inherits the parent mask and can change its own copy. */
+    movq $4, -16(%rsp)
+    lea -16(%rsp), %rsi
+    lea -8(%rsp), %rdx
+    mov $2, %edi
+    mov $8, %r10d
+    check 14,0
+    cmpq $32, -8(%rsp)
+    jne fail
+    xor %esi, %esi
+    check 14,0
+    cmpq $4, -8(%rsp)
+    jne fail
     xor %edi, %edi
     mov $60, %eax
     syscall
