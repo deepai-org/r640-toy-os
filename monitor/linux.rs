@@ -89,6 +89,7 @@ enum Reply {
 }
 pub struct Process {
     slot: usize,
+    file_table: usize,
     // A blocked syscall yields to the other guests, including on one CPU.
     pending: Option<Reply>,
     socket_io: bool,
@@ -100,9 +101,13 @@ impl Process {
     pub const fn new(slot: usize) -> Self {
         Self {
             slot,
+            file_table: slot,
             pending: None,
             socket_io: false,
         }
+    }
+    pub fn child(&self, slot: usize) -> Self {
+        Self { file_table: self.file_table, ..Self::new(slot) }
     }
     pub fn endpoint_slot(&self) -> usize { self.slot }
 
@@ -285,7 +290,7 @@ impl Process {
             4 | 6 => (NEWFSTATAT, -100i64 as u64, a, b, 0),
             _ => (nr, a, b, c, gpr[9]),
         };
-        let packages = &socket_endpoint(super::channel::file_owner(self.slot))?.peer.packages;
+        let packages = &socket_endpoint(self.file_table)?.peer.packages;
         if let Some(answer) = super::package::syscall(ram, packages, nr, [a, b, c, stat_flags, gpr[7], gpr[8]]) {
             gpr[0] = answer.map_or_else(|e| (-i64::from(e)) as u64, |v| v as u64);
             return Some(true);
@@ -872,6 +877,16 @@ mod tests {
     static RAM: Ram = Ram::new();
 
     #[test]
+    fn cloned_threads_keep_the_process_file_table() {
+        for primary in 0..super::super::channel::THREAD_SLOTS {
+            let parent = Process::new(primary);
+            let child = parent.child(1);
+            assert_eq!(child.endpoint_slot(), 1);
+            assert_eq!(child.child(2).file_table, primary);
+        }
+    }
+
+    #[test]
     fn only_reviewed_syscalls_can_run_with_peers() {
         let allowed = [0, 1, 7, 20, 44, 45, 228, 233, 281, 291];
         for nr in (0..=1024).chain([1 << 30, 1 << 32, u64::MAX]) {
@@ -887,6 +902,7 @@ mod tests {
     fn pending_syscall_waits_only_for_an_empty_mailbox() {
         let mut process = Process {
             slot: 0,
+            file_table: 0,
             pending: Some(Reply::Scalar),
             socket_io: false,
         };
@@ -935,6 +951,7 @@ mod tests {
         ] {
             let mut process = Process {
                 slot: 0,
+                file_table: 0,
                 pending: Some(expected),
                 socket_io: false,
             };

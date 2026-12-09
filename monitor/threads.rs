@@ -173,7 +173,7 @@ impl Threads {
                     wait: None,
                     regs: child,
                     state,
-                    syscall: super::linux::Process::new(i),
+                    syscall: self.slots[self.active].syscall.child(i),
                 };
                 ram.write(c as usize, &id.to_ne_bytes());
                 u64::from(id)

@@ -181,12 +181,6 @@ impl PackageSlots {
     }
 }
 
-// The SSH shell and the two SQLite sibling processes have private mailboxes.
-// All threads of the ordinary Linux process use its primary descriptor table.
-pub fn file_owner(slot: usize) -> usize {
-    if SQL_RECOVERY_TEST || slot == THREAD_SLOTS - 1 && matches!(option_env!("LINUX_EXECUTABLE"),
-        Some(name) if matches!(name.as_bytes(), b"dropbearmulti")) { slot } else { 0 }
-}
 #[repr(C, align(4096))]
 pub struct Page {
     published: AtomicU32,
