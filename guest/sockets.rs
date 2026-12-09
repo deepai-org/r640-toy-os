@@ -741,6 +741,8 @@ impl Sockets {
             OPENAT | NEWFSTATAT if crate::link::channel::SQL_CONTENTION && self.slot == 3 && body == b"/hold" => {
                 // Withhold this reply so the writer stays alive holding its transaction.
                 Link::socket_endpoint(3).own.injected_crash.store(2, core::sync::atomic::Ordering::Release);
+                #[cfg(not(test))]
+                Link::signal(crate::link::channel::CONTENTION_READER_SIGNAL);
                 self.call_len = 0;
                 return None;
             }

@@ -63,9 +63,12 @@ impl Admission {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start { Runnable, Suspended, Waiting }
+
 pub struct Allocation<const N: usize> {
     pub counts: [usize; N],
-    pub held: [bool; N],
+    pub start: [Start; N],
     pub masks: [u32; N],
     pub quanta: [u32; N],
 }
@@ -73,7 +76,7 @@ impl<const N: usize> Allocation<N> {
     pub fn new() -> Self {
         Self {
             counts: [0; N],
-            held: [false; N],
+            start: [Start::Runnable; N],
             masks: [0; N],
             quanta: [0; N],
         }
@@ -91,7 +94,8 @@ impl<const N: usize> Allocation<N> {
             return None;
         };
         match op & !255 {
-            SUSPEND if value == 0 => *self.held.get_mut(vm)? = true,
+            SUSPEND if value == 0 => *self.start.get_mut(vm)? = Start::Suspended,
+            START_PARKED if value == 0 => *self.start.get_mut(vm)? = Start::Waiting,
             CAPACITY => return vcpus.try_into().ok(),
             SET_COUNT if (1..=vcpus).contains(&(value as usize)) => {
                 *self.counts.get_mut(vm)? = value as usize
@@ -206,6 +210,12 @@ mod tests {
         .unwrap();
         caps.install(0, Right::Wait).unwrap();
         let mut config = Allocation::<1>::new();
+        assert_eq!(config.start, [Start::Runnable]);
+        assert_eq!(config.request(&caps, START_PARKED, 0), None);
+        assert_eq!(config.request(&caps, START_PARKED | 2, 1), None);
+        assert_eq!(config.start, [Start::Runnable]);
+        assert_eq!(config.request(&caps, START_PARKED | 2, 0), Some(0));
+        assert_eq!(config.start, [Start::Waiting]);
         assert_eq!(config.request(&caps, CAPACITY | 2, 0), Some(3));
         for count in 1..=3 {
             assert_eq!(config.request(&caps, SET_COUNT | 2, count), Some(0));

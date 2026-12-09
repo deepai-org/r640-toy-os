@@ -18,6 +18,7 @@ pub const REPORT_SCHEDULER: usize = REPORT_RUNTIME + size_of::<u64>();
 pub const REPORT_JIT: usize = REPORT_SCHEDULER + 4 * size_of::<u64>();
 pub const REPORT_VCPUS: usize = REPORT_JIT + 4 * size_of::<u64>();
 pub const REPORT_BYTES: usize = REPORT_VCPUS + 8;
+pub const CONTENTION_READER_SIGNAL: u32 = 2;
 pub const SOCKET_BELL_BASE: u32 = 4;
 pub const DOORBELL_LEAF: u32 = 0x40006402;
 pub const TEST_REPORT: usize = BASE + MAILBOX_COUNT * 4096;

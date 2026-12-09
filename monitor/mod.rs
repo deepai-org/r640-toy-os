@@ -170,14 +170,10 @@ fn run_core(
         }
         let mut candidates = affinity_slots;
         candidates[LINUX_ID] &= LIVE_THREADS.load(core::sync::atomic::Ordering::Acquire);
-        // The recovery fixture stages its three independent workload VMs.
+        // An injected failure must also retire a writer parked on its withheld reply.
         let crash = if SQL_RECOVERY_TEST {
             memory::socket_endpoint(3)?.peer.injected_crash.load(core::sync::atomic::Ordering::Acquire)
         } else { 0 };
-        if SQL_RECOVERY_TEST && channel::SQL_CONTENTION && crash != 2
-            && REMAINING[3].load(core::sync::atomic::Ordering::Acquire) != 0 {
-            candidates[0] = 0;
-        }
         let ready = super::runqueue::eligible(&QUEUE_BASES, candidates, |vm, id| {
             (vm == MANAGER_BANK || ADMISSION[id].runnable())
                 && (!BELLS.is_sleeping(id) || id == 3 && crash == 1)
@@ -501,7 +497,14 @@ impl Monitor {
             for id in i..i + allocation.counts[i] {
                 init_vcpu(&hw, i, id, pointer, allocation.quanta[i], false)?;
                 ADMISSION[id].provision()?;
-                if id == i && allocation.held[i] { ADMISSION[id].activate(false)?; }
+                if id == i {
+                    use super::allocation::Start;
+                    match allocation.start[i] {
+                        Start::Suspended => ADMISSION[id].activate(false)?,
+                        Start::Waiting => BELLS.wait(id),
+                        Start::Runnable => {}
+                    }
+                }
                 if DIAGNOSTIC { RAM[1].write(channel::TEST_REPORT + channel::REPORT_VCPUS + i, &[(id - i + 1) as u8]); }
             }
         }

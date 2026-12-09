@@ -26,6 +26,11 @@ pub fn run() -> ! {
         && matches!(option_env!("LINUX_MODE"), Some("sqlite-file" | "sqlite-contention"));
     let mut writer_held = sql_test;
     let mut reader_held = sql_test && option_env!("LINUX_MODE") == Some("sqlite-file");
+    if sql_test && !reader_held {
+        assert_eq!(__cpuid_count(abi::START_PARKED, 0).eax, 0);
+        let signal = (abi::SIGNAL_BASE << 8) | crate::link::channel::CONTENTION_READER_SIGNAL;
+        assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, signal).eax, 0);
+    }
     if writer_held { assert_eq!(__cpuid_count(abi::SUSPEND + 3, 0).eax, 0); }
     if reader_held { assert_eq!(__cpuid_count(abi::SUSPEND, 0).eax, 0); }
     for vm in [0, 3] {

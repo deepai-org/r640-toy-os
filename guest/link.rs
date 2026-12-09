@@ -121,6 +121,12 @@ impl Link {
         sent
     }
 
+    #[cfg(all(role = "kernel", not(test)))]
+    pub fn signal(handle: u32) {
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        core::hint::black_box(core::arch::x86_64::__cpuid_count(channel::DOORBELL_LEAF, handle));
+    }
+
     pub fn send(&self, bytes: &[u8]) -> bool {
         let sent = self.endpoint.send(bytes);
         #[cfg(all(role = "kernel", not(test)))]
@@ -131,11 +137,7 @@ impl Link {
                 _ => None,
             };
             if let Some(target) = target {
-                core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                core::hint::black_box(core::arch::x86_64::__cpuid_count(
-                    channel::DOORBELL_LEAF,
-                    target,
-                ));
+                Self::signal(target);
             }
         }
         sent
