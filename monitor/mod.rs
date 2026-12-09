@@ -329,8 +329,8 @@ impl Manager {
                 self.created = created;
                 sealed = true;
                 Some(0)
-            } else if sealed && op & !255 == BIND_REPLY {
-                self.bind_reply(op, value)
+            } else if sealed && matches!(op & !255, BIND_REPLY | UNBIND_REPLY) {
+                self.reply_binding(op, value)
             } else if !sealed {
                 allocation.request(&self.authority, op, value)
             } else { None }.unwrap_or(u32::MAX);
@@ -338,7 +338,13 @@ impl Manager {
             vmx::advance()?;
         }
     }
-    fn bind_reply(&mut self, op: u32, value: u32) -> Option<u32> {
+    fn reply_binding(&mut self, op: u32, value: u32) -> Option<u32> {
+        if op & !255 == super::manager_abi::UNBIND_REPLY {
+            if value != 0 { return None; }
+            super::allocation::unbind_reply(&mut self.authority, op & 255, |right|
+                CAPS.iter().any(|caps| caps.wait(|space| space.contains(right))))?;
+            return Some(0);
+        }
         super::allocation::bind_reply(&mut self.authority, op & 255, value, &QUEUE_BASES, &self.created)?;
         Some(0)
     }
@@ -410,7 +416,7 @@ impl Manager {
                 QUANTA.get(vm)?.store(ticks, core::sync::atomic::Ordering::Release);
                 0
             }
-            None if op & !255 == BIND_REPLY => self.bind_reply(op, value).unwrap_or(u32::MAX),
+            None if matches!(op & !255, BIND_REPLY | UNBIND_REPLY) => self.reply_binding(op, value).unwrap_or(u32::MAX),
             None if matches!(op & !255, GRANT | REVOKE) => self.transfer(op, value).unwrap_or(u32::MAX),
             None => u32::MAX,
         };

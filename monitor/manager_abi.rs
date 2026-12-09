@@ -31,3 +31,4 @@ pub const START_PARKED: u32 = 0x4000_8200;
 pub const EXIT_STATUS: u32 = 0x4000_8100;
 pub const BIND_REPLY: u32 = 0x4000_8500;
 pub const MAILBOX_BASE: u32 = 45;
+pub const UNBIND_REPLY: u32 = 0x4000_8600;

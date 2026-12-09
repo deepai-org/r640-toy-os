@@ -33,12 +33,14 @@ impl<const N: usize> Space<N> {
         Some(())
     }
 
-    fn remove(&mut self, slot: usize, expected: Right) -> Option<()> {
+    pub(super) fn remove(&mut self, slot: usize, expected: Right) -> Option<()> {
         let entry = self.0.get_mut(slot)?;
         if *entry != Some(expected) { return None; }
         *entry = None;
         Some(())
     }
+
+    pub fn contains(&self, right: Right) -> bool { self.0.contains(&Some(right)) }
 
     pub fn get(&self, handle: u64) -> Option<Right> {
         *self.0.get(usize::try_from(handle).ok()?)?

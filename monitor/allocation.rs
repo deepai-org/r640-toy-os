@@ -153,6 +153,20 @@ pub fn bind_reply<const S: usize>(
     authority.install(REPLY_BASE as usize + mailbox, Right::Reply { mailbox, vcpu: id })
 }
 
+// Only the manager grants capabilities into guest namespaces. Its single
+// command stream serializes the delegated-copy check with grants and revokes.
+pub fn unbind_reply<const S: usize>(
+    authority: &mut Space<S>, mailbox_handle: u32, delegated: impl FnOnce(Right) -> bool,
+) -> Option<()> {
+    let Right::Mailbox(mailbox) = authority.get(u64::from(mailbox_handle))? else { return None };
+    let slot = (REPLY_BASE as usize).checked_add(mailbox)?;
+    let right = authority.get(slot as u64)?;
+    if !matches!(right, Right::Reply { mailbox: bound, .. } if bound == mailbox) || delegated(right) {
+        return None;
+    }
+    authority.remove(slot, right)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,6 +283,28 @@ mod tests {
         assert_eq!(bind_reply(&mut caps, 0, 45 << 8 | 1, &[0, 1], &created), Some(()));
         assert_eq!(caps.get(16), Some(Right::Reply { mailbox: 0, vcpu: 2 }));
         assert_eq!(bind_reply(&mut caps, 0, 45 << 8 | 1, &[0, 1], &created), None);
+    }
+    #[test]
+    fn rebinding_requires_revocation_of_every_delegated_copy() {
+        let mut issuer = Space::<48>::new();
+        issuer.install(0, Right::Schedule { vm: 0, vcpus: 2, cores: 1 }).unwrap();
+        issuer.install(6, Right::Namespace(0)).unwrap();
+        issuer.install(45, Right::Mailbox(0)).unwrap();
+        let mut receiver = Space::<2>::new();
+        bind_reply(&mut issuer, 0, 45 << 8, &[0], &[true; 2]).unwrap();
+        let aliases = [0, 1].map(|slot|
+            super::super::capability::Transfer::resolve(&issuer, 6, 16 << 8 | slot).unwrap());
+        for alias in &aliases { alias.grant(&mut receiver).unwrap(); }
+        for alias in &aliases {
+            assert!(unbind_reply(&mut issuer, 45, |r| receiver.contains(r)).is_none());
+            alias.revoke(&mut receiver, |_| unreachable!()).unwrap();
+        }
+        assert!(unbind_reply(&mut issuer, 16, |_| false).is_none());
+        unbind_reply(&mut issuer, 45, |r| receiver.contains(r)).unwrap();
+        bind_reply(&mut issuer, 0, 45 << 8 | 1, &[0], &[true; 2]).unwrap();
+        assert_eq!(issuer.get(16), Some(Right::Reply { mailbox: 0, vcpu: 1 }));
+        assert_eq!(receiver.get(0), None);
+        assert_eq!(receiver.get(1), None);
     }
     #[test]
     fn runtime_requests_resolve_the_object_from_the_capability() {

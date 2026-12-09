@@ -69,6 +69,16 @@ pub fn run() -> ! {
     }
     assert_eq!(__cpuid_count(abi::SEAL_ALLOCATION, 0).eax, 0);
     grant_reply(0, 4, 0);
+    #[cfg(linux_diagnostic)]
+    {
+        // Slot zero is suspended until these boot-time bindings are complete.
+        let unbind = abi::UNBIND_REPLY + abi::MAILBOX_BASE;
+        assert_eq!(__cpuid_count(unbind, 0).eax, u32::MAX);
+        let grant = abi::REPLY_BASE << 8 | crate::link::channel::SOCKET_BELL_BASE;
+        assert_eq!(__cpuid_count(abi::REVOKE + abi::NAMESPACE_BASE + 1, grant).eax, 0);
+        assert_eq!(__cpuid_count(unbind, 0).eax, 0);
+        grant_reply(0, 4, 0);
+    }
     if sql_test { grant_reply(2, 0, 0); }
     if sql_test || option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") {
         grant_reply(crate::link::channel::THREAD_SLOTS as u32 - 1, 3, 0);
