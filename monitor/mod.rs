@@ -497,7 +497,7 @@ impl Monitor {
             if role.linux_abi() {
                 for word in 0..2 {
                     RAM[i].write(
-                        super::memory::LINUX_RANDOM + 8 * word,
+                        memory::BOOT_INFO + core::mem::offset_of!(memory::boot::Boot, entropy) + 8 * word,
                         &crate::cpu::random_word()?.to_ne_bytes(),
                     );
                 }

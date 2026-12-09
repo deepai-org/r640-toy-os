@@ -17,6 +17,8 @@ pub const STACK_TOP: usize = 0x20_0000;
 #[allow(dead_code)]
 #[path = "../linux/shim/paging.rs"]
 pub mod shim_paging;
+#[path = "../linux/shim/boot.rs"]
+pub mod boot;
 const BOOT_LEAF: usize = shim_paging::PROCESS_ROOT + shim_paging::DIRECTORY_PAGES * PAGE;
 pub const SHIM_ENTRY: usize = 0x80000;
 pub const SHIM_STACK_TOP: usize = SHIM_ENTRY + 2 * PAGE;
@@ -124,7 +126,7 @@ pub struct Ram(
     AtomicU64, // EPT generation for this VM, including native images
 );
 const LINUX_SP: usize = STACK_TOP - 8192;
-pub const LINUX_RANDOM: usize = LINUX_SP + 384;
+pub const BOOT_INFO: usize = SHIM_STACK_TOP - PAGE;
 pub fn socket_endpoint(slot: usize) -> Option<super::channel::Endpoint<'static>> {
     if slot >= super::channel::THREAD_SLOTS {
         return None;
@@ -852,10 +854,13 @@ impl Ept {
                 Role::SqlRecovery => 3, _ => return None,
             };
             for (i, value) in [phdr_address?, usize::from(u16_at(elf, 56)?),
-                interpreter_base, application_entry, LINUX_RANDOM, variant, ram.limit() / STACK_TOP,
-                if NODE { jit::BASE / STACK_TOP } else { 0 }].into_iter().enumerate() {
-                ram.word(SHIM_STACK_TOP - PAGE + i * 8, value as u64);
+                interpreter_base, application_entry].into_iter().enumerate() {
+                ram.word(BOOT_INFO + core::mem::offset_of!(boot::Boot, image) + i * 8, value as u64);
             }
+            ram.word(BOOT_INFO + core::mem::offset_of!(boot::Boot, variant), variant);
+            let shape = BOOT_INFO + core::mem::offset_of!(boot::Boot, paging);
+            ram.word(shape, (ram.limit() / STACK_TOP) as u64);
+            ram.word(shape + 8, if NODE { (jit::BASE / STACK_TOP) as u64 } else { 0 });
             ram.2.store(entry, Relaxed);
         }
         if !ram.permitted(entry, 1, EXEC) || (role == Role::Nic) != (dma_len > 0) {

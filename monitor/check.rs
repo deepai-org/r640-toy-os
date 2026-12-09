@@ -3,6 +3,7 @@
 mod acpi;
 #[path = "../linux/shim/stack.rs"]
 mod stack;
+use memory::boot;
 #[path = "../linux/shim/launch.rs"]
 mod launch;
 mod capability;
@@ -224,8 +225,8 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         if role.linux_abi() {
             let handoff = memory::SHIM_STACK_TOP - PAGE;
             let mut dirs = [[0; 512]; memory::shim_paging::DIRECTORY_PAGES];
-            memory::shim_paging::initialize(&mut dirs, entry(handoff + 48) as usize,
-                entry(handoff + 56) as usize).unwrap();
+            memory::shim_paging::initialize(&mut dirs, entry(handoff + core::mem::offset_of!(boot::Boot, paging)) as usize,
+                entry(handoff + core::mem::offset_of!(boot::Boot, paging) + 8) as usize).unwrap();
             let root = memory::shim_paging::PROCESS_ROOT;
             for (level, dir) in dirs.iter().enumerate() {
                 let addr = root + level * PAGE;
@@ -240,11 +241,11 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert_ne!(entry(0x3000), dirs[2][0]);
             assert_eq!(dirs[2][0], 0x6000 | 0x27);
             ept.check_isolation(&RAM[i], role);
-            let boot = std::array::from_fn(|n| entry(memory::SHIM_STACK_TOP - PAGE + 8 * n));
+            let boot = boot::Boot { image: std::array::from_fn(|n| entry(handoff + 8 * n)), variant: entry(handoff + core::mem::offset_of!(boot::Boot, variant)), ..Default::default() };
             let mut words = [0; stack::STACK_WORDS];
             let sp = RAM[i].start(role).1 as usize;
             let mut strings = [0; 7680];
-            launch::prepare(&boot, sp, &mut strings, &mut words).expect("guest initial stack");
+            launch::prepare(&boot, sp + 512, (sp + 384) as u64, &mut strings, &mut words).expect("guest initial stack");
             assert!(RAM[i].write(sp + 512, &strings));
             for (n, value) in words.into_iter().enumerate() {
                 assert!(RAM[i].write(sp + 8 * n, &value.to_le_bytes()));

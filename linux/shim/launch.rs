@@ -5,19 +5,39 @@ mod workload {
     include!(env!("WORKLOAD_FILES"));
 }
 
+/// The initial two userspace stack pages, laid out before entering CPL3.
+#[repr(C)]
+pub struct InitialStack {
+    header: [u64; super::stack::STACK_WORDS],
+    seed: [u64; 2],
+    reserved: [u8; 112],
+    strings: [u8; 7680],
+}
+const _: () = assert!(core::mem::size_of::<InitialStack>() == 8192);
+
+impl InitialStack {
+    pub fn initialize(&mut self, boot: &super::boot::Boot) -> Option<()> {
+        let strings = self.strings.as_ptr() as usize;
+        let random = self.seed.as_ptr() as u64;
+        prepare(boot, strings, random, &mut self.strings, &mut self.header)?;
+        self.seed = boot.entropy;
+        Some(())
+    }
+}
+
 pub fn prepare(
-    boot: &[u64; 6],
-    stack_base: usize,
+    boot: &super::boot::Boot,
+    strings_base: usize,
+    random: u64,
     strings: &mut [u8],
     header: &mut [u64; 48],
 ) -> Option<()> {
-    // The loader supplies PHDR, PHNUM, interpreter bias, entry, random seed
-    // address and the boot image variant. argv and envp are guest policy.
+    // The shim chooses argv and envp for the supplied executable variant.
     const MAIN: u64 = 0;
     const SHELL: u64 = 1;
     const SQL_WRITER: u64 = 2;
     const SQL_RECOVERY: u64 = 3;
-    let role = boot[5];
+    let role = boot.variant;
     let args: &[&[u8]] = if role == MAIN && !workload::ARGS.is_empty() {
         workload::ARGS
     } else {
@@ -145,13 +165,13 @@ pub fn prepare(
         strings.get_mut(start..end)?.copy_from_slice(arg);
         *strings.get_mut(end)? = 0;
         cursor = end + 1;
-        stack_base
-            .checked_add(512)?
+        strings_base
             .checked_add(start)
             .map(|p| p as u64)
     };
     let mut layout = [0; super::stack::BOOT_WORDS];
-    layout[..5].copy_from_slice(&boot[..5]);
+    layout[..4].copy_from_slice(&boot.image);
+    layout[4] = random;
     layout[6] = args.len() as u64;
     for (i, arg) in args.iter().enumerate() {
         *layout.get_mut(7 + i)? = copy(arg)?;
@@ -160,4 +180,18 @@ pub fn prepare(
         layout[5] = copy(env)?;
     }
     super::stack::initialize(header, &layout)
+}
+
+#[cfg(test)]
+#[test]
+fn auxiliary_vector_points_to_this_process_entropy() {
+    let mut stack = InitialStack { header: [0; super::stack::STACK_WORDS], seed: [0; 2],
+        reserved: [0; 112], strings: [0; 7680] };
+    let boot = super::boot::Boot { entropy: [0x1234, 0x5678], ..Default::default() };
+    stack.initialize(&boot).unwrap();
+    let argc = stack.header[0] as usize;
+    let env = &stack.header[argc + 2..];
+    let aux = &env[env.iter().position(|&value| value == 0).unwrap() + 1..];
+    assert_eq!(aux.chunks_exact(2).find(|pair| pair[0] == 25).unwrap()[1], stack.seed.as_ptr() as u64);
+    assert_eq!(stack.seed, boot.entropy);
 }

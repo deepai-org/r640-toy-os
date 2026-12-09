@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![no_std]
-core::arch::global_asm!(include_str!("entry.S"), process_root = const paging::PROCESS_ROOT, options(att_syntax));
+mod boot;
+core::arch::global_asm!(include_str!("entry.S"), process_root = const paging::PROCESS_ROOT, shape = const core::mem::offset_of!(boot::Boot, paging), options(att_syntax));
 
 mod paging;
 mod stack;
@@ -12,6 +13,6 @@ pub extern "C" fn initial_address_space(root: &mut paging::Directories, shape: &
 mod launch;
 
 #[no_mangle]
-pub extern "C" fn initial_stack(out: &mut [u64; stack::STACK_WORDS], boot: &[u64; 6], strings: &mut [u8; 7680]) -> bool {
-    launch::prepare(boot, out.as_ptr() as usize, strings, out).is_some()
+pub extern "C" fn initial_stack(out: &mut launch::InitialStack, boot: &boot::Boot) -> bool {
+    out.initialize(boot).is_some()
 }

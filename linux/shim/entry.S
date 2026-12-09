@@ -7,7 +7,7 @@
 shim_start:
     pushq %rsi
     pushq %rdi
-    leaq 16-4096+48(%rsp), %rsi
+    leaq 16-4096+{shape}(%rsp), %rsi
     mov ${process_root}, %edi
     call initial_address_space
     test %al, %al
@@ -16,7 +16,6 @@ shim_start:
     mov %rax, %cr3
     movq 8(%rsp), %rsi
     leaq 16-4096(%rsp), %rax
-    leaq 512(%rsi), %rdx
     movq %rsi, %rdi
     movq %rax, %rsi
     call initial_stack
