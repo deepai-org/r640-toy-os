@@ -9,6 +9,12 @@ mod policy;
 mod boot;
 use core::arch::x86_64::__cpuid_count;
 
+fn namespace(schedule: u32) -> u32 {
+    let handle = __cpuid_count(abi::FIND_NAMESPACE + schedule, 0).eax;
+    assert_ne!(handle, u32::MAX);
+    handle
+}
+
 fn grant_reply(mailbox: u32, vm: u32, slot: u32) -> (u32, u32) {
     let available = __cpuid_count(abi::FIND_MAILBOX, mailbox);
     assert_ne!(available.eax, u32::MAX);
@@ -19,14 +25,14 @@ fn grant_reply(mailbox: u32, vm: u32, slot: u32) -> (u32, u32) {
     let reply = __cpuid_count(abi::FIND_MAILBOX, mailbox).ebx;
     assert_ne!(reply, u32::MAX);
     let grant = reply << 8 | destination;
-    assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, grant).eax, 0);
+    assert_eq!(__cpuid_count(abi::GRANT + namespace(1), grant).eax, 0);
     (available.eax, grant)
 }
 
 fn create_suspended(vm: u8, argument: u64, parked: bool) {
     let operand = abi::create_operand(vm, u16::try_from(argument).unwrap(), parked);
     let vm = u32::from(vm);
-    let create = abi::CREATE_VM + abi::NAMESPACE_BASE + vm;
+    let create = abi::CREATE_VM + namespace(vm);
     assert_eq!(__cpuid_count(abi::REMAINING_COUNT + vm, 0).eax, 0);
     assert_eq!(__cpuid_count(create, operand).eax, 0);
     #[cfg(linux_diagnostic)]
@@ -36,12 +42,12 @@ fn create_suspended(vm: u8, argument: u64, parked: bool) {
 fn reserve_bank(vm: u32) -> u32 {
     let bank = __cpuid_count(abi::FREE_MEMORY_BANK, 0).eax;
     assert_ne!(bank, u32::MAX);
-    let ns = abi::NAMESPACE_BASE + vm;
+    let ns = namespace(vm);
     #[cfg(linux_diagnostic)]
     assert_eq!(__cpuid_count(abi::CREATE_VM + ns, vm).eax, u32::MAX);
     assert_eq!(__cpuid_count(abi::ASSIGN_MEMORY + ns, bank).eax, 0);
     #[cfg(linux_diagnostic)]
-    assert_eq!(__cpuid_count(abi::ASSIGN_MEMORY + abi::NAMESPACE_BASE + 4, bank).eax, u32::MAX);
+    assert_eq!(__cpuid_count(abi::ASSIGN_MEMORY + namespace(4), bank).eax, u32::MAX);
     bank
 }
 
@@ -73,28 +79,28 @@ pub fn run() -> ! {
     let mut reader_held = sql_test && option_env!("LINUX_MODE") == Some("sqlite-file");
     if sql_test && !reader_held {
         let signal = (abi::SIGNAL_BASE << 8) | crate::link::channel::CONTENTION_READER_SIGNAL;
-        assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, signal).eax, 0);
+        assert_eq!(__cpuid_count(abi::GRANT + namespace(1), signal).eax, 0);
     }
     if writer_held {
         let right = ((abi::RETIRE_BASE + 3) << 8) | crate::link::channel::WRITER_RETIRE_HANDLE;
-        assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, right).eax, 0);
+        assert_eq!(__cpuid_count(abi::GRANT + namespace(1), right).eax, 0);
     }
     for vm in [0, 3] {
         if counts[vm as usize] == 0 || sql_test || vm == 3 && shell { continue; }
         // Install wait in the receiver and the matching signal in the kernel service.
-        assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + vm, abi::WAIT_SLOT << 8).eax, 0);
+        assert_eq!(__cpuid_count(abi::GRANT + namespace(vm), abi::WAIT_SLOT << 8).eax, 0);
         let signal = ((abi::SIGNAL_BASE + vm) << 8) | vm;
-        assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE + 1, signal).eax, 0);
+        assert_eq!(__cpuid_count(abi::GRANT + namespace(1), signal).eax, 0);
     }
     if cfg!(linux_diagnostic) && !sql_test && counts[0] != 0 {
         let operand = abi::PAGE_BASE << 8 | 1;
-        assert_eq!(__cpuid_count(abi::GRANT + abi::NAMESPACE_BASE, operand).eax, 0);
+        assert_eq!(__cpuid_count(abi::GRANT + namespace(0), operand).eax, 0);
     }
     // Assign each Linux instance a distinct bank before creating any vCPUs.
     // All banks start unowned. A successful transfer consumes the bank handle.
     #[cfg(linux_diagnostic)]
     {
-        let ns = abi::NAMESPACE_BASE + 4;
+        let ns = namespace(4);
         let bank = reserve_bank(4);
         assert_eq!(__cpuid_count(abi::CANCEL_MEMORY + ns, bank + 1).eax, u32::MAX);
         assert_eq!(__cpuid_count(abi::CANCEL_MEMORY + ns, bank).eax, 0);
@@ -114,16 +120,16 @@ pub fn run() -> ! {
     if sql_test { grant_reply(2, 0, 0); }
     if sql_test || shell { grant_reply(crate::link::channel::THREAD_SLOTS as u32 - 1, 3, 0); }
     if counts[2] != 0 {
-        let device = __cpuid_count(abi::FIND_DEVICE + abi::NAMESPACE_BASE + 2, 0).eax;
+        let device = __cpuid_count(abi::FIND_DEVICE + namespace(2), 0).eax;
         assert_ne!(device, u32::MAX);
         #[cfg(linux_diagnostic)]
-        assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE + 2, device).eax, u32::MAX);
+        assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + namespace(2), device).eax, u32::MAX);
         create_suspended(2, boot::MAIN, false);
         #[cfg(linux_diagnostic)]
         assert_eq!(__cpuid_count(abi::SET_AFFINITY + 2, 1).eax, u32::MAX);
         #[cfg(linux_diagnostic)]
-        assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE, device).eax, u32::MAX);
-        assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + abi::NAMESPACE_BASE + 2, device).eax, 0);
+        assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + namespace(0), device).eax, u32::MAX);
+        assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + namespace(2), device).eax, 0);
         assert_eq!(__cpuid_count(abi::RESUME + 2, 0).eax, 0);
     }
     create_suspended(1, boot::MAIN, false);
@@ -134,20 +140,20 @@ pub fn run() -> ! {
     }
     if option_env!("LINUX_EXECUTABLE") == Some("mawk") {
         // The packaged awk workload gets 8 MiB for brk, mmap and its shared libraries.
-        assert_eq!(__cpuid_count(abi::SET_HEAP_PAGES + abi::NAMESPACE_BASE + 4, 2048).eax, 0);
+        assert_eq!(__cpuid_count(abi::SET_HEAP_PAGES + namespace(4), 2048).eax, 0);
     }
     create_suspended(4, boot::MAIN, false);
     #[cfg(linux_diagnostic)]
-    assert_eq!(__cpuid_count(abi::CANCEL_MEMORY + abi::NAMESPACE_BASE + 4, _main_bank).eax, u32::MAX);
+    assert_eq!(__cpuid_count(abi::CANCEL_MEMORY + namespace(4), _main_bank).eax, u32::MAX);
     #[cfg(linux_diagnostic)]
-    assert_eq!(__cpuid_count(abi::SET_HEAP_PAGES + abi::NAMESPACE_BASE + 4, 0).eax, u32::MAX);
+    assert_eq!(__cpuid_count(abi::SET_HEAP_PAGES + namespace(4), 0).eax, u32::MAX);
     let (_mailbox, _grant) = grant_reply(0, 4, 0);
     #[cfg(linux_diagnostic)]
     {
         // Slot zero is suspended until these initial bindings are complete.
         let unbind = abi::UNBIND_REPLY + _mailbox;
         assert_eq!(__cpuid_count(unbind, 0).eax, u32::MAX);
-        assert_eq!(__cpuid_count(abi::REVOKE + abi::NAMESPACE_BASE + 1, _grant).eax, 0);
+        assert_eq!(__cpuid_count(abi::REVOKE + namespace(1), _grant).eax, 0);
         assert_eq!(__cpuid_count(unbind, 0).eax, 0);
         grant_reply(0, 4, 0);
     }

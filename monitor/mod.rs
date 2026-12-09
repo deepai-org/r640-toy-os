@@ -240,6 +240,7 @@ static REMAINING: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
 static QUANTA: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
+const NAMESPACE_BASE: usize = 6;
 const MAILBOX_BASE: usize = 45;
 const DEVICE_SLOT: usize = 49;
 const MEMORY_BASE: usize = DEVICE_SLOT + 1;
@@ -260,7 +261,7 @@ impl Manager {
             for index in 0..PAGE_SLOTS {
                 self.authority.install(PAGE_BASE as usize + vm * PAGE_SLOTS + index, Right::Page { vm, index })?;
             }
-            self.authority.install(NAMESPACE_BASE as usize + vm, Right::Namespace(vm))?;
+            self.authority.install(NAMESPACE_BASE + vm, Right::Namespace(vm))?;
             self.authority.install(vm, Right::Schedule { vm, vcpus, cores })?;
         }
         for bank in 0..memory::MEMORY_BANKS { self.authority.install(MEMORY_BASE + bank, Right::MemoryBank(bank))?; }
@@ -384,6 +385,8 @@ impl Manager {
                 QUANTA.get(vm)?.store(ticks, core::sync::atomic::Ordering::Release);
                 0
             }
+            None if op & !255 == FIND_NAMESPACE && value == 0 =>
+                self.authority.namespace_for_schedule(u64::from(op & 255)).unwrap_or(u32::MAX),
             None if op == FIND_MAILBOX => {
                 let (handle, reply) = self.authority.mailbox_handles(value as usize);
                 secondary_result = reply;

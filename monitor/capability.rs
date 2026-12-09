@@ -54,6 +54,12 @@ impl<const N: usize> Space<N> {
          handle(&|entry| matches!(entry, Some(Right::Reply { mailbox: id, .. }) if *id == mailbox)))
     }
 
+    pub fn namespace_for_schedule(&self, schedule: u64) -> Option<u32> {
+        let Right::Schedule { vm, .. } = self.get(schedule)? else { return None };
+        let slot = self.0.iter().position(|entry| *entry == Some(Right::Namespace(vm)))?;
+        u32::try_from(slot).ok()
+    }
+
     pub fn device_grant(&self, namespace: u64) -> Option<u32> {
         let Right::Namespace(vm) = self.get(namespace)? else { return None };
         let slot = self.0.iter().position(|entry| *entry == Some(Right::DeviceGrant { vm }))?;
@@ -130,6 +136,16 @@ impl Transfer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discovering_a_namespace_requires_both_rights_for_the_same_vm() {
+        let mut caps = Space::<12>::new();
+        caps.install(3, Right::Schedule { vm: 1, vcpus: 2, cores: 3 }).unwrap();
+        caps.install(4, Right::Namespace(3)).unwrap();
+        assert_eq!(caps.namespace_for_schedule(3), None);
+        caps.install(11, Right::Namespace(1)).unwrap();
+        assert_eq!(caps.namespace_for_schedule(3), Some(11));
+        assert_eq!(caps.namespace_for_schedule(11), None);
+    }
     #[test]
     fn discover_mailbox_and_bound_reply_in_sparse_slots() {
         let mut caps = Space::<12>::new();
