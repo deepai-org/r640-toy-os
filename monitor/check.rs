@@ -626,6 +626,24 @@ fn immutable_file_checks_access_mode_offset_eof_and_missing_paths() {
 }
 
 #[test]
+fn workload_heap_grant_bounds_both_linux_allocations_and_ept_backing() {
+    static HIGH: memory::LinuxPages = memory::LinuxPages::new();
+    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    assert!(RAM.set_heap_pages(u32::MAX).is_none());
+    RAM.set_heap_pages(3).unwrap();
+    let mut ept = Ept::new();
+    ept.init(&RAM, channel::Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+    let start = RAM.program_break(0);
+    let end = start + 3 * memory::PAGE;
+    assert_eq!(RAM.program_break(end + 1), start);
+    assert_eq!(RAM.map_anonymous(4 * memory::PAGE, 3), Err(12));
+    assert_eq!(RAM.map_anonymous(3 * memory::PAGE, 3), Ok(start));
+    assert_eq!(ept.permissions(end - memory::PAGE), 3);
+    assert_eq!(ept.permissions(end), 0);
+    ept.check_isolation(&RAM, channel::Role::Linux);
+}
+
+#[test]
 fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
     static HIGH: memory::LinuxPages = memory::LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);

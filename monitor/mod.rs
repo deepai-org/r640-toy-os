@@ -370,6 +370,9 @@ impl Manager {
             Some(RuntimeRequest::ExitStatus(vm)) => EXIT_CODES[vm].load(core::sync::atomic::Ordering::Acquire),
             Some(RuntimeRequest::Count(vm)) =>
                 REMAINING.get(vm)?.load(core::sync::atomic::Ordering::Acquire),
+            Some(RuntimeRequest::HeapPages { vm, pages }) if !self.created[QUEUE_BASES[vm]] =>
+                RAM[vm].set_heap_pages(pages).map_or(u32::MAX, |()| 0),
+            Some(RuntimeRequest::HeapPages { .. }) => u32::MAX,
             Some(RuntimeRequest::Capacity(count)) => u32::try_from(count).ok()?,
             // Once a VMCS is attached to a core, changing its affinity requires
             // an explicit detach on that core. Placement is fixed at creation.

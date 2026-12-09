@@ -150,6 +150,7 @@ pub struct Ram(
     AtomicUsize, // current process break
     pub(super) super::package::Descriptors,
     AtomicU64, // EPT generation for this VM, including native images
+    AtomicUsize, // maximum heap bytes above the loaded image
 );
 const LINUX_SP: usize = boot::INITIAL_SP;
 pub const BOOT_INFO: usize = SHIM_STACK_TOP - PAGE;
@@ -174,6 +175,7 @@ impl Ram {
             AtomicUsize::new(0),
             super::package::Descriptors::new(),
             AtomicU64::new(0),
+            AtomicUsize::new(LINUX_END),
         )
     }
     pub const fn with_linux_pages(high: &'static LinuxPages) -> Self {
@@ -319,13 +321,23 @@ impl Ram {
             STACK_TOP
         }
     }
+    pub fn set_heap_pages(&self, pages: u32) -> Option<()> {
+        self.3?;
+        let bytes = (pages as usize).checked_mul(PAGE)?;
+        if self.4.load(Relaxed) != 0 || bytes > LINUX_END - HIGH_BASE { return None; }
+        self.8.store(bytes, Relaxed);
+        Some(())
+    }
+    fn heap_end(&self) -> usize {
+        self.4.load(Relaxed).saturating_add(self.8.load(Relaxed)).min(self.limit())
+    }
     // The heap belongs to this process. EPT grants RW/NX only to its bounded
     // backing. Guest PTEs control presence. VPID and global pages are disabled,
     // so the next VM entry starts with fresh guest linear translations.
     pub fn program_break(&self, requested: usize) -> usize {
         let old = self.5.load(Relaxed);
         let floor = self.4.load(Relaxed);
-        if floor == 0 || requested < floor || requested > self.limit() {
+        if floor == 0 || requested < floor || requested > self.heap_end() {
             return old;
         }
         let before = old.next_multiple_of(PAGE);
@@ -392,7 +404,7 @@ impl Ram {
         let mut free = 0;
         let mut run = 0;
         let mut largest = 0;
-        for page in (floor..self.limit()).step_by(PAGE) {
+        for page in (floor..self.heap_end()).step_by(PAGE) {
             if self.1[page / PAGE].load(Relaxed) == 0 {
                 free += PAGE;
                 run += PAGE;
@@ -410,11 +422,11 @@ impl Ram {
             .checked_next_multiple_of(PAGE)
             .filter(|&n| n != 0)
             .ok_or(22)?;
-        if floor == 0 || size > self.limit() - floor {
+        if floor == 0 || size > self.heap_end() - floor {
             return Err(12);
         }
         let mut available = 0;
-        for page in (floor..self.limit()).step_by(PAGE).rev() {
+        for page in (floor..self.heap_end()).step_by(PAGE).rev() {
             if self.1[page / PAGE].load(Relaxed) != 0 {
                 available = 0;
                 continue;
@@ -477,7 +489,7 @@ impl Ram {
             return Ok(());
         }
         if addr < HIGH_BASE
-            || end > self.limit()
+            || end > self.heap_end()
             || !(addr..end)
                 .step_by(PAGE)
                 .all(|p| self.1[p / PAGE].load(Relaxed) & (ANONYMOUS | EXEC as u8) == ANONYMOUS)
@@ -509,7 +521,7 @@ impl Ram {
             .checked_add(len)
             .and_then(|n| n.checked_next_multiple_of(PAGE))
             .ok_or(12)?;
-        if addr < HIGH_BASE || end > self.limit() {
+        if addr < HIGH_BASE || end > self.heap_end() {
             return Err(12);
         }
         let pages = (addr..end).step_by(PAGE);
@@ -894,11 +906,14 @@ impl Ept {
         if role.linux_abi() {
             if ram.3.is_some() {
                 let heap = image_end.max(HIGH_BASE).next_multiple_of(PAGE);
-                if heap < ram.limit() {
-                    self.map(ram, heap, ram.limit(), Perms::Write)?;
+                ram.4.store(heap, Relaxed);
+                ram.5.store(heap, Relaxed);
+                let end = ram.heap_end();
+                if heap < end {
+                    self.map(ram, heap, end, Perms::Write)?;
                     if interpreter.is_some() {
                         let views = &ram.3?.3;
-                        for bank in heap / STACK_TOP..ram.limit() / STACK_TOP {
+                        for bank in heap / STACK_TOP..end.div_ceil(STACK_TOP) {
                             let data = views.data.get(bank)?;
                             let exec = views.exec.get(bank)?;
                             for (leaf, initial) in data.0.iter().zip(&self.ram[bank].0) {
@@ -911,12 +926,10 @@ impl Ept {
                         #[cfg(test)]
                         { self.views = Some(views); }
                     }
-                    for page in (heap..ram.limit()).step_by(PAGE) {
+                    for page in (heap..end).step_by(PAGE) {
                         ram.word(0x6000 + page / PAGE * 8, 0);
                         ram.1[page / PAGE].store(0, Relaxed);
                     }
-                    ram.4.store(heap, Relaxed);
-                    ram.5.store(heap, Relaxed);
                 }
             }
             let (mapped, offset) = header_segment?;

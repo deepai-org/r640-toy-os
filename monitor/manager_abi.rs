@@ -37,3 +37,6 @@ pub const CREATE_PARKED: u32 = 1 << 31;
 pub const fn create_operand(handle: u8, argument: u16, parked: bool) -> u32 {
     handle as u32 | ((argument as u32) << 8) | if parked { CREATE_PARKED } else { 0 }
 }
+
+// Maximum ordinary heap growth after loading the ELF and its interpreter, in 4 KiB pages.
+pub const SET_HEAP_PAGES: u32 = 0x4000_8900;

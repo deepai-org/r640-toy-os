@@ -13,6 +13,7 @@ pub enum RuntimeRequest {
     Create { vm: usize, slot: usize, argument: u16, parked: bool },
     Activate { vm: usize, slot: usize, enabled: bool },
     Page { vm: usize, index: usize, writable: Option<bool> },
+    HeapPages { vm: usize, pages: u32 },
     Capacity(usize),
     Placement { vm: usize, mask: u32 },
     Quantum { vm: usize, ticks: u32 },
@@ -39,6 +40,7 @@ impl RuntimeRequest {
             (WAIT, Right::Wait) => Some(Self::Wait),
             (EXIT_STATUS, Right::Schedule { vm, .. }) => Some(Self::ExitStatus(vm)),
             (REMAINING_COUNT, Right::Schedule { vm, .. }) => Some(Self::Count(vm)),
+            (SET_HEAP_PAGES, Right::Namespace(vm)) => Some(Self::HeapPages { vm, pages: value }),
             (CAPACITY, Right::Schedule { vcpus, .. }) => Some(Self::Capacity(vcpus)),
             (SET_AFFINITY, Right::Schedule { vm, cores, .. }) if value != 0 && value & !cores == 0 =>
                 Some(Self::Placement { vm, mask: value }),

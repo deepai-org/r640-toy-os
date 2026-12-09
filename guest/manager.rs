@@ -96,7 +96,13 @@ pub fn run() -> ! {
     if counts[0] != 0 && !reader_held {
         assert_eq!(__cpuid_count(abi::RESUME, 0).eax, 0);
     }
+    if option_env!("LINUX_EXECUTABLE") == Some("mawk") {
+        // The packaged awk workload gets 8 MiB for brk, mmap and its shared libraries.
+        assert_eq!(__cpuid_count(abi::SET_HEAP_PAGES + abi::NAMESPACE_BASE + 4, 2048).eax, 0);
+    }
     create_suspended(4, boot::MAIN, false);
+    #[cfg(linux_diagnostic)]
+    assert_eq!(__cpuid_count(abi::SET_HEAP_PAGES + abi::NAMESPACE_BASE + 4, 0).eax, u32::MAX);
     grant_reply(0, 4, 0);
     #[cfg(linux_diagnostic)]
     {
