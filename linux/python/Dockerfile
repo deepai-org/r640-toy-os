@@ -14,25 +14,25 @@ RUN mkdir /native && cd /native && /src/configure --without-ensurepip && make -j
 WORKDIR /target
 RUN mkdir -p Modules && printf '%s\n' '*static*' '_socket socketmodule.c' 'select selectmodule.c' > Modules/Setup.local
 RUN sed -i s@/usr/lib/x86_64-linux-gnu/@/usr/x86_64-linux-gnu/lib/@g /usr/x86_64-linux-gnu/lib/libm.a
-COPY probe-brk.S /tmp/
+COPY probes/probe-brk.S /tmp/
 RUN x86_64-linux-gnu-gcc -nostdlib -static -Wl,-Ttext-segment=0x100000 /tmp/probe-brk.S -o probe-brk
 RUN CC=x86_64-linux-gnu-gcc ac_cv_file__dev_ptmx=no ac_cv_file__dev_ptc=no \
     /src/configure --build="$(gcc -dumpmachine)" --host=x86_64-linux-gnu \
     --disable-ipv6 --with-build-python=/native/python --disable-shared --without-ensurepip --without-pymalloc && \
     make -j6 LINKFORSHARED=-static python && x86_64-linux-gnu-strip python && ! readelf -lW python | grep -q INTERP
-COPY probe-relro.S /tmp/
+COPY probes/probe-relro.S /tmp/
 RUN x86_64-linux-gnu-gcc -nostdlib -static -Wl,-Ttext-segment=0x100000 /tmp/probe-relro.S -o probe-relro
-COPY probe-clock.c /tmp/
+COPY probes/probe-clock.c /tmp/
 RUN x86_64-linux-gnu-gcc -static -Os -s /tmp/probe-clock.c -o probe-clock
-COPY probe-poll.c /tmp/
+COPY probes/probe-poll.c /tmp/
 RUN x86_64-linux-gnu-gcc -static -Os -s /tmp/probe-poll.c -o probe-poll
-COPY probe-threads.c /tmp/
+COPY probes/probe-threads.c /tmp/
 RUN x86_64-linux-gnu-gcc -static -pthread -Os -s /tmp/probe-threads.c -o probe-threads
-COPY probe-map.c /tmp/
+COPY probes/probe-map.c /tmp/
 RUN x86_64-linux-gnu-gcc -static -Os -s /tmp/probe-map.c -o probe-map
-COPY probe-file.c /tmp/
+COPY probes/probe-file.c /tmp/
 RUN x86_64-linux-gnu-gcc -static -Os -s /tmp/probe-file.c -o probe-file
-COPY probe-random.S /tmp/
+COPY probes/probe-random.S /tmp/
 RUN x86_64-linux-gnu-gcc -nostdlib -static -Wl,-Ttext-segment=0x100000 /tmp/probe-random.S -o probe-random
 FROM build AS server-build
 RUN cd /native && printf "%s\n" "*static*" "_struct _struct.c" > Modules/Setup.local && make -j6 python

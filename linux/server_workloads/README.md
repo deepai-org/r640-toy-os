@@ -18,7 +18,7 @@ and maximum. The toy OS diagnostic report showed stdout `42\n` and exit
 status 0. SQLite also reported that the optional per-user startup file
 could not be located. The database is in memory.
 
-    python3 linux/python/status.py 192.168.1.253
+    python3 tools/guest_status.py 192.168.1.253
 
 On the same R640, the pinned nginx 1.31.6 binary served an HTTP 200 with
 the body `nginx on toy OS` over the LAN address on port 8080. The Bash image
@@ -120,7 +120,7 @@ ordinary SQLite Unix VFS and runs an integrity check. Its observed output:
     recovered=17 count=12
     ok
 
-Read the output with `python3 linux/python/status.py "$R640" --files --threads`.
+Read the output with `python3 tools/guest_status.py "$R640" --files --threads`.
 This verifies process interruption and rollback while the RAM filesystem
 stays powered. Rebooting the machine discards both files.
 
@@ -133,7 +133,7 @@ can be collected from a diagnostic image built with `LINUX_DIAGNOSTIC=1`.
 | Executable | Mode | How to check the workload |
 |---|---|---|
 | `memcached` | Default, then `memcached-two` | Run `python3 linux/server_workloads/check-memcached.py HOST` for each image. Client B must finish while A's receive queue is stalled, then A must receive all sixteen 32 KiB values. |
-| `sqlite3` | `sqlite-contention` | Read `linux/python/status.py HOST --files --threads`. The reader must print `before=17`, report a locked database (SQLite code 5), then print `committed=42` and `ok` from the same process. |
+| `sqlite3` | `sqlite-contention` | Read `tools/guest_status.py HOST --files --threads`. The reader must print `before=17`, report a locked database (SQLite code 5), then print `committed=42` and `ok` from the same process. |
 | `openssl` | `tls-server` | Boot on 192.168.1.9. The published OpenSSL CLI serves the 128 KiB fixture on port 8080 using `s_server -WWW`. |
 | `openssl` | `tls-client`, then `tls-client-wrong` | Boot on the other R640. Run `python3 linux/server_workloads/check-tls.py HOST` for the first image and repeat with `--wrong-hostname` for the second. |
 

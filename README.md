@@ -42,7 +42,7 @@ stack, GDT and TSS.
 
 On December 8, DV768M2 booted the runtime-manager build with four Linux vCPUs.
 Ubuntu mawk printed `20000 4332280` and exited zero in 2.144 seconds. After
-retirement the diagnostic query `linux/python/status.py ADDRESS --vcpus`
+retirement the diagnostic query `tools/guest_status.py ADDRESS --vcpus`
 reported all three manager operations: wait, read remaining counts, and
 update a quantum. These flags record accepted calls; they do not measure
 the CPU time subsequently consumed by a vCPU.
@@ -118,7 +118,7 @@ control are outside its scope.
 The dedicated-core image was PXE-booted on a physical Dell R640. Clients on
 the LAN and over WireGuard checked the root body, fresh nonce echoes, a request
 split across two TCP writes, and the 404 and 405 responses. ICMP and the
-existing UDP application passed on the same boot. Run `python3 smoke.py SERVER_IP`
+existing UDP application passed on the same boot. Run `python3 tools/network_smoke.py SERVER_IP`
 to repeat the service checks.
 
 ## Static Linux executable on port 8080
@@ -129,10 +129,10 @@ See the [upstream Python build and test instructions](linux/python/README.md#pub
 The [Node.js build](linux/node/README.md) selects a precompiled static PIE and runs a JavaScript HTTP server using the Linux event-loop ABI.
 
 The default Docker build emits `httpd`, a static x86-64 Linux ELF, alongside
-`toy.efi`. The monitor embeds those same ELF bytes. The [server](linux/httpd.rs)
+`toy.efi`. The monitor embeds those same ELF bytes. The [server](linux/httpd/httpd.rs)
 links to musl startup and POSIX socket functions. It contains no toy IPC code
 or operating-system detection. On x86-64 Linux, run `./httpd` as an ordinary
-user. On either system run `python3 smoke.py SERVER_IP --linux-only`.
+user. On either system run `python3 tools/network_smoke.py SERVER_IP --linux-only`.
 
 The [Ubuntu grep and sed workloads](linux/ubuntu/README.md) use the executable’s PT_INTERP path to start Ubuntu’s dynamic loader. The loader maps the workload’s shared libraries and resolves symbols inside the Linux guest.
 
@@ -300,7 +300,7 @@ allows it, or sign the image with a trusted key.
 
 Run the probe from a machine on the same Ethernet LAN.
 
-    python3 smoke.py SERVER_IP
+    python3 tools/network_smoke.py SERVER_IP
 
 The probe checks ICMP, UDP `ping` → `pong`, fresh `ping` + nonce →
 `bare` + the same nonce, and rejection of an unsupported prefix. The largest
@@ -313,13 +313,13 @@ With ordinary IPv4 and UDP headers this makes a 1,420-byte IP packet.
 Build the diagnostic image to exercise application failure containment.
 
     docker buildx build --target test-image --build-arg APP_FAULT_TEST=1 --build-arg TOY_IPV4=0xc000020a --output type=local,dest=fault .
-    python3 smoke.py SERVER_IP --fault-test
+    python3 tools/network_smoke.py SERVER_IP --fault-test
 
 The diagnostic sends a privileged instruction from the CPL3 guest, after first
 checking normal service. UDP then stops and ICMP must continue. Boot the
 normal image to restore the application. The normal image excludes the trigger.
 
-On a fresh diagnostic boot, `python3 smoke.py SERVER_IP --ept-test` tests the
+On a fresh diagnostic boot, `python3 tools/network_smoke.py SERVER_IP --ept-test` tests the
 application's read-only view of the kernel request page. The attempted write
 targets a reserved atomic canary in the request page. The kernel reports a positive verdict only if the
 monitor observed a CPL3 EPT write violation at that exact guest physical
@@ -368,7 +368,7 @@ buffers. [Per-batch results](benchmarks/r640-ipc.csv)
 
 - [Monitor entry and guest scheduling](monitor/scheduler.rs), [VMX controls](monitor/vmx.rs) and [register switch](monitor/vcpu_switch.S).
 - [EPT and ELF loader](monitor/memory.rs), [firmware/PCI discovery](monitor/platform.rs) and [VT-d domain](monitor/vtd.rs).
-- [Shared-page format and message rules](monitor/channel.rs) and [guest transport](guests/link.rs).
+- [Shared-page format and message rules](abi/channel.rs) and [guest transport](guests/link.rs).
 - [Application](guests/udp_ping.rs), [kernel service](guests/kernel_service.rs), [packet processing](guests/net.rs) and [I350 driver](guests/i350_driver.rs) with [monitor-side register access](monitor/nic_mmio.rs).
 
 For another driver, add a separately linked guest and vCPU, its own RAM/EPT,

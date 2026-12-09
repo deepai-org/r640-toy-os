@@ -39,7 +39,7 @@ The diagnostic kernel reports the Linux guest's first ENOSYS, exit status
 and the last 256 bytes of each standard output stream over the lab UDP port.
 Use only on an isolated lab network. Query it with:
 
-    python3 linux/python/status.py SERVER_IP
+    python3 tools/guest_status.py SERVER_IP
 
 The standalone process-break probe exited zero on R640 DV768M2 under the toy
 OS. The test separately verified a zeroed page after shrinking and growing

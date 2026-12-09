@@ -9,9 +9,11 @@ use memory::boot;
 #[path = "../linux/shim/launch.rs"]
 mod launch;
 mod capability;
+#[path = "../abi/manager_abi.rs"]
 mod manager_abi;
 mod allocation;
 #[allow(dead_code)]
+#[path = "../abi/channel.rs"]
 mod channel;
 mod lock;
 #[allow(dead_code)]
@@ -518,6 +520,7 @@ fn concurrent_mailbox_preserves_sequence_and_payload() {
 }
 
 #[allow(dead_code)]
+#[path = "../abi/nic_abi.rs"]
 mod nic_abi;
 #[test]
 fn nic_calls_only_select_existing_queue_tails() {
@@ -552,6 +555,7 @@ fn host_interrupts_are_distinguished_from_guest_faults() {
 }
 
 mod linux_syscalls;
+#[path = "../abi/socket_abi.rs"]
 mod socket_abi;
 // Host tests run the production syscall dispatcher without entering VMX.
 mod threads;

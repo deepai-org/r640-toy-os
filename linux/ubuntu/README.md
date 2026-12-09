@@ -11,7 +11,7 @@ Ubuntu image. Build from the repository root:
 
 Use the same second command with `LINUX_EXECUTABLE=sed` and a separate output
 directory for sed. Set the usual network build arguments for a physical R640.
-Read the process output and exit status with `linux/python/status.py HOST`.
+Read the process output and exit status with `tools/guest_status.py HOST`.
 
 Each row of `files.list` gives an absolute guest path and the source filename
 in the payload directory. The executable supplies its interpreter path in
@@ -45,7 +45,7 @@ For the syscall benchmark, pass `--target syscall-benchmark` to the Ubuntu
 payload build above, then build the test image with `LINUX_EXECUTABLE=mawk`
 and that payload directory. Ubuntu's mawk opens, reads, validates and closes
 the same short file 20,000 times. Check stdout for 20000 and exit status 0.
-`linux/python/status.py HOST --scheduler --sockets` reports first Linux entry
+`tools/guest_status.py HOST --scheduler --sockets` reports first Linux entry
 to process exit in milliseconds, plus kernel call counts. This excludes PXE
 and firmware boot time.
 

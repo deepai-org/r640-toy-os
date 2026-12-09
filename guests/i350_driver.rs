@@ -9,7 +9,7 @@ use core::{
     sync::atomic::{fence, Ordering, Ordering::Relaxed},
 };
 
-#[path = "../monitor/nic_abi.rs"]
+#[path = "../abi/nic_abi.rs"]
 #[allow(dead_code)]
 mod abi;
 pub(crate) use abi::SLOTS;

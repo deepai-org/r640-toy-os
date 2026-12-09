@@ -7,6 +7,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY linux ./linux
 RUN linux/build_linux_payload.sh /tmp/linux
+COPY abi ./abi
 COPY guests ./guests
 COPY monitor ./monitor
 COPY --from=linux-payload / /tmp/extra-linux/

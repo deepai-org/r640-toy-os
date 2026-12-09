@@ -8,7 +8,7 @@ use crate::link::{
 // The monitor starts this entire guest at CPL3. Its only endpoint is the
 // kernel service, and its protocol exposes only length and prefix.
 #[cfg(linux_diagnostic)]
-#[path = "../monitor/manager_abi.rs"]
+#[path = "../abi/manager_abi.rs"]
 #[allow(dead_code)]
 mod abi;
 #[cfg(linux_diagnostic)]

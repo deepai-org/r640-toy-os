@@ -98,7 +98,7 @@ after mmap, mprotect, munmap, brk, madvise and handled JIT faults while it
 holds the translation rendezvous for the multivCPU Linux VM. Other Linux
 roles have a single vCPU. An assertion failure halts the checking core before
 the affected VM can resume. Read completed walks with
-`python3 linux/python/status.py ADDRESS --jit`. The production build rejects
+`python3 tools/guest_status.py ADDRESS --jit`. The production build rejects
 this option. The walker reads page tables in RAM; it cannot inspect a core's
 translation cache.
 
