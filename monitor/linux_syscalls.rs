@@ -753,6 +753,14 @@ impl Process {
                 args = [nr, a, if nr == EVENTFD2 { b } else { 0 }, 0];
                 None
             }
+            SOCKETPAIR if a != 1 || c != 0 => Some(97),
+            SOCKETPAIR if b & !(0x800 | 0x80000) != 1 => Some(94),
+            SOCKETPAIR if !ram.user_range(gpr[9] as usize, 8, true) => Some(14),
+            SOCKETPAIR => {
+                args = [nr, a, b, c];
+                expected = Reply::Fixed { dst: gpr[9] as usize, len: 8 };
+                None
+            }
             PIPE2 if !ram.user_range(a as usize, 8, true) => Some(14),
             PIPE2 => {
                 args = [nr, 0, b, 0];

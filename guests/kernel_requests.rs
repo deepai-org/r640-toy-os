@@ -44,6 +44,7 @@ pub const EPOLL_CTL: u64 = 233;
 pub const EPOLL_PWAIT: u64 = 281;
 pub const EVENTFD2: u64 = 290;
 pub const EPOLL_CREATE1: u64 = 291;
+pub const SOCKETPAIR: u64 = 53;
 pub const PIPE2: u64 = 293;
 pub const EPOLL_EVENT_BYTES: usize = 12;
 pub const SHUTDOWN: u64 = 48;

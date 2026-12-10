@@ -21,6 +21,7 @@ enum Object {
     Counter(u64),
     Reader { buf: [u8; 64], len: usize, eof: bool },
     Writer(u64),
+    UnixStream { peer: Option<usize>, buf: [u8; 256], len: usize },
 }
 #[derive(Clone, Copy)]
 struct Descriptor {
@@ -159,6 +160,20 @@ impl Events {
         self.next_inode = next;
         Ok([r as i32, w as i32])
     }
+    pub fn socket_pair(&mut self, flags: u64) -> Result<[i32; 2], i64> {
+        if flags & !(CLOEXEC | NONBLOCK) != 0 { return Err(-22); }
+        let endpoint = |peer| Object::UnixStream { peer, buf: [0; 256], len: 0 };
+        let left = self.add(endpoint(None), flags)?;
+        let li = (left - BASE) as usize;
+        let right = match self.add(endpoint(Some(li)), flags) {
+            Ok(fd) => fd,
+            Err(error) => { self.close(left); return Err(error); }
+        };
+        if let Some(Object::UnixStream { peer, .. }) = self.objects[li].as_mut().map(|d| &mut d.object) {
+            *peer = Some((right - BASE) as usize);
+        }
+        Ok([left as i32, right as i32])
+    }
     pub fn pipe_inode(&self, fd: u64) -> Option<u64> { self.entry(fd)?.pipe_inode }
     pub fn close(&mut self, fd: u64) -> i64 {
         let owner = self.bit(fd);
@@ -168,6 +183,11 @@ impl Events {
         d.cloexec &= !owner;
         if d.owners != 0 { return 0; }
         match d.object {
+            Object::UnixStream { peer: Some(i), .. } => {
+                if let Some(Object::UnixStream { peer, .. }) = self.objects[i].as_mut().map(|d| &mut d.object) {
+                    *peer = None;
+                }
+            }
             Object::Writer(reader) => {
                 if let Some(Descriptor { object: Object::Reader { eof, .. }, .. }) = self.objects.get_mut(reader.wrapping_sub(BASE) as usize).and_then(Option::as_mut) {
                     *eof = true;
@@ -234,6 +254,19 @@ impl Events {
                 self.drained(fd, 1);
                 8
             }
+            Some(Object::UnixStream { buf, len, peer }) => {
+                if *len == 0 && peer.is_some() && !out.is_empty() { return -11; }
+                let n = (*len).min(out.len());
+                out[..n].copy_from_slice(&buf[..n]);
+                buf.copy_within(n..*len, 0);
+                *len -= n;
+                let other = *peer;
+                if *len == 0 { self.drained(fd, 1); }
+                if n != 0 {
+                    if let Some(i) = other { self.drained(BASE + i as u64, 4); }
+                }
+                n as i64
+            }
             Some(Object::Reader { buf, len, eof }) => {
                 if *len == 0 && !*eof && !out.is_empty() {
                     return -11;
@@ -270,6 +303,15 @@ impl Events {
                 *n = sum;
                 8
             }
+            Object::UnixStream { peer, .. } => {
+                let Some(i) = *peer else { return -32; };
+                let Some(Object::UnixStream { buf, len, .. }) = self.objects[i].as_mut().map(|d| &mut d.object) else { return -32; };
+                let n = (buf.len() - *len).min(input.len());
+                if n == 0 && !input.is_empty() { return -11; }
+                buf[*len..*len+n].copy_from_slice(&input[..n]);
+                *len += n;
+                n as i64
+            }
             Object::Writer(r) => {
                 let r = *r;
                 let Some(Descriptor {
@@ -293,6 +335,12 @@ impl Events {
         Some(match &self.entry(fd)?.object {
             Object::Counter(v) => u32::from(*v != 0) | 4,
             Object::Reader { len, eof, .. } => u32::from(*len != 0) | (u32::from(*eof) << 4),
+            Object::UnixStream { peer, len, .. } => {
+                let writable = peer.is_some_and(|i| matches!(
+                    self.objects[i].as_ref().map(|d| &d.object),
+                    Some(Object::UnixStream { buf, len, .. }) if *len < buf.len()));
+                u32::from(*len != 0 || peer.is_none()) | (u32::from(writable) << 2) | (u32::from(peer.is_none()) << 4)
+            }
             Object::Writer(_) => 4,
             Object::Epoll(_) => 0,
         })
@@ -482,4 +530,24 @@ fn shell_can_save_redirect_and_restore_stdout() {
     assert_eq!(&byte, b"o");
     assert_eq!(events.read(err, &mut byte), 1);
     assert_eq!(&byte, b"e");
+}
+
+#[test]
+fn unix_stream_pair_keeps_peer_identity_until_last_close() {
+    let mut events = Events::new();
+    let [a, b] = events.socket_pair(CLOEXEC | NONBLOCK).unwrap().map(|fd| fd as u64);
+    assert_eq!(events.write(a, b"left"), 4);
+    assert_eq!(events.write(b, b"right"), 5);
+    let mut buf = [0; 8];
+    assert_eq!(events.read(a, &mut buf), 5);
+    assert_eq!(&buf[..5], b"right");
+    events.inherit(0, 1).unwrap();
+    assert_eq!(events.close(a), 0);
+    assert_eq!(events.readiness(b), Some(5));
+    events.close_on_exec(1).unwrap();
+    let _replacement = events.socket_pair(0).unwrap();
+    assert_eq!(events.read(b, &mut buf), 4);
+    assert_eq!(&buf[..4], b"left");
+    assert_eq!(events.read(b, &mut buf), 0);
+    assert_eq!(events.write(b, b"x"), -32);
 }
