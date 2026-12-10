@@ -389,7 +389,7 @@ impl Process {
                 return Some(true);
             }
             GETCWD => {
-                let capacity = b.min(2) as usize;
+                let capacity = b.min(LIMIT as u64) as usize;
                 if capacity >= 2 && !ram.user_range(a as usize, capacity, true) {
                     Some(14)
                 } else {

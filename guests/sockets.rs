@@ -288,6 +288,18 @@ impl Sockets {
             }
         }
         self.files.select_process(process)?;
+        let directory = self.files.directory();
+        let mut absolute = [0; LIMIT];
+        let relative = !body.is_empty() && !body.starts_with(b"/") && (matches!(nr, READLINK | MKDIR | UNLINK)
+            || matches!(nr, OPENAT | NEWFSTATAT) && fd as i32 == -100);
+        let prefix = if directory == b"/" { 0 } else { directory.len() };
+        let too_long = relative && prefix + 1 + body.len() > LIMIT;
+        let body = if relative && !too_long {
+            absolute[..prefix].copy_from_slice(&directory[..prefix]);
+            absolute[prefix] = b'/';
+            absolute[prefix + 1..prefix + 1 + body.len()].copy_from_slice(body);
+            &absolute[..prefix + 1 + body.len()]
+        } else { body };
         let standard = (fd < 3).then(|| 1u8 << fd);
         let closed = standard.is_some_and(|bit| self.closed_stdio[process] & bit != 0);
         let alias_index = fd.wrapping_sub(CONSOLE_ALIAS_BASE) as usize;
@@ -313,6 +325,7 @@ impl Sockets {
 
         let owns_listener = self.listener_owners & (1 << process) != 0;
         let result: i64 = match nr {
+            _ if too_long => -36,
             BIND | LISTEN | ACCEPT | CLOSE | FCNTL | GETSOCKNAME | SETSOCKOPT
                 if crate::link::channel::PREFORK && fd == LISTENER && !owns_listener => -9,
             CLOSE | READ | WRITE | FCNTL | DUP | LSEEK if closed => -9,
@@ -689,11 +702,12 @@ impl Sockets {
                 }
             }
             FCNTL if !matches!(b, 1 | 2) => -22,
-            GETCWD if c < 2 => -34,
+            GETCWD if c <= directory.len() as u64 => -34,
             GETCWD => {
-                self.reply[8..10].copy_from_slice(b"/\0");
-                copied = 2;
-                2
+                copied = directory.len() + 1;
+                self.reply[8..8 + directory.len()].copy_from_slice(directory);
+                self.reply[8 + directory.len()] = 0;
+                copied as i64
             }
             PRLIMIT64 => match resource_limit(fd, b, c, body) {
                 Ok(Some(limits)) => {
@@ -744,8 +758,7 @@ impl Sockets {
             FSYNC | FDATASYNC => self.files.sync(fd),
             FTRUNCATE => self.files.truncate(fd, b),
             UNLINK => self.files.unlink(body),
-            CHDIR if matches!(body, b"/" | b".") => 0,
-            CHDIR => -2,
+            CHDIR => self.files.change_directory(body),
             MKDIR => crate::files::Files::mkdir(body),
             PREAD => match self
                 .files

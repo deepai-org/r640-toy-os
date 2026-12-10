@@ -182,6 +182,7 @@ pub struct Files {
     process: usize,
     temporary: [temporary_file::TemporaryFile; TEMP_FILES],
     masks: [u32; 4],
+    directories: [&'static [u8]; 4],
     pid: [u8; 32],
     pid_len: usize,
     db_lengths: [Option<usize>; 2],
@@ -197,6 +198,7 @@ impl Files {
             process: 0,
             temporary: [const { temporary_file::TemporaryFile::empty() }; TEMP_FILES],
             masks: [0o022; 4],
+            directories: [b"/"; 4],
             pid: [0; 32],
             pid_len: 0,
             db_lengths: [None; 2],
@@ -209,12 +211,65 @@ impl Files {
     pub fn inherit_descriptors(&mut self, parent: usize, child: usize) {
         self.handles[child] = self.handles[parent];
         self.masks[child] = self.masks[parent];
+        self.directories[child] = self.directories[parent];
     }
     pub fn select_process(&mut self, process: usize) -> Option<()> {
         self.handles.get(process)?;
         self.process = process;
         Some(())
     }
+    pub fn directory(&self) -> &'static [u8] {
+        self.directories[self.process]
+    }
+
+    fn directory_named(path: &[u8]) -> Result<&'static [u8], i64> {
+        match Node::lookup(path) {
+            Some(Node::Root) => Ok(b"/"),
+            Some(Node::TmpDir) => Ok(b"/tmp"),
+            Some(Node::Www) => Ok(b"/www"),
+            Some(Node::AuthDir) => Ok(b"/auth"),
+            Some(Node::Lib) => Ok(b"/lib"),
+            Some(_) => Err(-20), // ENOTDIR
+            None => {
+                if let Some(i) = Self::packaged_child(path) {
+                    Ok(&package::PACKAGE_META[i].0.as_bytes()[..path.len()])
+                } else if package::PACKAGE_META.iter().any(|(name, _)| name.as_bytes() == path) {
+                    Err(-20)
+                } else { Err(-2) }
+            }
+        }
+    }
+
+    // Resolve components in order so missing/.. cannot bypass directory lookup.
+    pub fn change_directory(&mut self, path: &[u8]) -> i64 {
+        if path.is_empty() { return -2; }
+        let mut dir = if path.starts_with(b"/") { b"/".as_slice() } else { self.directory() };
+        let mut scratch = [0; 256];
+        for name in path.split(|&byte| byte == b'/') {
+            match name {
+                b"" | b"." => (),
+                b".." => {
+                    let slash = dir.iter().rposition(|&b| b == b'/').unwrap_or(0);
+                    dir = &dir[..slash.max(1)];
+                }
+                _ => {
+                    let prefix = if dir == b"/" { 0 } else { dir.len() };
+                    let end = prefix + 1 + name.len();
+                    if end > scratch.len() { return -36; }
+                    scratch[..prefix].copy_from_slice(&dir[..prefix]);
+                    scratch[prefix] = b'/';
+                    scratch[prefix + 1..end].copy_from_slice(name);
+                    dir = match Self::directory_named(&scratch[..end]) {
+                        Ok(dir) => dir,
+                        Err(e) => return e,
+                    };
+                }
+            }
+        }
+        self.directories[self.process] = dir;
+        0
+    }
+
     fn index(fd: u64) -> usize {
         fd.wrapping_sub(FILE_FD) as usize
     }
@@ -898,4 +953,19 @@ fn unlinked_temporary_inode_and_cursor_survive_fork() {
     assert_eq!(files.stat(fd, b"", AT_EMPTY_PATH, &mut stat), 0);
     assert_eq!(&stat[88..96], &19i64.to_le_bytes());
     assert_eq!(files.close(fd), 0);
+}
+
+#[test]
+fn child_inherits_directory_and_can_change_it_independently() {
+    let mut files = Files::new();
+    assert_eq!(files.change_directory(b"/www"), 0);
+    assert_eq!(files.change_directory(b"hello.txt/.."), -20);
+    assert_eq!(files.change_directory(b"missing/.."), -2);
+    files.inherit_descriptors(0, 1);
+    files.select_process(1).unwrap();
+    assert_eq!(files.directory(), b"/www");
+    assert_eq!(files.change_directory(b"./../.."), 0);
+    assert_eq!(files.directory(), b"/");
+    files.select_process(0).unwrap();
+    assert_eq!(files.directory(), b"/www");
 }
