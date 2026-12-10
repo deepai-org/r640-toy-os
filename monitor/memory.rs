@@ -13,6 +13,7 @@ pub use super::page::{Table, PAGE};
 pub const ENTRY: usize = 0x10_0000;
 use super::channel::{Direction, Page as Mailbox, MAILBOX_COUNT};
 static MAILBOXES: [Mailbox; MAILBOX_COUNT] = [const { Mailbox::empty() }; MAILBOX_COUNT];
+const KERNEL_FILE_STORAGE: usize = 0x1a_0000;
 pub const DMA: usize = 0x18_0000;
 pub const STACK_TOP: usize = 0x20_0000;
 #[allow(dead_code)]
@@ -1002,6 +1003,9 @@ impl Ept {
                     6 => Perms::Write,
                     _ => return None,
                 };
+                // Only the kernel ELF can request private RAM for its database and journal.
+                let kernel_files = role == Role::Kernel && addr == KERNEL_FILE_STORAGE && size == 0
+                    && end <= super::resource_manager_calls::PAGE_WINDOW && matches!(perms, Perms::Write);
                 if addr == DMA && role == Role::Nic && end <= 0x1c0000 && size == 0 && perms as u64 == 3 {
                     dma_len = mem;
                 } else if role == Role::Kernel
@@ -1016,7 +1020,7 @@ impl Ept {
                     }
                 } else if addr < ENTRY
                     || (end > super::channel::BASE
-                        && !(role.linux_abi() && addr >= HIGH_BASE && end <= ram.limit()))
+                        && !kernel_files && !(role.linux_abi() && addr >= HIGH_BASE && end <= ram.limit()))
                 {
                     return None;
                 }

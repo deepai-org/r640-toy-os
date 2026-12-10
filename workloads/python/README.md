@@ -169,5 +169,10 @@ a fresh PID and address space. The kernel guest retains its filesystem,
 including any socket paths the previous service left behind. Each process
 starts with fresh descriptors. Supervision is off by default.
 
+Set the Docker build argument `LINUX_SQLITE_FILE=1` to give the workload a
+RAM-backed SQLite database at `/db`. The kernel guest reserves 64 KiB each for
+the database and its rollback journal. The database survives closing and
+reopening a connection and is discarded on reboot.
+
 [The fork probe](probes/fork.py) checks identities, exit status, parent memory
 and slot reuse.

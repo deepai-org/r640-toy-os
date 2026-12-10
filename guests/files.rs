@@ -8,9 +8,11 @@ mod temporary_file;
 const TEMP_FILES: usize = if matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"python-prefork")) { 4 } else { 0 };
 #[allow(dead_code)]
 mod package { include!(env!("WORKLOAD_FILES")); }
-const SQLITE_FILES: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"sqlite3");
+const SQLITE_FILES: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"sqlite3")
+    || matches!(option_env!("LINUX_SQLITE_FILE"), Some(flag) if matches!(flag.as_bytes(), b"1"));
 const RAM_FILE_CAPACITY: usize = if SQLITE_FILES { 64 * 1024 } else { 0 };
-static DB_FILES: [ram_file::Storage<RAM_FILE_CAPACITY>; 2] = [const { ram_file::Storage::new() }; 2];
+pub(crate) type DatabaseFile = ram_file::Storage<RAM_FILE_CAPACITY>;
+use crate::link::DB_FILES;
 const HELLO: &[u8] = include_bytes!("../workloads/python/www/hello.txt");
 // Independent 4-byte words make skipped, reordered or duplicated chunks detectable.
 const TRANSFER: &[u8] = &{
@@ -1037,4 +1039,23 @@ fn replacing_a_worker_releases_only_that_workers_database_locks() {
     assert_eq!(files.db_readers[2], 1 << parent);
     assert_eq!(files.db_writers[3], 0);
     assert_eq!(files.db_writers[4], 1 << parent);
+}
+
+#[test]
+fn configured_database_survives_closing_all_process_descriptors() {
+    let mut files = Files::new();
+    let cwd = u64::from(AT_FDCWD);
+    let fd = files.open(cwd, b"/db", 0x42);
+    if !SQLITE_FILES {
+        assert_eq!(fd, -2);
+        return;
+    }
+    let fd = u64::try_from(fd).unwrap();
+    assert_eq!(files.pwrite(fd, 0, b"record"), Ok(6));
+    assert_eq!(files.close(fd), 0);
+    files.select_process(3).unwrap();
+    let reader = u64::try_from(files.open(cwd, b"/db", 0)).unwrap();
+    let mut data = [0; 6];
+    assert_eq!(files.pread(reader, 0, &mut data), Ok(6));
+    assert_eq!(&data, b"record");
 }

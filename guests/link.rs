@@ -5,6 +5,11 @@
 pub(crate) mod channel;
 use channel::{Direction, Endpoint, Page, MAX_FRAME};
 
+// Private zero-filled database and rollback journal in the kernel guest.
+#[cfg(role = "kernel")]
+#[cfg_attr(not(test), link_section = ".kernel_files")]
+pub(crate) static DB_FILES: [crate::files::DatabaseFile; 2] = [const { crate::files::DatabaseFile::new() }; 2];
+
 // The linker assigns these atomic objects guest addresses; the VMM supplies
 // their backing pages according to the role's EPT. They occupy no ELF payload.
 #[cfg_attr(not(test), link_section = ".ipc.rx")]
