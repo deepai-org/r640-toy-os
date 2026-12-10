@@ -560,7 +560,6 @@ impl Files {
         let n = DB_FILES[0].read(len, offset as usize, &mut old[..data.len()]);
         n == data.len() && old[..n] != *data
     }
-    #[cfg(linux_diagnostic)]
     pub fn drop_process_files(&mut self) {
         self.handles[self.process].fill(None);
         let keep = !(1u8 << self.process);

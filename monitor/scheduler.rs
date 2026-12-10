@@ -753,6 +753,16 @@ fn step(
                 if !group.select_live(slot, cpu.generation) {
                     return Some(false);
                 }
+                if PREFORK && role == Role::ForkChild {
+                    if nr == 58 || (nr == 56 && arg == 0x4111) {
+                        let stack = if nr == 58 { 0 } else { cpu.regs.gpr[4] };
+                        cpu.regs.gpr[0] = group.vfork(ram, &mut cpu.regs, stack)?;
+                        return Some(true);
+                    }
+                    if matches!(nr, 60 | 231) && group.exit_vfork(ram, &mut cpu.regs, arg as u8)? {
+                        return Some(true);
+                    }
+                }
                 if PREFORK && role == Role::Linux && nr == 56 && arg == 0x0120_0011 && cpu.regs.gpr[4] == 0 {
                     let ret = FORK_THREADS.wait(|child| group.fork_into(ram, child, &RAM[3], &cpu.regs, cpu.regs.gpr[9] as usize))?;
                     cpu.regs.gpr[0] = ret;

@@ -49,6 +49,8 @@ pub enum Role {
     SqlWriter,
     SqlRecovery,
 }
+// The worker's vfork child uses a separate process table on the worker's mailbox.
+pub const SUBPROCESS_TABLE: usize = 2;
 pub const PREFORK: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"python-prefork"));
 pub const SQL_CONTENTION: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"sqlite-contention"));
 pub const SQL_RECOVERY_TEST: bool = (SQL_CONTENTION || matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"sqlite-file")))

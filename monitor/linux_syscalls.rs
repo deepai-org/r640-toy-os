@@ -119,6 +119,14 @@ impl Process {
     pub fn child(&self, slot: usize) -> Self {
         Self { file_table: self.file_table, ..Self::new(slot) }
     }
+    pub fn select_file_table(&mut self, table: usize) -> Option<()> {
+        let mailbox = socket_endpoint(self.slot)?;
+        socket_endpoint(table)?;
+        if self.pending.is_some() { return None; }
+        self.file_table = table;
+        mailbox.own.file_table.store(table as u8, core::sync::atomic::Ordering::Release);
+        Some(())
+    }
     pub fn endpoint_slot(&self) -> usize { self.slot }
 
     pub fn waiting_slot(&self) -> Option<usize> { self.pending.map(|_| self.slot) }

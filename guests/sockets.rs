@@ -29,6 +29,7 @@ pub struct Sockets {
     closed_stdio: [u8; THREAD_SLOTS],
     package_cloexec: [u8; THREAD_SLOTS],
     fork_generation: u32,
+    subprocess_generation: u32,
     stdio_flags: [u64; 3],
     shell_stdio_flags: [u64; 3],
     shell_io: crate::shell_io::ShellIo,
@@ -104,6 +105,7 @@ impl Sockets {
             closed_stdio: [0; THREAD_SLOTS],
             package_cloexec: [0; THREAD_SLOTS],
             fork_generation: 0,
+            subprocess_generation: 0,
             stdio_flags: [0; 3],
             shell_stdio_flags: [0; 3],
             shell_io: crate::shell_io::ShellIo::new(),
@@ -286,6 +288,26 @@ impl Sockets {
                 self.closed_stdio[worker] = self.closed_stdio[0];
                 self.listener_owners = (self.listener_owners & 1) | ((self.listener_owners & 1) << worker);
                 self.fork_generation = generation;
+            }
+            let worker = THREAD_SLOTS - 1;
+            let child = crate::link::channel::SUBPROCESS_TABLE;
+            let current = Link::socket_endpoint(worker).peer.fork_generation.load(core::sync::atomic::Ordering::Acquire);
+            if current != self.subprocess_generation {
+                self.files.select_process(child)?;
+                self.files.drop_process_files();
+                self.events.close_all(child)?;
+                for fd in crate::link::channel::PACKAGE_FD..crate::link::channel::PACKAGE_FD + 8 {
+                    Link::socket_endpoint(child).own.packages.close(fd);
+                }
+                self.package_cloexec[child] = 0;
+                self.listener_owners &= !(1 << child);
+                if current != 0 {
+                    self.files.inherit_descriptors(worker, child);
+                    self.events.inherit(worker, child)?;
+                    self.closed_stdio[child] = self.closed_stdio[worker];
+                    if self.listener_owners & (1 << worker) != 0 { self.listener_owners |= 1 << child; }
+                }
+                self.subprocess_generation = current;
             }
         }
         self.files.select_process(process)?;

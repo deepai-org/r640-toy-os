@@ -58,6 +58,13 @@ impl Events {
         self.owner = saved;
         Some(())
     }
+    pub fn close_all(&mut self, process: usize) -> Option<()> {
+        let saved = self.owner;
+        self.select_process(process)?;
+        for fd in BASE..BASE + N as u64 { self.close(fd); }
+        self.owner = saved;
+        Some(())
+    }
     fn entry(&self, fd: u64) -> Option<&Descriptor> {
         self.objects.get(fd.checked_sub(BASE)? as usize)?.as_ref().filter(|d| d.owners & self.owner != 0)
     }

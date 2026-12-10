@@ -38,7 +38,16 @@ impl Thread {
         }
     }
 }
+struct SuspendedParent {
+    regs: Registers,
+    state: UserState,
+    context: [u8; core::mem::size_of::<super::shim_syscalls::ThreadContext>()],
+    actions: [u8; core::mem::size_of::<super::shim_syscalls::Dispositions>()],
+    pid: u32,
+}
+
 pub struct Threads {
+    parent: Option<SuspendedParent>,
     slots: [Thread; MAX_THREADS],
     active: usize,
     next_id: u32,
@@ -57,6 +66,7 @@ impl Threads {
         let mut i = 0;
         while i < slot_limit { admitted[i] = true; i += 1; }
         Self {
+            parent: None,
             slots,
             active: 0,
             next_id: 2,
@@ -104,6 +114,56 @@ impl Threads {
         mailbox.own.fork_generation.store(pid, core::sync::atomic::Ordering::Release);
         self.next_id = next;
         Some(u64::from(pid))
+    }
+
+    /// The single-threaded worker lends its address space and vCPU to the child
+    /// until exit or exec. Only the shim's process-owned signal state is saved.
+    pub fn vfork(&mut self, ram: &Ram, regs: &mut Registers, stack: u64) -> Option<u64> {
+        if self.parent.is_some() || self.live_mask() != 1 { return Some(EAGAIN); }
+        if stack != 0 && !ram.user_range((stack - 1) as usize, 1, true) { return Some(EFAULT); }
+        let endpoint = self.slots[0].syscall.endpoint_slot();
+        let mailbox = super::memory::socket_endpoint(endpoint)?;
+        if (super::channel::PACKAGE_FD..super::channel::PACKAGE_FD + 8)
+            .any(|fd| mailbox.peer.packages.lookup(fd).is_some()) { return Some(EAGAIN); }
+        let pid = self.next_id.max(65536);
+        let next = pid.checked_add(1).filter(|&n| n <= i32::MAX as u32)?;
+        let mut parent = SuspendedParent { regs: regs.clone(), state: vmx::user_state()?,
+            context: [0; size_of::<super::shim_syscalls::ThreadContext>()],
+            actions: [0; size_of::<super::shim_syscalls::Dispositions>()], pid };
+        ram.read(super::memory::shim_context(0), &mut parent.context).then_some(())?;
+        ram.read(super::memory::SIGNAL_ACTIONS, &mut parent.actions).then_some(())?;
+        if self.children.start(0, pid as i32).is_none() { return Some(EAGAIN); }
+        let parent_pid = read64(ram, super::memory::process_ids_slot(0)) as u32;
+        for (addr, value) in [(super::memory::shim_context(0), u64::from(pid)),
+            (super::memory::process_ids_slot(0), u64::from(pid) | (u64::from(parent_pid) << 32)),
+            (super::memory::clear_tid_slot(0), 0)] {
+            ram.write(addr, &value.to_ne_bytes()).then_some(())?;
+        }
+        if stack != 0 {
+            let mut child = parent.state;
+            child.rsp = stack;
+            child.restore()?;
+        }
+        self.slots[0].syscall.select_file_table(super::channel::SUBPROCESS_TABLE)?;
+        mailbox.own.fork_generation.store(pid, core::sync::atomic::Ordering::Release);
+        self.next_id = next;
+        self.parent = Some(parent);
+        Some(0)
+    }
+
+    pub fn exit_vfork(&mut self, ram: &Ram, regs: &mut Registers, status: u8) -> Option<bool> {
+        let Some(parent) = self.parent.take() else { return Some(false); };
+        let endpoint = self.slots[0].syscall.endpoint_slot();
+        self.slots[0].syscall.select_file_table(endpoint)?;
+        let mailbox = super::memory::socket_endpoint(endpoint)?;
+        mailbox.own.fork_generation.store(0, core::sync::atomic::Ordering::Release);
+        ram.write(super::memory::shim_context(0), &parent.context).then_some(())?;
+        ram.write(super::memory::SIGNAL_ACTIONS, &parent.actions).then_some(())?;
+        parent.state.restore()?;
+        *regs = parent.regs;
+        regs.gpr[0] = u64::from(parent.pid);
+        self.children.exited(0, status)?;
+        Some(true)
     }
 
     pub fn child_exited(&mut self, status: u8) {
@@ -374,4 +434,30 @@ fn blocking_wait_resumes_only_when_a_matching_child_is_reapable() {
     assert_eq!(regs.gpr[0], 2);
     regs.gpr[0] = 61;
     assert_eq!(threads.call(&RAM, &mut regs), Some((-10i64) as u64));
+}
+
+#[test]
+fn vfork_child_shares_bytes_but_exit_restores_parent_state() {
+    static RAM: Ram = Ram::new();
+    let mut worker = Threads::with_endpoint(3, 1);
+    let mut regs = Registers::new();
+    regs.gpr[4] = 123;
+    RAM.write(super::memory::process_ids_slot(0), &2u64.to_le_bytes());
+    assert_eq!(worker.vfork(&RAM, &mut regs, 0), Some(0));
+    let child = read64(&RAM, super::memory::process_ids_slot(0));
+    assert_eq!(child >> 32, 2);
+    assert_eq!(worker.vfork(&RAM, &mut regs, 0), Some(EAGAIN));
+    regs.gpr[4] = 0;
+    RAM.write(super::memory::SIGNAL_ACTIONS, &[9]);
+    RAM.write(super::memory::clear_tid_slot(0), &12u64.to_le_bytes());
+    let shared = super::memory::STACK_TOP - 8;
+    RAM.write(shared, &7u64.to_le_bytes());
+    assert_eq!(worker.exit_vfork(&RAM, &mut regs, 7), Some(true));
+    assert_eq!(regs.gpr[4], 123);
+    assert_eq!(regs.gpr[0], child as u32 as u64);
+    assert_eq!(read64(&RAM, super::memory::process_ids_slot(0)), 2);
+    assert_eq!(read64(&RAM, super::memory::clear_tid_slot(0)), 0);
+    assert_eq!(read64(&RAM, super::memory::SIGNAL_ACTIONS), 0);
+    assert_eq!(read64(&RAM, shared), 7);
+    assert_eq!(worker.children.try_wait(child as i32, |status| status == 7 << 8), child as i32 as i64);
 }
