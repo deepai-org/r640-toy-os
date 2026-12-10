@@ -747,6 +747,7 @@ impl Process {
                     err
                 }
             }
+            DUP2 => { args = [nr, a, b, 0]; None }
             DUP | EPOLL_CREATE1 | EVENTFD2 => {
                 args = [nr, a, if nr == EVENTFD2 { b } else { 0 }, 0];
                 None
@@ -1093,7 +1094,7 @@ mod tests {
             let received = kernel.receive(&mut wire);
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
-                0 | 1 | 3 | 8 | 17 | 18 | 19 | 20 | 23 | 32 | 270 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 72
+                0 | 1 | 3 | 8 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 72
                 | 74 | 75 | 77 | 79 | 95 | 217 | 280 | 288 | 290 | 291 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(

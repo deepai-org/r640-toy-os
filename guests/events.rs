@@ -27,49 +27,72 @@ struct Descriptor {
     object: Object,
     flags: u64,
     pipe_inode: Option<u64>,
-    owners: u8,
-    cloexec: u8,
+    owners: u32,
+    cloexec: u32,
 }
 pub struct Events {
     objects: [Option<Descriptor>; N],
     next_inode: u64,
-    owner: u8,
+    owner: u32,
 }
 impl Events {
     pub const fn new() -> Self {
         Self { objects: [None; N], next_inode: 1, owner: 1 }
     }
     pub fn select_process(&mut self, process: usize) -> Option<()> {
-        self.owner = 1u8.checked_shl(process.try_into().ok()?)?;
+        self.owner = Self::process_bit(process)?;
         Some(())
     }
-    pub fn inherit(&mut self, parent: usize, child: usize) -> Option<()> {
-        let saved = self.owner;
-        let parent = 1u8.checked_shl(parent.try_into().ok()?)?;
-        self.select_process(child)?;
-        for i in 0..N {
-            let fd = BASE + i as u64;
-            self.close(fd); // a reaped child may have left descriptors open
-            if let Some(d) = self.objects[i].as_mut().filter(|d| d.owners & parent != 0) {
-                d.owners |= self.owner;
-                if d.cloexec & parent != 0 { d.cloexec |= self.owner; }
-            }
+    // Four bits per process: the numbered event fd, then stdin, stdout and stderr.
+    fn process_bit(process: usize) -> Option<u32> {
+        1u32.checked_shl(process.checked_mul(4)?.try_into().ok()?)
+    }
+    fn bit(&self, fd: u64) -> u32 {
+        if fd < 3 { self.owner << (fd + 1) } else { self.owner }
+    }
+    fn index(&self, fd: u64) -> Option<usize> {
+        let bit = self.bit(fd);
+        if fd < 3 {
+            return self.objects.iter().position(|d| d.is_some_and(|d| d.owners & bit != 0));
         }
-        self.owner = saved;
+        let i = usize::try_from(fd.checked_sub(BASE)?).ok()?;
+        self.objects.get(i)?.as_ref().filter(|d| d.owners & bit != 0)?;
+        Some(i)
+    }
+    pub fn inherit(&mut self, parent: usize, child: usize) -> Option<()> {
+        if parent == child { return None; }
+        let src = Self::process_bit(parent)?;
+        let dst = Self::process_bit(child)?;
+        self.close_all(child)?;
+        for d in self.objects.iter_mut().flatten() {
+            d.owners |= ((d.owners / src) & 15) * dst;
+            d.cloexec |= ((d.cloexec / src) & 15) * dst;
+        }
         Some(())
     }
     pub fn close_all(&mut self, process: usize) -> Option<()> {
         let saved = self.owner;
         self.select_process(process)?;
-        for fd in BASE..BASE + N as u64 { self.close(fd); }
+        for fd in (0..3).chain(BASE..BASE + N as u64) { self.close(fd); }
         self.owner = saved;
         Some(())
     }
     fn entry(&self, fd: u64) -> Option<&Descriptor> {
-        self.objects.get(fd.checked_sub(BASE)? as usize)?.as_ref().filter(|d| d.owners & self.owner != 0)
+        self.objects[self.index(fd)?].as_ref()
     }
     fn entry_mut(&mut self, fd: u64) -> Option<&mut Descriptor> {
-        self.objects.get_mut(fd.checked_sub(BASE)? as usize)?.as_mut().filter(|d| d.owners & self.owner != 0)
+        let i = self.index(fd)?;
+        self.objects[i].as_mut()
+    }
+    pub fn redirect_pipe(&mut self, source: u64, target: u64) -> i64 {
+        let Some(index) = self.index(source) else { return -9; };
+        if target >= 3 || self.pipe_inode(source).is_none() { return -9; }
+        if source != target {
+            self.close(target);
+            let bit = self.bit(target);
+            self.objects[index].as_mut().unwrap().owners |= bit;
+        }
+        target as i64
     }
     fn add(&mut self, object: Object, flags: u64) -> Result<u64, i64> {
         let i = self.objects.iter().position(Option::is_none).ok_or(-24i64)?;
@@ -119,8 +142,9 @@ impl Events {
     }
     pub fn pipe_inode(&self, fd: u64) -> Option<u64> { self.entry(fd)?.pipe_inode }
     pub fn close(&mut self, fd: u64) -> i64 {
-        let owner = self.owner;
-        let Some(d) = self.entry_mut(fd) else { return -9; };
+        let owner = self.bit(fd);
+        let Some(index) = self.index(fd) else { return -9; };
+        let d = self.objects[index].as_mut().unwrap();
         d.owners &= !owner;
         d.cloexec &= !owner;
         if d.owners != 0 { return 0; }
@@ -132,7 +156,8 @@ impl Events {
             }
             _ => {}
         }
-        self.objects[(fd - BASE) as usize] = None;
+        let fd = BASE + index as u64;
+        self.objects[index] = None;
         // Disassociate a surviving writer before the reader number can be reused.
         for d in self.objects.iter_mut().flatten() {
             if let Object::Writer(r) = &mut d.object {
@@ -156,7 +181,7 @@ impl Events {
         }
     }
     pub fn fcntl(&mut self, fd: u64, op: u64, value: u64) -> i64 {
-        let owner = self.owner;
+        let owner = self.bit(fd);
         let Some(d) = self.entry_mut(fd) else { return -9; };
         match op {
             1 => i64::from(d.cloexec & owner != 0),
@@ -394,4 +419,25 @@ fn captured_output_survives_parent_close_until_child_closes_writer() {
     assert_eq!(events.read(reader, &mut byte), 1);
     assert_eq!(&byte, b"x");
     assert_eq!(events.read(reader, &mut byte), 0);
+}
+
+#[test]
+fn redirected_stdout_keeps_the_pipe_open_after_close_of_original_fd() {
+    let mut events = Events::new();
+    let [reader, writer] = events.pipe(CLOEXEC).unwrap().map(|v| v as u64);
+    events.inherit(0, 1).unwrap();
+    events.select_process(1).unwrap();
+    assert_eq!(events.redirect_pipe(writer, 1), 1);
+    assert_eq!(events.fcntl(1, 1, 0), 0);
+    assert_eq!(events.close(writer), 0);
+    assert_eq!(events.write(1, b"child"), 5);
+    events.select_process(0).unwrap();
+    assert_eq!(events.write(1, b"parent"), -9);
+    assert_eq!(events.close(writer), 0);
+    let mut data = [0; 5];
+    assert_eq!(events.read(reader, &mut data), 5);
+    assert_eq!(&data, b"child");
+    assert_eq!(events.read(reader, &mut data), -11);
+    events.close_all(1).unwrap();
+    assert_eq!(events.read(reader, &mut data), 0);
 }

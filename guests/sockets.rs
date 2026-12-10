@@ -354,7 +354,31 @@ impl Sockets {
                 if crate::link::channel::PREFORK && fd == LISTENER && !owns_listener => -9,
             CLOSE | READ | WRITE | FCNTL | DUP | LSEEK if closed => -9,
             NEWFSTATAT if closed && body.is_empty() && c == 0x1000 => -9,
+            DUP2 if !shell && self.events.pipe_inode(fd).is_some() && b < 3 => {
+                let result = self.events.redirect_pipe(fd, b);
+                if result >= 0 { self.closed_stdio[process] &= !(1 << b); }
+                result
+            }
+            DUP2 if !closed && fd == b && fd < 3 => fd as i64,
+            DUP2 => -9,
+            READ | WRITE | FCNTL if standard.is_some() && self.events.pipe_inode(fd).is_some() => {
+                match nr {
+                    FCNTL => self.events.fcntl(fd, b, c),
+                    WRITE if c == body.len() as u64 => {
+                        let ret = self.events.write(fd, body);
+                        if ret >= 0 { self.notified.fill(true); }
+                        ret
+                    }
+                    READ => {
+                        let ret = self.events.read(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]);
+                        copied = ret.max(0) as usize;
+                        ret
+                    }
+                    _ => -22,
+                }
+            }
             CLOSE if standard.is_some() => {
+                self.events.close(fd);
                 self.closed_stdio[process] |= standard.unwrap_or(0);
                 0
             }
@@ -859,7 +883,7 @@ impl Sockets {
                         else { crate::files::Files::package_stat(index as u64, out) }
                     }
                     Some(_) => -22,
-                    None if body.is_empty() && c == 0x1000 && fd >= crate::events::BASE =>
+                    None if body.is_empty() && c == 0x1000 && (fd >= crate::events::BASE || self.events.pipe_inode(fd).is_some()) =>
                         self.events.pipe_inode(fd).map_or(-9, |inode| crate::files::Files::pipe_stat(inode, out)),
                     None => self.files.stat(fd, body, c, out),
                 };
