@@ -223,6 +223,7 @@ impl Files {
         }
     }
     pub fn inherit_descriptors(&mut self, parent: usize, child: usize) {
+        self.release_database_locks(child);
         self.handles[child] = self.handles[parent];
         self.masks[child] = self.masks[parent];
         self.directories[child] = self.directories[parent];
@@ -404,11 +405,7 @@ impl Files {
         if handle.node == Node::Database {
             // POSIX record locks are released when this process closes any
             // descriptor referring to the inode.
-            let mask = !(1u8 << self.process);
-            for (readers, writers) in self.db_readers.iter_mut().zip(&mut self.db_writers) {
-                *readers &= mask;
-                *writers &= mask;
-            }
+            self.release_database_locks(self.process);
         }
         0
     }
@@ -595,7 +592,10 @@ impl Files {
     }
     pub fn drop_process_files(&mut self) {
         self.handles[self.process].fill(None);
-        let keep = !(1u8 << self.process);
+        self.release_database_locks(self.process);
+    }
+    fn release_database_locks(&mut self, process: usize) {
+        let keep = !(1u8 << process);
         for (reader, writer) in self.db_readers.iter_mut().zip(&mut self.db_writers) {
             *reader &= keep;
             *writer &= keep;
@@ -1016,4 +1016,18 @@ fn temporary_directory_mode_survives_duplicate_mkdir() {
     let mut stat = [0; 144];
     assert_eq!(files.stat(AT_FDCWD.into(), path, 0, &mut stat), 0);
     assert_eq!(u32::from_ne_bytes(stat[24..28].try_into().unwrap()), 0o40750);
+}
+
+#[test]
+fn replacing_a_worker_releases_only_that_workers_database_locks() {
+    let mut files = Files::new();
+    let parent = 0;
+    let worker = 3;
+    files.db_readers[2] = (1 << parent) | (1 << worker);
+    files.db_writers[3] = 1 << worker;
+    files.db_writers[4] = 1 << parent;
+    files.inherit_descriptors(parent, worker);
+    assert_eq!(files.db_readers[2], 1 << parent);
+    assert_eq!(files.db_writers[3], 0);
+    assert_eq!(files.db_writers[4], 1 << parent);
 }
