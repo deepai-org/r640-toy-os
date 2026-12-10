@@ -173,8 +173,12 @@ pub fn prepare(
     for (i, arg) in args.iter().enumerate() {
         *layout.get_mut(7 + i)? = copy(arg)?;
     }
-    if let Some(env) = env {
-        layout[5] = copy(env)?;
+    let default = env.into_iter();
+    let custom = workload::ENVIRONMENT.iter().copied().filter(|_| role == MAIN);
+    let environment = custom.chain(default.filter(|_| role != MAIN || workload::ENVIRONMENT.is_empty()));
+    for (index, value) in environment.enumerate() {
+        *layout.get_mut(7 + args.len() + index)? = copy(value)?;
+        layout[5] += 1;
     }
     super::stack::initialize(header, &layout)
 }

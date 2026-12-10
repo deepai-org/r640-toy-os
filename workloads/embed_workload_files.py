@@ -10,6 +10,7 @@ program = root / sys.argv[3]
 manifest = root / "files.list"
 rows = []
 args = []
+environment = []
 def needs_interpreter(path):
     if not path.is_file():
         return False
@@ -27,6 +28,14 @@ if needs_interpreter(program):
         args = arguments.read_bytes().splitlines()
         if len(args) > 16 or any(b"\0" in arg for arg in args):
             raise ValueError("invalid workload arguments")
+    envfile = root / (program.name + ".env")
+    if envfile.exists():
+        environment = envfile.read_bytes().splitlines()
+        names = [item.partition(b"=")[0] for item in environment]
+        if (len(environment) + len(args) > 21 or len(names) != len(set(names))
+                or any(not key or b"=" not in item or b"\0" in item
+                       for key, item in zip(names, environment))):
+            raise ValueError("invalid workload environment")
     for line in manifest.read_text().splitlines():
         guest, source = line.split()
         if not guest.startswith("/") or pathlib.Path(source).name != source:
@@ -36,7 +45,9 @@ if len(dict(rows)) != len(rows):
     raise ValueError("duplicate guest path")
 # Keep descendants contiguous so getdents64 can group direct subdirectories.
 rows.sort()
-output.write_text("pub const FILES: &[(&str, &[u8])] = &[\n" + "".join(
+output.write_text("pub const ENVIRONMENT: &[&[u8]] = &[" + ", ".join(
+    "&[" + ",".join(map(str, item)) + "]" for item in environment) + "];\n" +
+    "pub const FILES: &[(&str, &[u8])] = &[\n" + "".join(
     f"    ({json.dumps(name)}, include_bytes!({json.dumps(path)})),\n"
     for name, path in rows) + "];\n" +
     "pub const PACKAGE_META: &[(&str, u64)] = &[" + ", ".join(

@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
 
-// The loader places the image facts, environment pointer (zero if absent),
+// The loader places the image facts, environment count,
 // argument count and argument pointers in the private shim boot page.
 pub const HEADER_WORDS: usize = 7;
 pub const BOOT_WORDS: usize = 64;
 pub const STACK_WORDS: usize = 48; // the random seed starts at byte 384
 
 pub fn initialize(out: &mut [u64; STACK_WORDS], boot: &[u64; BOOT_WORDS]) -> Option<()> {
-    let [phdr, phnum, interpreter, entry, random, env, argc] = *boot.first_chunk::<HEADER_WORDS>()?;
+    let [phdr, phnum, interpreter, entry, random, envc, argc] = *boot.first_chunk::<HEADER_WORDS>()?;
     let argc = usize::try_from(argc).ok()?;
     let args = boot.get(HEADER_WORDS..HEADER_WORDS.checked_add(argc)?)?;
-    let env_slots = usize::from(env != 0);
+    let env_slots = usize::try_from(envc).ok()?;
+    let start = HEADER_WORDS + argc;
+    let env = boot.get(start..start.checked_add(env_slots)?)?;
     let vector = 3 + args.len() + env_slots;
     let user_id = u64::from(super::shim_syscalls::USER_ID);
     let aux = [
@@ -23,7 +25,7 @@ pub fn initialize(out: &mut [u64; STACK_WORDS], boot: &[u64; BOOT_WORDS]) -> Opt
     out[0] = argc as u64;
     for (slot, &arg) in out[1..].iter_mut().zip(args) { *slot = arg; }
     *out.get_mut(argc + 1)? = 0;
-    if env != 0 { *out.get_mut(argc + 2)? = env; }
+    for (slot, value) in out.get_mut(argc + 2..vector - 1)?.iter_mut().zip(env) { *slot = *value; }
     *out.get_mut(vector - 1)? = 0;
     for (slot, pair) in out.get_mut(vector..)?.as_chunks_mut::<2>().0.iter_mut().zip(aux) {
         slot[0] = pair[0];
@@ -36,7 +38,8 @@ pub fn initialize(out: &mut [u64; STACK_WORDS], boot: &[u64; BOOT_WORDS]) -> Opt
 fn full_stack_keeps_environment_and_auxiliary_vector_within_the_header() {
     let mut boot = [0; BOOT_WORDS];
     let mut out = [u64::MAX; STACK_WORDS];
-    boot[5] = 0x1234;
+    boot[5] = 1;
+    boot[27] = 0x1234;
     boot[6] = 20;
     boot[7..27].fill(0x9876);
     assert_eq!(initialize(&mut out, &boot), Some(()));
@@ -48,5 +51,21 @@ fn full_stack_keeps_environment_and_auxiliary_vector_within_the_header() {
         let original = out;
         assert_eq!(initialize(&mut out, &boot), None);
         assert_eq!(out, original);
+    }
+}
+
+#[test]
+fn environment_vector_ends_before_auxiliary_entries() {
+    for environment in [&[][..], &[0x3000, 0x4000][..]] {
+        let mut boot = [0; BOOT_WORDS];
+        boot[5] = environment.len() as u64;
+        boot[6] = 1;
+        boot[7] = 0x2000;
+        boot[8..8 + environment.len()].copy_from_slice(environment);
+        let mut out = [u64::MAX; STACK_WORDS];
+        initialize(&mut out, &boot).unwrap();
+        assert_eq!(&out[..3], &[1, 0x2000, 0]);
+        assert_eq!(&out[3..3 + environment.len()], environment);
+        assert_eq!(&out[3 + environment.len()..5 + environment.len()], &[0, 3]);
     }
 }
