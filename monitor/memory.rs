@@ -810,6 +810,39 @@ impl Ept {
         }
         Some(())
     }
+    /// Replace a stopped prefork process image in its permanently assigned bank.
+    /// The caller must exclude guest entry through the complete reload. A failed
+    /// reload leaves the process stopped. Device and kernel images are ineligible.
+    pub(super) fn reload_process(&mut self, ram: &Ram, role: Role, elf: &[u8]) -> Option<usize> {
+        use super::resource_manager_calls::{PAGE_SLOTS, PAGE_WINDOW};
+        if !super::channel::PREFORK || !matches!(role, Role::Linux | Role::ForkChild | Role::ExecChild) {
+            return None;
+        }
+        let bank = ram.high()?;
+        let grants = PAGE_WINDOW / PAGE..PAGE_WINDOW / PAGE + PAGE_SLOTS;
+        // The capability manager owns the optional grant window across exec.
+        // Mailbox frames live outside Ram and keep their own lifetime.
+        for (index, page) in ram.0.chunks_exact(PAGE).enumerate() {
+            if !grants.contains(&index) {
+                for byte in page { byte.store(0, Relaxed); }
+            }
+        }
+        for byte in bank.0.iter() { byte.store(0, Relaxed); }
+        for (index, slot) in self.ram.iter().flat_map(|table| &table.0).enumerate() {
+            if !grants.contains(&index) {
+                slot.set(EptLeaf::EMPTY);
+                ram.1[index].store(0, Relaxed);
+            }
+            bank.5.set(index, 0);
+        }
+        for table in bank.3.data.iter().chain(&bank.3.exec) {
+            for slot in &table.0 { slot.set(EptLeaf::EMPTY); }
+        }
+        bank.3.active.store(false, Relaxed);
+        self.low_directory = EptDirectory::empty();
+        ram.mapping_changed();
+        self.init(ram, role, elf)
+    }
     pub fn init(&mut self, ram: &Ram, role: Role, elf: &[u8]) -> Option<usize> {
         self.root.link(0, &self.pointers);
         self.pointers.link(0, &self.low_directory);

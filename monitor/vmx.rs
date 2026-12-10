@@ -284,6 +284,8 @@ mod vmcs {
             };
             self.quantum = quantum;
             self.alive = true;
+            self.regs = Registers::new();
+            self.spin_reply = None;
             self.regs.fx[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
             self.regs.fx[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
             self.vmcs.0[0] = hw.revision.into();

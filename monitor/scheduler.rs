@@ -229,7 +229,28 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
             if ROLES[id.min(LINUX_ID)] == Role::ExecChild && (!cpu.alive || result.is_none()) {
                 // The worker may already be reading the pipes or waiting for this PID.
                 let status = EXIT_CODES[0].load(core::sync::atomic::Ordering::Acquire);
-                FORK_THREADS.wait(|g| g.finish_exec(if status == u32::MAX { 128 } else { status as u8 }))?;
+                let clean_exit = result.is_some() && !cpu.alive && status <= u8::MAX.into();
+                if clean_exit {
+                    // This role has one vCPU. Its queue claim stays held while its
+                    // process RAM and VMCS are restored. The worker cannot submit
+                    // a new exec until it observes EXEC_STARTED cleared below.
+                    let _stopped = TRANSLATIONS[id].stop(crate::smp::kick);
+                    let (_, pointer) = initialize_image(id, memory::boot::EXEC, true)?;
+                    let quantum = QUANTA[id].load(Relaxed);
+                    cpu.init(hw, pointer, Some(0),
+                        vmx::Entry::Supervisor((memory::SHIM_ENTRY as u64, memory::SHIM_STACK_TOP as u64)), quantum)?;
+                    cpu.regs.gpr[5] = memory::shim_context(0) as u64;
+                    cpu.generation = 1;
+                    cpu.needs_attach = true;
+                    let endpoint = Role::ExecChild.primary_socket_slot()?;
+                    RECOVERY_THREADS.wait(|g| *g = super::threads::Threads::with_endpoint(endpoint, 1));
+                    EXIT_CODES[id].store(u32::MAX, Relaxed);
+                }
+                FORK_THREADS.wait(|g| {
+                    g.finish_exec(if status == u32::MAX { 128 } else { status as u8 })?;
+                    if clean_exit { EXEC_STARTED.store(false, core::sync::atomic::Ordering::Release); }
+                    Some(())
+                })?;
             }
             if migrates {
                 cpu.detach()?;
@@ -351,7 +372,7 @@ impl Manager {
                             RAM[vm].assign_bank(reservation.bank)?;
                             RAM[vm].set_heap_budget(reservation.heap);
                         }
-                        let (size, pointer) = initialize_image(vm, u32::from(argument))?;
+                        let (size, pointer) = initialize_image(vm, u64::from(argument), false)?;
                         if ROLES[vm] == Role::Nic { self.dma_size = size; }
                         if vm == LINUX_ID { THREADS.wait(|threads| threads.limit_before_start(1))?; }
                         pointer
@@ -457,17 +478,20 @@ impl Manager {
     }
 
 }
-fn initialize_image(i: usize, argument: u32) -> Option<(usize, u64)> {
+fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64)> {
     let role = ROLES[i];
     let image = if role == Role::ExecChild {
         memory::workload::FILES.iter().find(|(name, _)| *name == channel::EXEC_CHILD_PATH)?.1
     } else { IMAGES[i] };
-    let initialize = |ept: &mut Ept| Some((ept.init(&RAM[i], role, image)?, ept.pointer()));
+    let initialize = |ept: &mut Ept| {
+        let size = if reload { ept.reload_process(&RAM[i], role, image)? } else { ept.init(&RAM[i], role, image)? };
+        Some((size, ept.pointer()))
+    };
     let (size, pointer) = EPTS[i].wait(initialize)?;
     check_tables(i);
     if role.linux_abi() {
         RAM[i].write(memory::BOOT_INFO + core::mem::offset_of!(memory::boot::Boot, variant),
-            &u64::from(argument).to_le_bytes()).then_some(())?;
+            &argument.to_le_bytes()).then_some(())?;
         for word in 0..2 {
             RAM[i].write(
                 memory::BOOT_INFO + core::mem::offset_of!(memory::boot::Boot, entropy) + 8 * word,

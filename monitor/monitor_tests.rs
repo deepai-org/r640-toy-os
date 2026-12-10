@@ -959,4 +959,23 @@ fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
     assert_eq!(child.permissions(code), 1);
     assert_eq!(child.permissions(code + memory::LINUX_END), 5);
     assert!(!TARGET.user_range(code, 1, true));
+    if channel::PREFORK {
+        let old_generation = TARGET.ept_generation();
+        let grant = resource_manager_calls::PAGE_WINDOW;
+        child.set_grant(&TARGET, 0, Some(true)).unwrap();
+        TARGET.write(grant, b"keep");
+        child.reload_process(&TARGET, channel::Role::Linux, elf).unwrap();
+        assert!(TARGET.ept_generation() > old_generation);
+        assert!(!TARGET.user_range(data, 1, true));
+        assert_eq!(child.permissions(code + memory::LINUX_END), 0);
+        assert_eq!(child.permissions(grant), 3);
+        let mut kept = [0; 4];
+        assert!(TARGET.read(grant, &mut kept));
+        assert_eq!(&kept, b"keep");
+        let fresh = TARGET.map_anonymous(PAGE, 3).unwrap();
+        assert!(TARGET.read(fresh, &mut bytes));
+        assert_eq!(bytes, [0; 6]);
+        assert!(SOURCE.read(data, &mut bytes));
+        assert_eq!(&bytes, b"parent");
+    }
 }
