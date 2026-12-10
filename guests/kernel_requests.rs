@@ -26,6 +26,30 @@ pub const MSG_DONTWAIT: u64 = 0x40;
 pub const SOCK_NONBLOCK: u64 = 0x800;
 pub const SOCK_CLOEXEC: u64 = 0x80000;
 pub const SOCKADDR_BYTES: usize = 16;
+// Linux sockaddr_un has a two-byte family and a 108-byte sun_path.
+pub const UNIX_ADDRESS_BYTES: usize = 110;
+pub fn valid_socket_address(bytes: &[u8]) -> bool {
+    match bytes {
+        [1, 0, ..] => bytes.len() <= UNIX_ADDRESS_BYTES,
+        [2, 0, ..] => bytes.len() == SOCKADDR_BYTES,
+        _ => false,
+    }
+}
+
+#[test]
+fn socket_address_lengths_follow_the_address_family() {
+    assert!(valid_socket_address(&[1, 0]));
+    assert!(valid_socket_address(&[1, 0, b'/', b's', 0]));
+    assert!(!valid_socket_address(&[1]));
+    assert!(!valid_socket_address(&[2, 0]));
+    let mut address = [0; UNIX_ADDRESS_BYTES + 1];
+    address[0] = 1;
+    assert!(valid_socket_address(&address[..UNIX_ADDRESS_BYTES]));
+    assert!(!valid_socket_address(&address));
+    address[0] = 2;
+    assert!(valid_socket_address(&address[..SOCKADDR_BYTES]));
+    assert!(!valid_socket_address(&address[..SOCKADDR_BYTES+1]));
+}
 pub const BIND: u64 = 49;
 pub const LISTEN: u64 = 50;
 pub const GETDENTS64: u64 = 217;

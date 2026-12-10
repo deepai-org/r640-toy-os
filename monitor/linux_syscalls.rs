@@ -217,16 +217,17 @@ impl Process {
                 }
                 Reply::Write { capacity } => data.is_empty() && ret as usize <= capacity,
                 Reply::Address { dst, len, capacity } => {
-                    if data.len() != SOCKADDR_BYTES
+                    let copied = capacity.min(data.len());
+                    if !valid_socket_address(data)
                         || !ram.user_range(len, 4, true)
-                        || !ram.user_range(dst, capacity, true)
+                        || !ram.user_range(dst, copied, true)
                     {
                         return true;
                     }
-                    if capacity != 0 {
-                        ram.write(dst, &data[..capacity]);
+                    if copied != 0 {
+                        ram.write(dst, &data[..copied]);
                     }
-                    ram.write(len, &(SOCKADDR_BYTES as u32).to_ne_bytes());
+                    ram.write(len, &(data.len() as u32).to_ne_bytes());
                     true
                 }
                 Reply::Fixed { dst, len } => {
@@ -818,7 +819,7 @@ impl Process {
                 } else {
                     let mut length = [0; 4];
                     ram.read(c as usize, &mut length);
-                    let capacity = (u32::from_ne_bytes(length) as usize).min(SOCKADDR_BYTES);
+                    let capacity = (u32::from_ne_bytes(length) as usize).min(UNIX_ADDRESS_BYTES);
                     if !ram.user_range(b as usize, capacity, true) {
                         Some(14)
                     } else {
@@ -837,7 +838,7 @@ impl Process {
                     }
                 }
             }
-            BIND | CONNECT if c != 16 => Some(22),
+            BIND | CONNECT if !(2..=UNIX_ADDRESS_BYTES as u64).contains(&c) => Some(22),
             BIND | CONNECT | READ | WRITE | PREAD | PWRITE | GETDENTS64 => {
                 let count = usize::try_from(c.min(LIMIT as u64)).ok()?;
                 if !ram.user_range(b as usize, count, matches!(nr, READ | PREAD | GETDENTS64)) {
@@ -1085,6 +1086,11 @@ mod tests {
             let mut process = Process::new(0);
             let mut regs = [0; 15];
             regs[0] = nr;
+            if nr == 53 {
+                regs[5] = 1; // AF_UNIX
+                regs[4] = 1; // SOCK_STREAM
+                regs[9] = dst as u64;
+            }
             if nr == 280 { regs[3] = dst as u64; }
             if nr == 49 {
                 regs[4] = dst as u64;
@@ -1103,7 +1109,7 @@ mod tests {
             let received = kernel.receive(&mut wire);
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
-                0 | 1 | 3 | 8 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 72
+                0 | 1 | 3 | 8 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 72
                 | 74 | 75 | 77 | 79 | 95 | 217 | 280 | 288 | 290 | 291 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
@@ -1120,6 +1126,18 @@ mod tests {
                             n => n,
                         })
                     );
+                    if nr == 53 {
+                        assert_eq!(word(&wire, 1), Some(1));
+                        assert_eq!(word(&wire, 2), Some(1));
+                        let mut reply = [0; 16];
+                        reply[8..12].copy_from_slice(&32i32.to_le_bytes());
+                        reply[12..].copy_from_slice(&33i32.to_le_bytes());
+                        assert!(kernel.send(&reply));
+                        assert!(process.ready(&MAPPED, &mut regs[0]));
+                        let mut descriptors = [0; 8];
+                        assert!(MAPPED.read(dst, &mut descriptors));
+                        assert_eq!(descriptors, reply[8..]);
+                    }
                     if nr == 0 {
                         assert!(!process.ready(&MAPPED, &mut regs[0]));
                         let mut reply = [0; 10];
