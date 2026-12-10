@@ -27,13 +27,13 @@ struct Descriptor {
     object: Object,
     flags: u64,
     pipe_inode: Option<u64>,
-    owners: u32,
-    cloexec: u32,
+    owners: u64,
+    cloexec: u64,
 }
 pub struct Events {
     objects: [Option<Descriptor>; N],
     next_inode: u64,
-    owner: u32,
+    owner: u64,
 }
 impl Events {
     pub const fn new() -> Self {
@@ -43,17 +43,27 @@ impl Events {
         self.owner = Self::process_bit(process)?;
         Some(())
     }
-    // Four bits per process: the numbered event fd, then stdin, stdout and stderr.
-    fn process_bit(process: usize) -> Option<u32> {
-        1u32.checked_shl(process.checked_mul(4)?.try_into().ok()?)
+    // A 16-bit lane per process holds the native descriptor, the three
+    // standard streams, and the eight duplicate slots below the file table.
+    fn process_bit(process: usize) -> Option<u64> {
+        1u64.checked_shl(process.checked_mul(16)?.try_into().ok()?)
     }
-    fn bit(&self, fd: u64) -> u32 {
-        if fd < 3 { self.owner << (fd + 1) } else { self.owner }
+    fn bit(&self, fd: u64) -> u64 {
+        self.owner << match fd {
+            0..=2 => fd + 1,
+            8..=15 => fd - 8 + 4,
+            _ => 0,
+        }
+    }
+    pub fn any_alias(&self, fd: u64) -> bool {
+        if !(8..16).contains(&fd) { return false; }
+        let mask = 0x0001_0001_0001_0001u64 << (fd - 8 + 4);
+        self.objects.iter().flatten().any(|d| d.owners & mask != 0)
     }
     fn index(&self, fd: u64) -> Option<usize> {
         let bit = self.bit(fd);
-        if fd < 3 {
-            return self.objects.iter().position(|d| d.is_some_and(|d| d.owners & bit != 0));
+        if matches!(fd, 0..=2 | 8..=15) {
+            return self.objects.iter().position(|d| d.as_ref().is_some_and(|d| d.owners & bit != 0));
         }
         let i = usize::try_from(fd.checked_sub(BASE)?).ok()?;
         self.objects.get(i)?.as_ref().filter(|d| d.owners & bit != 0)?;
@@ -65,22 +75,22 @@ impl Events {
         let dst = Self::process_bit(child)?;
         self.close_all(child)?;
         for d in self.objects.iter_mut().flatten() {
-            d.owners |= ((d.owners / src) & 15) * dst;
-            d.cloexec |= ((d.cloexec / src) & 15) * dst;
+            d.owners |= ((d.owners / src) & u16::MAX as u64) * dst;
+            d.cloexec |= ((d.cloexec / src) & u16::MAX as u64) * dst;
         }
         Some(())
     }
     pub fn close_all(&mut self, process: usize) -> Option<()> {
         let saved = self.owner;
         self.select_process(process)?;
-        for fd in (0..3).chain(BASE..BASE + N as u64) { self.close(fd); }
+        for fd in (0..3).chain(8..16).chain(BASE..BASE + N as u64) { self.close(fd); }
         self.owner = saved;
         Some(())
     }
     pub fn close_on_exec(&mut self, process: usize) -> Option<()> {
         let saved = self.owner;
         self.select_process(process)?;
-        for fd in (0..3).chain(BASE..BASE + N as u64) {
+        for fd in (0..3).chain(8..16).chain(BASE..BASE + N as u64) {
             if self.fcntl(fd, 1, 0) == 1 { self.close(fd); }
         }
         self.owner = saved;
@@ -95,7 +105,7 @@ impl Events {
     }
     pub fn redirect_pipe(&mut self, source: u64, target: u64) -> i64 {
         let Some(index) = self.index(source) else { return -9; };
-        if target >= 3 || self.pipe_inode(source).is_none() { return -9; }
+        if !matches!(target, 0..=2 | 8..=15) || self.pipe_inode(source).is_none() { return -9; }
         if source != target {
             self.close(target);
             let bit = self.bit(target);
@@ -449,4 +459,27 @@ fn redirected_stdout_keeps_the_pipe_open_after_close_of_original_fd() {
     assert_eq!(events.read(reader, &mut data), -11);
     events.close_all(1).unwrap();
     assert_eq!(events.read(reader, &mut data), 0);
+}
+
+#[test]
+fn shell_can_save_redirect_and_restore_stdout() {
+    let mut events = Events::new();
+    let [out, w] = events.pipe(0).unwrap().map(|v| v as u64);
+    let [err, e] = events.pipe(0).unwrap().map(|v| v as u64);
+    assert_eq!(events.redirect_pipe(w, 1), 1);
+    assert_eq!(events.redirect_pipe(e, 2), 2);
+    assert_eq!(events.redirect_pipe(1, 10), 10);
+    assert_eq!(events.close(1), 0);
+    assert_eq!(events.fcntl(10, 2, 1), 0);
+    assert_eq!(events.redirect_pipe(2, 1), 1);
+    assert_eq!(events.write(1, b"e"), 1);
+    assert_eq!(events.redirect_pipe(10, 1), 1);
+    events.close_on_exec(0).unwrap();
+    assert!(!events.any_alias(10));
+    assert_eq!(events.write(1, b"o"), 1);
+    let mut byte = [0];
+    assert_eq!(events.read(out, &mut byte), 1);
+    assert_eq!(&byte, b"o");
+    assert_eq!(events.read(err, &mut byte), 1);
+    assert_eq!(&byte, b"e");
 }

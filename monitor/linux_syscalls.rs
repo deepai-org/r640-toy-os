@@ -457,7 +457,7 @@ impl Process {
             }
             FCNTL => {
                 // Getter and unsupported commands have no argument buffer.
-                args[3] = if matches!(b, 2 | 4) {
+                args[3] = if matches!(b, 0 | 2 | 4 | 1030) {
                     c as u32 as u64
                 } else {
                     0

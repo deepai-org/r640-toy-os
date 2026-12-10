@@ -374,7 +374,18 @@ impl Sockets {
             }
             DUP2 if !closed && fd == b && fd < 3 => fd as i64,
             DUP2 => -9,
-            READ | WRITE | FCNTL if standard.is_some() && self.events.pipe_inode(fd).is_some() => {
+            FCNTL if matches!(b, 0 | 1030) && self.events.pipe_inode(fd).is_some() => {
+                // F_DUPFD and F_DUPFD_CLOEXEC share the open pipe description.
+                if c >= 48 { -22 } else if let Some(target) = (c.max(CONSOLE_ALIAS_BASE)..crate::files::FILE_FD)
+                    .find(|&n| self.console_aliases[(n - CONSOLE_ALIAS_BASE) as usize].is_none()
+                        && self.events.pipe_inode(n).is_none()) {
+                    let result = self.events.redirect_pipe(fd, target);
+                    if result >= 0 && b == 1030 { self.events.fcntl(target, 2, 1); }
+                    result
+                } else { -24 }
+            }
+            CLOSE if (CONSOLE_ALIAS_BASE..crate::files::FILE_FD).contains(&fd) && self.events.pipe_inode(fd).is_some() => self.events.close(fd),
+            READ | WRITE | FCNTL if fd < crate::events::BASE && self.events.pipe_inode(fd).is_some() => {
                 match nr {
                     FCNTL => self.events.fcntl(fd, b, c),
                     WRITE if c == body.len() as u64 => {
@@ -618,7 +629,7 @@ impl Sockets {
                 }
             }
             DUP if !SSH && !crate::link::channel::SQL_RECOVERY_TEST && matches!(fd, 1 | 2) => {
-                if let Some(i) = self.console_aliases.iter().position(Option::is_none) {
+                if let Some(i) = (0..self.console_aliases.len()).find(|&i| self.console_aliases[i].is_none() && !self.events.any_alias(CONSOLE_ALIAS_BASE + i as u64)) {
                     self.console_aliases[i] = Some((fd, false));
                     (CONSOLE_ALIAS_BASE + i as u64) as i64
                 } else { -24 }
