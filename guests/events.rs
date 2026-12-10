@@ -203,8 +203,7 @@ impl Events {
     }
     pub fn unix_bind(&mut self, fd: u64, path: &[u8], mode: u32) -> i64 {
         let Some(i) = self.index(fd) else { return -9; };
-        if !matches!(self.objects[i].as_ref().map(|d| &d.object), Some(Object::UnixSocket { .. })) ||
-            self.names.iter().flatten().any(|n| n.socket == Some(i)) { return -22; }
+        if !matches!(self.entry(fd), Some(Descriptor { object: Object::UnixSocket { .. }, address: None, .. })) { return -22; }
         if self.name_index(path).is_some() { return -98; }
         if path.is_empty() || path.len() > 108 { return -22; }
         let Some(slot) = self.names.iter_mut().find(|n| n.is_none()) else { return -28; };
@@ -230,7 +229,7 @@ impl Events {
     }
     pub fn unix_listen(&mut self, fd: u64) -> i64 {
         let Some(i) = self.index(fd) else { return -9; };
-        if !self.names.iter().flatten().any(|n| n.socket == Some(i)) { return -22; }
+        if self.entry(fd).and_then(|d| d.address).is_none() { return -22; }
         match &mut self.objects[i].as_mut().unwrap().object {
             Object::UnixSocket { listening, .. } => { *listening = true; 0 }
             _ => -22,
@@ -693,4 +692,21 @@ fn pathname_connection_moves_accepted_descriptor_to_server() {
     assert_eq!(events.close(server), 0);
     assert!(events.unix_mode(path).is_some());
     assert_eq!(events.unix_unlink(path), Some(0));
+}
+
+#[test]
+fn replacement_listener_keeps_its_name_when_the_old_listener_closes() {
+    let path = b"/tmp/service.sock";
+    let mut events = Events::new();
+    let old = events.unix_socket(0) as u64;
+    assert_eq!(events.unix_bind(old, path, 0o600), 0);
+    assert_eq!(events.unix_unlink(path), Some(0));
+    assert_eq!(events.unix_bind(old, path, 0o600), -22);
+    let replacement = events.unix_socket(0) as u64;
+    assert_eq!(events.unix_bind(replacement, path, 0o600), 0);
+    assert_eq!(events.unix_listen(replacement), 0);
+    assert_eq!(events.close(old), 0);
+    let client = events.unix_socket(0) as u64;
+    assert_eq!(events.unix_connect(client, path), 0);
+    assert!(events.unix_accept(replacement, 0) >= 0);
 }
