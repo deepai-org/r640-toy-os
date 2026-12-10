@@ -17,7 +17,8 @@ pub const REPORT_RUNTIME: usize = 360;
 pub const REPORT_SCHEDULER: usize = REPORT_RUNTIME + size_of::<u64>();
 pub const REPORT_JIT: usize = REPORT_SCHEDULER + 4 * size_of::<u64>();
 pub const REPORT_VCPUS: usize = REPORT_JIT + 4 * size_of::<u64>();
-pub const REPORT_BYTES: usize = REPORT_VCPUS + 8;
+pub const REPORT_PROCESS: usize = REPORT_VCPUS + 8;
+pub const REPORT_BYTES: usize = REPORT_PROCESS + 256;
 pub const RETIRE_LEAF: u32 = 0x4000_8300;
 pub const WRITER_RETIRE_HANDLE: u32 = 1;
 pub const CONTENTION_READER_SIGNAL: u32 = 2;
@@ -166,17 +167,64 @@ impl Direction {
 // descriptor also resets its offset. The monitor checks the manifest on use.
 pub const PROC_MAPS_INDEX: usize = u32::MAX as usize - 1;
 pub const PACKAGE_FD: u64 = 24;
-pub struct PackageSlots([AtomicU64; 8]);
+const PACKAGE_SLOTS: usize = 8;
+const PACKAGE_DESCRIPTIONS: usize = PACKAGE_SLOTS * THREAD_SLOTS;
+pub struct PackageSlots {
+    handles: [[AtomicU8; PACKAGE_SLOTS]; THREAD_SLOTS],
+    descriptions: [AtomicU64; PACKAGE_DESCRIPTIONS],
+    references: [AtomicU32; PACKAGE_DESCRIPTIONS],
+}
+#[derive(Clone, Copy)]
+pub struct PackageTable<'a> {
+    pool: &'a PackageSlots,
+    handles: &'a [AtomicU8; PACKAGE_SLOTS],
+}
 impl PackageSlots {
-    pub const fn new() -> Self { Self([const { AtomicU64::new(0) }; 8]) }
-    fn slot(&self, fd: u64) -> Option<&AtomicU64> { self.0.get(fd.checked_sub(PACKAGE_FD)? as usize) }
+    pub const fn new() -> Self {
+        Self {
+            handles: [const { [const { AtomicU8::new(0) }; PACKAGE_SLOTS] }; THREAD_SLOTS],
+            descriptions: [const { AtomicU64::new(0) }; PACKAGE_DESCRIPTIONS],
+            references: [const { AtomicU32::new(0) }; PACKAGE_DESCRIPTIONS],
+        }
+    }
+    pub fn table(&self, process: usize) -> Option<PackageTable<'_>> {
+        Some(PackageTable { pool: self, handles: self.handles.get(process)? })
+    }
+    /// Called with the single-threaded parent stopped and the child unpublished.
+    pub fn inherit(&self, parent: usize, child: usize) -> Option<()> {
+        if parent == child { return None; }
+        let parent = self.table(parent)?;
+        let child = self.table(child)?;
+        for (i, (source, target)) in parent.handles.iter().zip(child.handles).enumerate() {
+            child.close(PACKAGE_FD + i as u64);
+            let id = source.load(Acquire);
+            if id != 0 {
+                self.references.get(usize::from(id - 1))?.fetch_add(1, Relaxed);
+                target.store(id, Release);
+            }
+        }
+        Some(())
+    }
+}
+impl PackageTable<'_> {
+    fn handle(&self, fd: u64) -> Option<&AtomicU8> { self.handles.get(fd.checked_sub(PACKAGE_FD)? as usize) }
+    fn slot(&self, fd: u64) -> Option<&AtomicU64> {
+        self.pool.descriptions.get(self.handle(fd)?.load(Acquire).checked_sub(1)? as usize)
+    }
     pub fn open(&self, index: u64) -> Option<u64> {
         let tag = u64::from(u32::try_from(index.checked_add(1)?).ok()?) << 32;
-        self.0.iter().position(|s| s.compare_exchange(0, tag, Release, Relaxed).is_ok())
-            .map(|i| PACKAGE_FD + i as u64)
+        let id = self.pool.references.iter().position(|refs| refs.compare_exchange(0, 1, core::sync::atomic::Ordering::AcqRel, Relaxed).is_ok())?;
+        self.pool.descriptions[id].store(tag, Release);
+        let fd = self.handles.iter().position(|slot| slot.compare_exchange(0, id as u8 + 1, Release, Relaxed).is_ok());
+        if fd.is_none() { self.pool.references[id].store(0, Release); }
+        fd.map(|i| PACKAGE_FD + i as u64)
     }
     pub fn close(&self, fd: u64) -> bool {
-        self.slot(fd).is_some_and(|s| s.swap(0, core::sync::atomic::Ordering::AcqRel) != 0)
+        let Some(slot) = self.handle(fd) else { return false; };
+        let Some(id) = slot.swap(0, core::sync::atomic::Ordering::AcqRel).checked_sub(1) else { return false; };
+        let Some(refs) = self.pool.references.get(id as usize) else { return false; };
+        refs.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+        true
     }
     pub fn lookup(&self, fd: u64) -> Option<(usize, u32)> {
         let word = self.slot(fd)?.load(Acquire);

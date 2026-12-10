@@ -89,10 +89,6 @@ impl Threads {
         let pid = self.next_id;
         let next = pid.checked_add(1).filter(|&n| n <= i32::MAX as u32)?;
         let mailbox = super::memory::socket_endpoint(self.slots[self.active].syscall.endpoint_slot())?;
-        // Open descriptors backed by the monitor require shared file offsets
-        // across fork. Until those can be transferred, fail before cloning.
-        if (super::channel::PACKAGE_FD..super::channel::PACKAGE_FD + 8)
-            .any(|fd| mailbox.peer.packages.lookup(fd).is_some()) { return Some(EAGAIN); }
         let state = vmx::user_state()?;
         source.copy_process_image(dest)?;
         let context = super::memory::shim_context(0);
@@ -107,6 +103,7 @@ impl Threads {
         dest.write(child_tid, &pid.to_le_bytes()).then_some(())?;
         if self.children.start(0, pid as i32).is_none() { return Some(EAGAIN); }
         let endpoint = child.slots[0].syscall.endpoint_slot();
+        super::memory::socket_endpoint(0)?.peer.packages.inherit(self.slots[self.active].syscall.endpoint_slot(), endpoint)?;
         let mut child_regs = regs.clone();
         child_regs.gpr[0] = 0;
         child.slots[0] = Thread { id: pid, wait: None, wait_child: None, regs: child_regs, state,
@@ -123,8 +120,6 @@ impl Threads {
         if stack != 0 && !ram.user_range((stack - 1) as usize, 1, true) { return Some(EFAULT); }
         let endpoint = self.slots[0].syscall.endpoint_slot();
         let mailbox = super::memory::socket_endpoint(endpoint)?;
-        if (super::channel::PACKAGE_FD..super::channel::PACKAGE_FD + 8)
-            .any(|fd| mailbox.peer.packages.lookup(fd).is_some()) { return Some(EAGAIN); }
         let pid = self.next_id.max(65536);
         let next = pid.checked_add(1).filter(|&n| n <= i32::MAX as u32)?;
         let mut parent = SuspendedParent { regs: regs.clone(), state: vmx::user_state()?,
@@ -144,6 +139,7 @@ impl Threads {
             child.rsp = stack;
             child.restore()?;
         }
+        super::memory::socket_endpoint(0)?.peer.packages.inherit(endpoint, super::channel::SUBPROCESS_TABLE)?;
         self.slots[0].syscall.select_file_table(super::channel::SUBPROCESS_TABLE)?;
         mailbox.own.fork_generation.store(pid, core::sync::atomic::Ordering::Release);
         self.next_id = next;

@@ -308,7 +308,7 @@ impl Process {
             4 | 6 => (NEWFSTATAT, -100i64 as u64, a, b, 0),
             _ => (nr, a, b, c, gpr[9]),
         };
-        let packages = &socket_endpoint(self.file_table)?.peer.packages;
+        let packages = &socket_endpoint(0)?.peer.packages.table(self.file_table)?;
         if let Some(answer) = super::package::syscall(ram, packages, nr, [a, b, c, stat_flags, gpr[7], gpr[8]]) {
             gpr[0] = answer.map_or_else(|e| (-i64::from(e)) as u64, |v| v as u64);
             return Some(true);

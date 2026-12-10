@@ -279,6 +279,8 @@ impl Sockets {
         let outbound = (self.listener == Listener::Dialing && fd == LISTENER) || (fd == DIAL_FD && self.streams[DIAL_SLOT].client.is_some());
         let shell = SSH && self.slot == THREAD_SLOTS - 1;
         let process = usize::from(Link::socket_endpoint(self.slot).peer.file_table.load(core::sync::atomic::Ordering::Acquire));
+        let pool = &Link::socket_endpoint(0).own.packages;
+        let packages = pool.table(process)?;
         if crate::link::channel::PREFORK {
             let generation = Link::socket_endpoint(0).peer.fork_generation.load(core::sync::atomic::Ordering::Acquire);
             if generation != self.fork_generation {
@@ -286,6 +288,7 @@ impl Sockets {
                 self.files.inherit_descriptors(0, worker);
                 self.events.inherit(0, worker)?;
                 self.closed_stdio[worker] = self.closed_stdio[0];
+                self.package_cloexec[worker] = self.package_cloexec[0];
                 self.listener_owners = (self.listener_owners & 1) | ((self.listener_owners & 1) << worker);
                 self.fork_generation = generation;
             }
@@ -296,12 +299,15 @@ impl Sockets {
                 self.files.select_process(child)?;
                 self.files.drop_process_files();
                 self.events.close_all(child)?;
-                for fd in crate::link::channel::PACKAGE_FD..crate::link::channel::PACKAGE_FD + 8 {
-                    Link::socket_endpoint(child).own.packages.close(fd);
+                if current == 0 {
+                    for fd in crate::link::channel::PACKAGE_FD..crate::link::channel::PACKAGE_FD + 8 {
+                        pool.table(child)?.close(fd);
+                    }
                 }
                 self.package_cloexec[child] = 0;
                 self.listener_owners &= !(1 << child);
                 if current != 0 {
+                    self.package_cloexec[child] = self.package_cloexec[worker];
                     self.files.inherit_descriptors(worker, child);
                     self.events.inherit(worker, child)?;
                     self.closed_stdio[child] = self.closed_stdio[worker];
@@ -316,7 +322,7 @@ impl Sockets {
                 }
                 for bit in 0..8 {
                     if self.package_cloexec[child] & (1 << bit) != 0 {
-                        Link::socket_endpoint(child).own.packages.close(crate::link::channel::PACKAGE_FD + bit);
+                        pool.table(child)?.close(crate::link::channel::PACKAGE_FD + bit);
                     }
                 }
                 self.package_cloexec[child] = 0;
@@ -706,7 +712,7 @@ impl Sockets {
                 }
                 n
             }
-            FCNTL if Link::socket_endpoint(process).own.packages.lookup(fd).is_some() => {
+            FCNTL if packages.lookup(fd).is_some() => {
                 let bit = 1u8 << (fd - crate::link::channel::PACKAGE_FD);
                 match b {
                     1 => i64::from(self.package_cloexec[process] & bit != 0),
@@ -865,7 +871,7 @@ impl Sockets {
             UTIMENSAT => self.files.update_file_time(fd, body),
             UMASK => self.files.umask(fd as u32),
             LSEEK => {
-                let slots = &Link::socket_endpoint(process).own.packages;
+                let slots = &packages;
                 if let Some((index, pos)) = slots.lookup(fd) {
                     match crate::files::Files::package_seek_position(index, pos, b as i64, c) {
                         Ok(end) if slots.reposition(fd, index, pos, end).is_some() => i64::from(end),
@@ -887,7 +893,7 @@ impl Sockets {
             }
             OPENAT => match process_maps_open(process, fd, body, c)
                 .or_else(|| crate::files::Files::package_open(fd, body, c)) {
-                Some(Ok(index)) => Link::socket_endpoint(process).own.packages.open(index).map_or(-24, |fd| {
+                Some(Ok(index)) => packages.open(index).map_or(-24, |fd| {
                     let bit = 1u8 << (fd - crate::link::channel::PACKAGE_FD);
                     if c & 0x80000 != 0 {
                         self.package_cloexec[process] |= bit;
@@ -901,7 +907,7 @@ impl Sockets {
             },
             NEWFSTATAT => {
                 let out = &mut self.reply[8..8 + STAT_BYTES];
-                let ret = match Link::socket_endpoint(process).own.packages.lookup(fd) {
+                let ret = match packages.lookup(fd) {
                     Some((index, _)) if body.is_empty() && c == 0x1000 => {
                         if index == crate::link::channel::PROC_MAPS_INDEX { crate::files::Files::process_maps_stat(out) }
                         else { crate::files::Files::package_stat(index as u64, out) }
@@ -917,7 +923,7 @@ impl Sockets {
                 ret
             }
             CLOSE if (crate::link::channel::PACKAGE_FD..crate::events::BASE).contains(&fd) =>
-                if Link::socket_endpoint(process).own.packages.close(fd) { 0 } else { -9 },
+                if packages.close(fd) { 0 } else { -9 },
             CLOSE if fd >= crate::files::FILE_FD => self.files.close(fd),
             READ if fd >= crate::files::FILE_FD => {
                 match self

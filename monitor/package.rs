@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use super::memory::{workload::FILES, Ram};
 use super::kernel_requests::{PREAD, READ};
-use super::channel::{PackageSlots, PROC_MAPS_INDEX};
+use super::channel::{PackageTable, PROC_MAPS_INDEX};
 
-pub fn syscall(ram: &Ram, slots: &PackageSlots, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>> {
+pub fn syscall(ram: &Ram, slots: &PackageTable, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>> {
     if FILES.is_empty() || !matches!(nr, READ | PREAD | 9) {
         return None;
     }
@@ -48,11 +48,12 @@ pub fn syscall(ram: &Ram, slots: &PackageSlots, nr: u64, args: [u64; 6]) -> Opti
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::super::channel::PackageSlots;
 
     #[test]
     fn close_and_reuse_reset_the_cursor_and_reject_stale_updates() {
-        let slots = PackageSlots::new();
+        let pool = PackageSlots::new();
+        let slots = pool.table(0).unwrap();
         let fd = slots.open(2).unwrap();
         assert_eq!(slots.advance(fd, 2, 0, 19), Some(()));
         assert_eq!(slots.lookup(fd), Some((2, 19)));
@@ -65,7 +66,8 @@ mod tests {
 
     #[test]
     fn simultaneous_opens_get_distinct_descriptors() {
-        let table = PackageSlots::new();
+        let pool = PackageSlots::new();
+        let table = pool.table(0).unwrap();
         std::thread::scope(|scope| {
             let shared = &table;
             let workers: Vec<_> = (0..8)
@@ -81,4 +83,20 @@ mod tests {
             assert_eq!(table.open(0), None);
         });
     }
+}
+
+#[test]
+fn fork_keeps_a_shared_cursor_until_both_descriptors_close() {
+    let pool = super::channel::PackageSlots::new();
+    let parent = pool.table(0).unwrap();
+    let child = pool.table(1).unwrap();
+    let fd = parent.open(5).unwrap();
+    pool.inherit(0, 1).unwrap();
+    assert_eq!(child.advance(fd, 5, 0, 4), Some(()));
+    assert_eq!(parent.lookup(fd), Some((5, 4)));
+    assert!(parent.close(fd));
+    assert_eq!(parent.open(7), Some(fd));
+    assert_eq!(child.lookup(fd), Some((5, 4)));
+    assert!(child.close(fd));
+    assert_eq!(parent.lookup(fd), Some((7, 0)));
 }
