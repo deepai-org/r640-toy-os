@@ -966,7 +966,12 @@ impl Sockets {
                 self.call_len = 0;
                 return None;
             }
-            OPENAT => match process_maps_open(process, fd, body, c)
+            OPENAT => match process_maps_open(match process {
+                0 => self.service_generation.max(1),
+                crate::link::channel::SUBPROCESS_TABLE => self.subprocess_generation & !crate::link::channel::EXEC_GENERATION,
+                _ if process == THREAD_SLOTS - 1 => self.fork_generation,
+                _ => 0,
+            }, fd, body, c)
                 .or_else(|| crate::files::Files::package_open(fd, body, c)) {
                 Some(Ok(index)) => packages.open(index).map_or(-24, |fd| {
                     let bit = 1u8 << (fd - crate::link::channel::PACKAGE_FD);
@@ -1267,20 +1272,25 @@ fn fixed_descriptor_limit_is_identical_for_read_and_write() {
     assert_eq!(resource_limit(1, 7, 1, &[]), Err(-38));
 }
 
-fn process_maps_open(process: usize, dir: u64, path: &[u8], flags: u64) -> Option<Result<u64, i64>> {
-    use crate::link::channel::{PREFORK, PROC_MAPS_INDEX, THREAD_SLOTS};
-    if !PREFORK || dir as i32 != -100 { return None; }
-    let own = if process == THREAD_SLOTS - 1 { b"/proc/2/maps" } else { b"/proc/1/maps" };
-    if path != own && path != b"/proc/self/maps" { return None; }
+fn process_maps_open(pid: u32, dir: u64, path: &[u8], flags: u64) -> Option<Result<u64, i64>> {
+    use crate::link::channel::{PREFORK, PROC_MAPS_INDEX};
+    if !PREFORK || pid == 0 || dir as i32 != -100 { return None; }
+    if path != b"/proc/self/maps" {
+        let name = path.strip_prefix(b"/proc/")?.strip_suffix(b"/maps")?;
+        if !matches!(name.first(), Some(b'1'..=b'9')) || core::str::from_utf8(name).ok()?.parse::<u32>().ok()? != pid {
+            return None;
+        }
+    }
     Some(if flags & !(0x80000 | 0x8000) == 0 { Ok(PROC_MAPS_INDEX as u64) } else { Err(-13) })
 }
 
 #[test]
 fn prefork_maps_descriptors_are_read_only_and_scoped_to_the_caller() {
-    use crate::link::channel::{PREFORK, PROC_MAPS_INDEX, THREAD_SLOTS};
+    use crate::link::channel::{PREFORK, PROC_MAPS_INDEX};
     let cwd = -100i64 as u64;
-    for (process, own, peer) in [(0, b"/proc/1/maps", b"/proc/2/maps"),
-        (THREAD_SLOTS - 1, b"/proc/2/maps", b"/proc/1/maps")] {
+    for (process, own, peer) in [(1, b"/proc/1/maps".as_slice(), b"/proc/2/maps".as_slice()),
+        (2, b"/proc/2/maps", b"/proc/1/maps"), (4, b"/proc/4/maps", b"/proc/1/maps"),
+        (5, b"/proc/5/maps", b"/proc/2/maps"), (65536, b"/proc/65536/maps", b"/proc/5/maps")] {
         let expected = PREFORK.then_some(Ok(PROC_MAPS_INDEX as u64));
         assert_eq!(process_maps_open(process, cwd, own, 0), expected);
         assert_eq!(process_maps_open(process, cwd, b"/proc/self/maps", 0x80000), expected);
