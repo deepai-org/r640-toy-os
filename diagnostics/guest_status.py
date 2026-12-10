@@ -7,6 +7,7 @@ import struct
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("address")
 parser.add_argument("--threads", action="store_true", help="show last syscall in each thread slot")
+parser.add_argument("--processes", action="store_true", help="show recent worker and subprocess creation, redirection and exit calls")
 parser.add_argument("--files", action="store_true", help="show the last open and stat calls")
 parser.add_argument("--mappings", action="store_true", help="show the latest memory and thread setup calls")
 parser.add_argument("--sockets", action="store_true", help="show completed kernel socket calls, last fd and result")
@@ -57,6 +58,12 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         records = struct.iter_unpack("<QQQq", client.recv(129))
         for name, (a, b, c, result) in zip(("mmap", "mprotect", "clone", "arch_prctl"), records):
             print(f"{name}({a:#x}, {b:#x}, {c:#x}) = {result:#x}")
+    if args.processes:
+        client.send(b"process-calls".ljust(256, b"\0"))
+        for label, result in sorted(struct.iter_unpack("<Qq", client.recv(257))):
+            if label:
+                role = "child" if label & 0x10000 else "worker"
+                print(f"{label >> 32} {role} syscall {label & 0xffff}, dispatcher register {result}")
     if args.sockets:
         client.send(b"socket-counts".ljust(192, b"\0"))
         records = struct.iter_unpack("<IIq", client.recv(193))

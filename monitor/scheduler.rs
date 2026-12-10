@@ -832,6 +832,15 @@ fn step(
                 }
                 Some(alive)
             })?;
+            if DIAGNOSTIC && matches!(role, Role::ForkChild | Role::ExecChild)
+                && matches!(nr, 33 | 56 | 58 | 59 | 60 | 61 | 80 | 231 | 293 | 435) {
+                static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+                let sequence = SEQUENCE.fetch_add(1, Relaxed);
+                let start = channel::TEST_REPORT + channel::REPORT_PROCESS + (sequence as usize % 16) * 16;
+                let label = ((sequence + 1) << 32) | (u64::from(role == Role::ExecChild) << 16) | nr;
+                RAM[1].write(start, &label.to_le_bytes());
+                RAM[1].write(start + 8, &cpu.regs.gpr[0].to_le_bytes());
+            }
             if matches!(nr, 9 | 10 | 11 | 12 | 28) {
                 check_tables(id.min(LINUX_ID));
             }
