@@ -14,6 +14,7 @@ pub struct InitialStack {
     strings: [u8; 7680],
 }
 const _: () = assert!(core::mem::size_of::<InitialStack>() == 8192);
+const _: () = assert!(core::mem::offset_of!(InitialStack, strings) == super::boot::STRING_OFFSET);
 
 impl InitialStack {
     pub fn initialize(&mut self, boot: &super::boot::Boot) -> Option<()> {
@@ -35,6 +36,15 @@ pub fn prepare(
     // The shim chooses argv and envp for the supplied executable variant.
     use super::boot::{MAIN, SHELL, SQL_RECOVERY, SQL_WRITER};
     let role = boot.variant;
+    if role == super::boot::EXEC {
+        let mut layout = [0; super::stack::BOOT_WORDS];
+        layout[..4].copy_from_slice(&boot.aux_image()?);
+        layout[4] = random;
+        layout[5] = boot.exec_counts[1];
+        layout[6] = boot.exec_counts[0];
+        for (slot, pointer) in layout[7..].iter_mut().zip(boot.exec_pointers) { *slot = pointer; }
+        return super::stack::initialize(header, &layout);
+    }
     let args: &[&[u8]] = if role == MAIN && !workload::ARGS.is_empty() {
         workload::ARGS
     } else {

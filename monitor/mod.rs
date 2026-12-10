@@ -15,6 +15,7 @@ mod jit;
 mod linux_syscalls;
 mod lock;
 mod memory;
+mod exec_arguments;
 mod page;
 mod package;
 mod nic_mmio;

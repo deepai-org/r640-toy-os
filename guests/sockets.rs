@@ -292,7 +292,7 @@ impl Sockets {
             let worker = THREAD_SLOTS - 1;
             let child = crate::link::channel::SUBPROCESS_TABLE;
             let current = Link::socket_endpoint(worker).peer.fork_generation.load(core::sync::atomic::Ordering::Acquire);
-            if current != self.subprocess_generation {
+            if (current ^ self.subprocess_generation) & !crate::link::channel::EXEC_GENERATION != 0 {
                 self.files.select_process(child)?;
                 self.files.drop_process_files();
                 self.events.close_all(child)?;
@@ -307,8 +307,21 @@ impl Sockets {
                     self.closed_stdio[child] = self.closed_stdio[worker];
                     if self.listener_owners & (1 << worker) != 0 { self.listener_owners |= 1 << child; }
                 }
-                self.subprocess_generation = current;
             }
+            if current != self.subprocess_generation && current & crate::link::channel::EXEC_GENERATION != 0 {
+                self.events.close_on_exec(child)?;
+                self.files.select_process(child)?;
+                for fd in crate::files::FILE_FD..crate::link::channel::PACKAGE_FD {
+                    if self.files.cloexec(fd).is_some_and(|flag| *flag) { self.files.close(fd); }
+                }
+                for bit in 0..8 {
+                    if self.package_cloexec[child] & (1 << bit) != 0 {
+                        Link::socket_endpoint(child).own.packages.close(crate::link::channel::PACKAGE_FD + bit);
+                    }
+                }
+                self.package_cloexec[child] = 0;
+            }
+            self.subprocess_generation = current;
         }
         self.files.select_process(process)?;
         self.events.select_process(process)?;

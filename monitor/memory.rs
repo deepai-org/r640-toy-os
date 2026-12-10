@@ -170,7 +170,7 @@ impl LinuxPages {
     }
 }
 
-pub const MEMORY_BANKS: usize = 1 + super::channel::SQL_RECOVERY_TEST as usize
+pub const MEMORY_BANKS: usize = 1 + (super::channel::SQL_RECOVERY_TEST || super::channel::EXEC_CHILD) as usize
     + (super::channel::SQL_RECOVERY_TEST || super::channel::PREFORK || matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti")) as usize;
 static BANK_CLAIMED: [AtomicBool; MEMORY_BANKS] = [const { AtomicBool::new(false) }; MEMORY_BANKS];
 static BANKS: [LinuxPages; MEMORY_BANKS] = [const { LinuxPages::new() }; MEMORY_BANKS];

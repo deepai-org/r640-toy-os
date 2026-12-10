@@ -5,6 +5,9 @@ pub const MAIN: u64 = 0;
 pub const SHELL: u64 = 1;
 pub const SQL_WRITER: u64 = 2;
 pub const SQL_RECOVERY: u64 = 3;
+pub const EXEC: u64 = 4;
+pub const EXEC_POINTERS: usize = 21;
+pub const STRING_OFFSET: usize = 512;
 
 /// Read-only inputs consumed by the shim before it starts userspace.
 #[repr(C)]
@@ -19,6 +22,9 @@ pub struct Boot {
     pub variant: u64,
     pub entropy: [u64; 2],
     pub paging: [usize; 4],
+    pub exec_pid: u64, // low word pid, high word parent pid
+    pub exec_counts: [u64; 2], // argc, envc
+    pub exec_pointers: [u64; EXEC_POINTERS],
 }
 
 pub const INITIAL_SP: usize = 0x20_0000 - 8192;

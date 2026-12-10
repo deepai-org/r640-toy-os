@@ -5,9 +5,11 @@ use super::capability::{BankReservation, Right, Space};
 use channel::{Role, PREFORK, SQL_RECOVERY_TEST};
 use core::sync::atomic::Ordering::Relaxed;
 use memory::{Ept, Ram, Table};
+use super::exec_arguments;
+static EXEC_STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti");
 const ROLES: [Role; 5] = [
-    if SQL_RECOVERY_TEST { Role::SqlRecovery } else { Role::App },
+    if channel::EXEC_CHILD { Role::ExecChild } else if SQL_RECOVERY_TEST { Role::SqlRecovery } else { Role::App },
     Role::Kernel,
     Role::Nic,
     if PREFORK { Role::ForkChild } else if SSH { Role::Shell } else if SQL_RECOVERY_TEST { Role::SqlWriter } else { Role::Web },
@@ -224,6 +226,10 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
             }
             cpu.set_quantum(QUANTA[id.min(LINUX_ID)].load(core::sync::atomic::Ordering::Acquire));
             let result = step(cpu, id, device, previous, core, &mut ept_seen[id.min(LINUX_ID)]);
+            if ROLES[id.min(LINUX_ID)] == Role::ExecChild && (!cpu.alive || result.is_none()) {
+                // A fault must release the suspended caller as well as a clean exit.
+                let _ = EXIT_CODES[0].compare_exchange(u32::MAX, 128, core::sync::atomic::Ordering::Release, Relaxed);
+            }
             if migrates {
                 cpu.detach()?;
             }
@@ -452,7 +458,10 @@ impl Manager {
 }
 fn initialize_image(i: usize, argument: u32) -> Option<(usize, u64)> {
     let role = ROLES[i];
-    let initialize = |ept: &mut Ept| Some((ept.init(&RAM[i], role, IMAGES[i])?, ept.pointer()));
+    let image = if role == Role::ExecChild {
+        memory::workload::FILES.iter().find(|(name, _)| *name == channel::EXEC_CHILD_PATH)?.1
+    } else { IMAGES[i] };
+    let initialize = |ept: &mut Ept| Some((ept.init(&RAM[i], role, image)?, ept.pointer()));
     let (size, pointer) = EPTS[i].wait(initialize)?;
     check_tables(i);
     if role.linux_abi() {
@@ -572,8 +581,10 @@ fn step(
     let role = ROLES[id.min(LINUX_ID)];
     let ram = &RAM[id.min(LINUX_ID)];
     let shell = role.linux_abi() && id < LINUX_ID;
-    let threads = if role == Role::ForkChild { &FORK_THREADS } else if role == Role::SqlRecovery { &RECOVERY_THREADS } else if shell { &SHELL_THREADS } else { &THREADS };
+    let threads = if role == Role::ForkChild { &FORK_THREADS } else if matches!(role, Role::SqlRecovery | Role::ExecChild) { &RECOVERY_THREADS } else if shell { &SHELL_THREADS } else { &THREADS };
     let slot = id.saturating_sub(LINUX_ID);
+    let started = channel::EXEC_CHILD && EXEC_STARTED.load(core::sync::atomic::Ordering::Acquire);
+    if role == Role::ExecChild && !started { return Some(()); }
     let changed_vm = *previous != Some(role);
     // Spin at most once per submitted syscall. This queue claim owns the
     // vCPU, but holds neither the thread-group lock nor a translation permit.
@@ -593,6 +604,11 @@ fn step(
     // Recheck under the same gate that serializes suspension with guest entry.
     if !ADMISSION[id].runnable() { return Some(()); }
     cpu.select()?;
+    if role == Role::ForkChild && started && threads.wait(|g| g.executing_child()) {
+        let status = EXIT_CODES[0].load(core::sync::atomic::Ordering::Acquire);
+        if status == u32::MAX { return Some(()); }
+        threads.wait(|g| g.finish_exec(ram, &mut cpu.regs, status as u8))?;
+    }
     if role.linux_abi() {
         if !threads.wait(|g| {
             let ready = g.prepare(slot, &mut cpu.generation, ram, &mut cpu.regs)?;
@@ -754,6 +770,21 @@ fn step(
                     return Some(false);
                 }
                 if PREFORK && role == Role::ForkChild {
+                    if nr == 59 && channel::EXEC_CHILD && group.vfork_active() {
+                        let result = if started { Err(11) } else {
+                            let mut ids = [0; 8];
+                            ram.read(memory::process_ids_slot(0), &mut ids).then_some(())?;
+                            exec_arguments::prepare(ram, &RAM[0], channel::EXEC_CHILD_PATH.as_bytes(), arg as usize,
+                                [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize], u64::from_ne_bytes(ids))
+                        };
+                        if let Err(errno) = result { cpu.regs.gpr[0] = (-i64::from(errno)) as u64; }
+                        else {
+                            group.begin_exec()?;
+                            EXEC_STARTED.store(true, core::sync::atomic::Ordering::Release);
+                            BELLS.tick();
+                        }
+                        return Some(true);
+                    }
                     if nr == 58 || (nr == 56 && arg == 0x4111) {
                         let stack = if nr == 58 { 0 } else { cpu.regs.gpr[4] };
                         cpu.regs.gpr[0] = group.vfork(ram, &mut cpu.regs, stack)?;
@@ -871,7 +902,7 @@ fn step(
     // ld.so samples RDTSC during startup. Keep the same millisecond precision
     // that this process sees through clock_gettime and withhold host TSC bits.
     const RDTSC_EXIT: u64 = 16;
-    if ring3 && matches!(role, Role::Linux | Role::ForkChild) && reason == RDTSC_EXIT && !memory::workload::FILES.is_empty() {
+    if ring3 && matches!(role, Role::Linux | Role::ForkChild | Role::ExecChild) && reason == RDTSC_EXIT && !memory::workload::FILES.is_empty() {
         let (seconds, nanos) = crate::ticks::clock(1)?;
         let ticks = seconds.wrapping_mul(1_000_000_000).wrapping_add(nanos);
         cpu.regs.gpr[0] = ticks & u64::from(u32::MAX);
@@ -981,7 +1012,7 @@ fn step(
         return vmx::advance();
     }
     if reason != TIMER_EXIT || !ring3 {
-        if option_env!("LINUX_DIAGNOSTIC") == Some("1") && matches!(role, Role::Linux | Role::ForkChild) {
+        if option_env!("LINUX_DIAGNOSTIC") == Some("1") && matches!(role, Role::Linux | Role::ForkChild | Role::ExecChild) {
             let rsp = vmx::read(vmcs_fields::GUEST_RSP)?;
             for (i, value) in [
                 vmx::read(vmcs_fields::EXIT_QUALIFICATION)?,

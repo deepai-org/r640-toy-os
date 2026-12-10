@@ -46,12 +46,17 @@ pub enum Role {
     Linux,
     Shell,
     ForkChild,
+    ExecChild,
     SqlWriter,
     SqlRecovery,
 }
 // The worker's vfork child uses a separate process table on the worker's mailbox.
 pub const SUBPROCESS_TABLE: usize = 2;
 pub const PREFORK: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"python-prefork"));
+pub const EXEC_GENERATION: u32 = 1 << 31;
+pub const EXEC_CHILD_PATH: &str = match option_env!("LINUX_EXEC_CHILD") { Some(s) => s, None => "" };
+pub const EXEC_CHILD: bool = !EXEC_CHILD_PATH.is_empty();
+const _: () = assert!(!EXEC_CHILD || PREFORK);
 pub const SQL_CONTENTION: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"sqlite-contention"));
 pub const SQL_RECOVERY_TEST: bool = (SQL_CONTENTION || matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"sqlite-file")))
     && matches!(option_env!("LINUX_EXECUTABLE"), Some(name) if matches!(name.as_bytes(), b"sqlite3"))
@@ -61,12 +66,12 @@ impl Role {
         match self {
             Self::Linux => Some(0),
             Self::Shell | Self::SqlWriter | Self::ForkChild => Some(THREAD_SLOTS - 1),
-            Self::SqlRecovery => Some(2),
+            Self::SqlRecovery | Self::ExecChild => Some(2),
             _ => None,
         }
     }
     pub fn linux_abi(self) -> bool {
-        matches!(self, Self::Linux | Self::Shell | Self::ForkChild | Self::SqlWriter | Self::SqlRecovery)
+        matches!(self, Self::Linux | Self::Shell | Self::ForkChild | Self::ExecChild | Self::SqlWriter | Self::SqlRecovery)
     }
 }
 // Secondary threads in the primary Linux VM use their local slot as their

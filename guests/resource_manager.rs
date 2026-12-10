@@ -60,9 +60,10 @@ fn reserve_bank(vm: u32) -> u32 {
 
 pub fn run() -> ! {
     let sql_test = crate::link::channel::SQL_RECOVERY_TEST;
+    let exec = crate::link::channel::EXEC_CHILD;
     let fork_child = crate::link::channel::PREFORK;
     let shell = option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti");
-    assert!(!sql_test || scheduling_policy::VCPUS[0] > 0);
+    assert!(!(sql_test || exec) || scheduling_policy::VCPUS[0] > 0);
     assert!(!(sql_test || shell || fork_child) || scheduling_policy::VCPUS[3] > 0);
     let mut counts = [0; scheduling_policy::QUANTA.len()];
     for (slot, &quantum) in scheduling_policy::QUANTA.iter().enumerate() {
@@ -94,13 +95,13 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(abi::GRANT + namespace(1), right).eax, 0);
     }
     for vm in [0, 3] {
-        if counts[vm as usize] == 0 || sql_test || vm == 3 && (shell || fork_child) { continue; }
+        if counts[vm as usize] == 0 || sql_test || vm == 0 && exec || vm == 3 && (shell || fork_child) { continue; }
         // Install wait in the receiver and the matching signal in the kernel service.
         assert_eq!(__cpuid_count(abi::GRANT + namespace(vm), abi::WAIT_SLOT << 8).eax, 0);
         let signal = control_grant(vm, false, vm);
         assert_eq!(__cpuid_count(abi::GRANT + namespace(1), signal).eax, 0);
     }
-    if cfg!(linux_diagnostic) && !sql_test && counts[0] != 0 {
+    if cfg!(linux_diagnostic) && !sql_test && !exec && counts[0] != 0 {
         let operand = abi::PAGE_BASE << 8 | 1;
         assert_eq!(__cpuid_count(abi::GRANT + namespace(0), operand).eax, 0);
     }
@@ -114,18 +115,18 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(abi::CANCEL_MEMORY + ns, bank).eax, 0);
         assert_eq!(__cpuid_count(abi::CREATE_VM + ns, 4).eax, u32::MAX);
     }
-    if sql_test { reserve_bank(0); }
+    if sql_test || exec { reserve_bank(0); }
     if shell || sql_test || fork_child { reserve_bank(3); }
     let _main_bank = reserve_bank(4);
     // Establish auxiliary VMs and their reply channels before any service runs.
     if counts[0] != 0 {
-        create_suspended(0, if sql_test { boot::SQL_RECOVERY } else { boot::MAIN }, sql_test && !reader_held);
+        create_suspended(0, if exec { boot::EXEC } else if sql_test { boot::SQL_RECOVERY } else { boot::MAIN }, sql_test && !reader_held);
     }
     if counts[3] != 0 {
         let variant = if sql_test { boot::SQL_WRITER } else if shell { boot::SHELL } else { boot::MAIN };
         create_suspended(3, variant, false);
     }
-    if sql_test { grant_reply(2, 0, 0); }
+    if sql_test || exec { grant_reply(2, 0, 0); }
     if sql_test || shell || fork_child { grant_reply(crate::link::channel::THREAD_SLOTS as u32 - 1, 3, 0); }
     if counts[2] != 0 {
         let device = __cpuid_count(abi::FIND_DEVICE + namespace(2), 0).eax;

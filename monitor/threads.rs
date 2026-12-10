@@ -48,6 +48,7 @@ struct SuspendedParent {
 
 pub struct Threads {
     parent: Option<SuspendedParent>,
+    exec_pending: bool,
     slots: [Thread; MAX_THREADS],
     active: usize,
     next_id: u32,
@@ -67,6 +68,7 @@ impl Threads {
         while i < slot_limit { admitted[i] = true; i += 1; }
         Self {
             parent: None,
+            exec_pending: false,
             slots,
             active: 0,
             next_id: 2,
@@ -151,6 +153,20 @@ impl Threads {
         Some(0)
     }
 
+    pub fn vfork_active(&self) -> bool { self.parent.is_some() }
+    pub fn executing_child(&self) -> bool { self.exec_pending }
+    pub fn begin_exec(&mut self) -> Option<()> {
+        let pid = self.parent.as_ref()?.pid;
+        let mailbox = super::memory::socket_endpoint(self.slots[0].syscall.endpoint_slot())?;
+        mailbox.own.fork_generation.store(pid | super::channel::EXEC_GENERATION,
+            core::sync::atomic::Ordering::Release);
+        self.exec_pending = true;
+        Some(())
+    }
+    pub fn finish_exec(&mut self, ram: &Ram, regs: &mut Registers, status: u8) -> Option<()> {
+        self.exec_pending = false;
+        self.exit_vfork(ram, regs, status)?.then_some(())
+    }
     pub fn exit_vfork(&mut self, ram: &Ram, regs: &mut Registers, status: u8) -> Option<bool> {
         let Some(parent) = self.parent.take() else { return Some(false); };
         let endpoint = self.slots[0].syscall.endpoint_slot();

@@ -17,6 +17,7 @@ mod channel;
 mod lock;
 #[allow(dead_code)]
 mod memory;
+mod exec_arguments;
 mod page;
 mod package;
 #[path = "../src/mmio.rs"]

@@ -77,6 +77,15 @@ impl Events {
         self.owner = saved;
         Some(())
     }
+    pub fn close_on_exec(&mut self, process: usize) -> Option<()> {
+        let saved = self.owner;
+        self.select_process(process)?;
+        for fd in (0..3).chain(BASE..BASE + N as u64) {
+            if self.fcntl(fd, 1, 0) == 1 { self.close(fd); }
+        }
+        self.owner = saved;
+        Some(())
+    }
     fn entry(&self, fd: u64) -> Option<&Descriptor> {
         self.objects[self.index(fd)?].as_ref()
     }
