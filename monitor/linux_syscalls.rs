@@ -304,7 +304,8 @@ impl Process {
         let (nr, a, b, c, stat_flags) = match nr {
             22 => (PIPE2, a, 0, 0, 0),
             2 => (OPENAT, -100i64 as u64, a, b, c),
-            READLINK | MKDIR | UNLINK | CHDIR => (nr, 0, a, 0, 0),
+            MKDIR => (nr, 0, a, 0, b),
+            READLINK | UNLINK | CHDIR => (nr, 0, a, 0, 0),
             4 | 6 => (NEWFSTATAT, -100i64 as u64, a, b, 0),
             _ => (nr, a, b, c, gpr[9]),
         };
@@ -544,7 +545,7 @@ impl Process {
                         ram.read(addr, &mut packet[HEADER + i..HEADER + i + 1]);
                         if packet[HEADER + i] == 0 {
                             size = HEADER + i;
-                            args[2] = if nr == OPENAT { stat_flags & 0o777 } else { 0 };
+                            args[2] = if matches!(nr, OPENAT | MKDIR) { stat_flags & 0o777 } else { 0 };
                             if nr == NEWFSTATAT {
                                 args[3] = stat_flags;
                                 expected = Reply::Fixed {

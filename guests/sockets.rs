@@ -837,7 +837,7 @@ impl Sockets {
             FTRUNCATE => self.files.truncate(fd, b),
             UNLINK => self.files.unlink(body),
             CHDIR => self.files.change_directory(body),
-            MKDIR => crate::files::Files::mkdir(body),
+            MKDIR => self.files.mkdir(body, b as u32),
             PREAD => match self
                 .files
                 .pread(fd, b, &mut self.reply[8..8 + (c as usize).min(LIMIT)])

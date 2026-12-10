@@ -177,7 +177,20 @@ struct Open {
     cloexec: bool,
     writable: bool,
 }
+#[derive(Clone, Copy)]
+struct TemporaryDirectory {
+    name: [u8; 108],
+    length: usize,
+    mode: u32,
+}
+impl TemporaryDirectory {
+    fn matches(&self, name: &[u8]) -> bool {
+        self.length != 0 && self.name[..self.length] == *name
+    }
+}
+
 pub struct Files {
+    temporary_directories: [TemporaryDirectory; 4],
     handles: [[Option<Open>; 4]; 4],
     process: usize,
     temporary: [temporary_file::TemporaryFile; TEMP_FILES],
@@ -194,6 +207,7 @@ pub struct Files {
 impl Files {
     pub fn new() -> Self {
         Self {
+            temporary_directories: [TemporaryDirectory { name: [0; 108], length: 0, mode: 0 }; 4],
             handles: [[None; 4]; 4],
             process: 0,
             temporary: [const { temporary_file::TemporaryFile::empty() }; TEMP_FILES],
@@ -298,6 +312,7 @@ impl Files {
         const O_EXCL: u64 = 0x80;
         // Ordinary lookups of absent temporary files use the normal open path (ENOENT).
         if flags & O_CREAT == 0 && self.temporary_index(name).is_none() { return None; }
+        if self.temporary_directories.iter().any(|d| d.matches(name)) { return Some(-17); }
         if flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL { return Some(-95); }
         if flags & !(0xc0 | 0x80000 | 0x20000 | 0x8000 | 2) != 0 { return Some(-22); }
         if self.temporary_index(name).is_some() { return Some(-17); }
@@ -483,12 +498,20 @@ impl Files {
         self.pid_len = self.pid_len.max(end);
         Ok(data.len())
     }
-    pub fn mkdir(path: &[u8]) -> i64 {
-        if Node::lookup(path).is_some() {
-            -17
-        } else {
-            -30
+    pub fn mkdir(&mut self, path: &[u8], mode: u32) -> i64 {
+        if Node::lookup(path).is_some() || Self::packaged_child(path).is_some() { return -17; }
+        let Some(name) = path.strip_prefix(b"/tmp/") else { return -30; };
+        if name.is_empty() || matches!(name, b"." | b"..") { return -17; }
+        if name.contains(&b'/') { return -2; }
+        if self.temporary_index(name).is_some() || self.temporary_directories.iter().any(|d| d.matches(name)) {
+            return -17;
         }
+        let Some(d) = self.temporary_directories.iter_mut().find(|d| d.length == 0) else { return -28; };
+        let Some(dst) = d.name.get_mut(..name.len()) else { return -36; };
+        dst.copy_from_slice(name);
+        d.length = name.len();
+        d.mode = mode & !self.masks[self.process] & 0o777;
+        0
     }
     pub fn readlink(path: &[u8]) -> i64 {
         // This filesystem has no symlinks. The loader supplies /python as argv[0].
@@ -753,6 +776,10 @@ impl Files {
         let mut scratch = [0; 256];
         if let Some(path) = (dir as u32 == AT_FDCWD && matches!(flags, 0 | 0x100))
             .then(|| Self::package_path(path, &mut scratch)).flatten() {
+            if let Some((index, d)) = path.strip_prefix(b"/tmp/").and_then(|name|
+                self.temporary_directories.iter().enumerate().find(|(_, d)| d.matches(name))) {
+                return Self::write_stat(out, 0, 0x400 + index as u64, 0o040000 | d.mode, 0);
+            }
             if let Some(index) = package::PACKAGE_META.iter().position(|(name, _)| name.as_bytes() == path) {
                 return Self::package_stat(index as u64, out);
             }
@@ -967,4 +994,16 @@ fn child_inherits_directory_and_can_change_it_independently() {
     assert_eq!(files.directory(), b"/");
     files.select_process(0).unwrap();
     assert_eq!(files.directory(), b"/www");
+}
+
+#[test]
+fn temporary_directory_mode_survives_duplicate_mkdir() {
+    let mut files = Files::new();
+    let path = b"/tmp/runtime";
+    files.umask(0o027);
+    assert_eq!(files.mkdir(path, 0o777), 0);
+    assert_eq!(files.mkdir(path, 0o700), -17);
+    let mut stat = [0; 144];
+    assert_eq!(files.stat(AT_FDCWD.into(), path, 0, &mut stat), 0);
+    assert_eq!(u32::from_ne_bytes(stat[24..28].try_into().unwrap()), 0o40750);
 }
