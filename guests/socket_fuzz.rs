@@ -124,6 +124,32 @@ fn unix_listener_round_trip(service: &mut sockets::Sockets) {
     assert_eq!(request(service, 0, [CLOSE, fresh, 0, 0], &[]).0, 0);
 }
 
+// A subprocess can close the final writer by exiting without sending a socket request.
+fn subprocess_exit_wakes_pipe_poll(service: &mut sockets::Sockets) {
+    use abi::*;
+    let slot = THREAD_SLOTS - 1;
+    let worker = &link::SOCKET_CALL[slot];
+    worker.file_table.store(slot as u8, Relaxed);
+    let (ret, fds) = request(service, slot, [PIPE2, 0, 0, 0], &[]);
+    assert_eq!(ret, 0);
+    let reader = u32::from_le_bytes(fds[..4].try_into().unwrap()) as u64;
+    let writer = u32::from_le_bytes(fds[4..].try_into().unwrap()) as u64;
+    worker.fork_generation.store(65536, std::sync::atomic::Ordering::Release);
+    assert_eq!(request(service, slot, [CLOSE, writer, 0, 0], &[]).0, 0);
+    let waiter = Endpoint { outbound: Direction::SocketCall, own: worker, peer: &link::SOCKET_RETURN[slot] };
+    assert!(waiter.send(&[POLL, reader | (1 << 32), u64::MAX, u64::MAX].map(u64::to_le_bytes).concat()));
+    let mut frame = [0; link::channel::FRAME_CAPACITY];
+    let mut reply = [0; 10];
+    for _ in 0..8 { service.poll(&mut frame); }
+    assert_eq!(waiter.receive(&mut reply), Received::Empty);
+    worker.fork_generation.store(0, std::sync::atomic::Ordering::Release);
+    for _ in 0..8 { service.poll(&mut frame); }
+    assert_eq!(waiter.receive(&mut reply), Received::Message(10));
+    assert_ne!(u16::from_le_bytes(reply[8..].try_into().unwrap()) & 16, 0);
+    assert_eq!(request(service, slot, [CLOSE, reader, 0, 0], &[]).0, 0);
+    worker.file_table.store(0, Relaxed);
+}
+
 fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
     let address = [2, 0, 0x1f, 0x90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let fd = request(service, 0, [abi::SOCKET, 2, 0x801, 6], &[]).0 as u64;
@@ -222,7 +248,10 @@ fn socket_packets_and_ethernet_frames() {
     let mac = [2, 1, 2, 3, 4, 5];
     for page in &link::SOCKET_CALL { page.file_table.store(0, Relaxed); }
     link::SOCKET_CALL[2].file_table.store(2, Relaxed);
-    if link::channel::PREFORK { unix_listener_round_trip(&mut service); }
+    if link::channel::PREFORK {
+        unix_listener_round_trip(&mut service);
+        subprocess_exit_wakes_pipe_poll(&mut service);
+    }
     if env!("LINUX_EXECUTABLE") == "dropbearmulti" {
         link::SOCKET_CALL[THREAD_SLOTS - 1].file_table.store((THREAD_SLOTS - 1) as u8, Relaxed);
     }
