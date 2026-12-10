@@ -282,12 +282,14 @@ impl Sockets {
             if generation != self.fork_generation {
                 let worker = THREAD_SLOTS - 1;
                 self.files.inherit_descriptors(0, worker);
+                self.events.inherit(0, worker)?;
                 self.closed_stdio[worker] = self.closed_stdio[0];
                 self.listener_owners = (self.listener_owners & 1) | ((self.listener_owners & 1) << worker);
                 self.fork_generation = generation;
             }
         }
         self.files.select_process(process)?;
+        self.events.select_process(process)?;
         let directory = self.files.directory();
         let mut absolute = [0; LIMIT];
         let relative = !body.is_empty() && !body.starts_with(b"/") && (matches!(nr, READLINK | MKDIR | UNLINK)
@@ -1065,10 +1067,12 @@ impl Sockets {
             row[24..24 + n].copy_from_slice(&body[..n]);
         }
         if nr == CLOSE && result == 0 {
-            self.events.forget(fd);
+            if fd < crate::events::BASE { self.events.forget(fd); }
             // A later open may reuse the same number before this waiter runs.
-            for header in self.waiting.iter_mut().flatten() {
-                if word(header, 1) == Some(fd) {
+            for (slot, header) in self.waiting.iter_mut().enumerate() {
+                let Some(header) = header else { continue };
+                let caller = Link::socket_endpoint(slot).peer.file_table.load(core::sync::atomic::Ordering::Acquire);
+                if usize::from(caller) == process && word(header, 1) == Some(fd) {
                     header[8..16].copy_from_slice(&u64::from(i32::MAX as u32).to_le_bytes());
                 }
             }

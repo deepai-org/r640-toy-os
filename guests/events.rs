@@ -27,21 +27,47 @@ struct Descriptor {
     object: Object,
     flags: u64,
     pipe_inode: Option<u64>,
+    owners: u8,
+    cloexec: u8,
 }
-pub struct Events([Option<Descriptor>; N], u64);
+pub struct Events {
+    objects: [Option<Descriptor>; N],
+    next_inode: u64,
+    owner: u8,
+}
 impl Events {
     pub const fn new() -> Self {
-        Self([None; N], 1)
+        Self { objects: [None; N], next_inode: 1, owner: 1 }
+    }
+    pub fn select_process(&mut self, process: usize) -> Option<()> {
+        self.owner = 1u8.checked_shl(process.try_into().ok()?)?;
+        Some(())
+    }
+    pub fn inherit(&mut self, parent: usize, child: usize) -> Option<()> {
+        let saved = self.owner;
+        let parent = 1u8.checked_shl(parent.try_into().ok()?)?;
+        self.select_process(child)?;
+        for i in 0..N {
+            let fd = BASE + i as u64;
+            self.close(fd); // a reaped child may have left descriptors open
+            if let Some(d) = self.objects[i].as_mut().filter(|d| d.owners & parent != 0) {
+                d.owners |= self.owner;
+                if d.cloexec & parent != 0 { d.cloexec |= self.owner; }
+            }
+        }
+        self.owner = saved;
+        Some(())
     }
     fn entry(&self, fd: u64) -> Option<&Descriptor> {
-        self.0.get(fd.checked_sub(BASE)? as usize)?.as_ref()
+        self.objects.get(fd.checked_sub(BASE)? as usize)?.as_ref().filter(|d| d.owners & self.owner != 0)
     }
     fn entry_mut(&mut self, fd: u64) -> Option<&mut Descriptor> {
-        self.0.get_mut(fd.checked_sub(BASE)? as usize)?.as_mut()
+        self.objects.get_mut(fd.checked_sub(BASE)? as usize)?.as_mut().filter(|d| d.owners & self.owner != 0)
     }
     fn add(&mut self, object: Object, flags: u64) -> Result<u64, i64> {
-        let i = self.0.iter().position(Option::is_none).ok_or(-24i64)?;
-        self.0[i] = Some(Descriptor { object, flags, pipe_inode: None });
+        let i = self.objects.iter().position(Option::is_none).ok_or(-24i64)?;
+        self.objects[i] = Some(Descriptor { object, flags: flags & !CLOEXEC, pipe_inode: None, owners: self.owner,
+            cloexec: if flags & CLOEXEC != 0 { self.owner } else { 0 } });
         Ok(BASE + i as u64)
     }
     pub fn create(&mut self, flags: u64) -> i64 {
@@ -62,7 +88,7 @@ impl Events {
         if flags & !(CLOEXEC | NONBLOCK) != 0 {
             return Err(-22);
         }
-        let inode = self.1;
+        let inode = self.next_inode;
         let next = inode.checked_add(1).ok_or(-75i64)?;
         let r = self.add(
             Object::Reader {
@@ -79,25 +105,29 @@ impl Events {
                 return Err(e);
             }
         };
-        self.0[(r - BASE) as usize].as_mut().unwrap().pipe_inode = Some(inode);
-        self.0[(w - BASE) as usize].as_mut().unwrap().pipe_inode = Some(inode);
-        self.1 = next;
+        self.objects[(r - BASE) as usize].as_mut().unwrap().pipe_inode = Some(inode);
+        self.objects[(w - BASE) as usize].as_mut().unwrap().pipe_inode = Some(inode);
+        self.next_inode = next;
         Ok([r as i32, w as i32])
     }
     pub fn pipe_inode(&self, fd: u64) -> Option<u64> { self.entry(fd)?.pipe_inode }
     pub fn close(&mut self, fd: u64) -> i64 {
-        match self.entry(fd).map(|d| d.object) {
-            None => return -9,
-            Some(Object::Writer(reader)) => {
-                if let Some(Descriptor { object: Object::Reader { eof, .. }, .. }) = self.entry_mut(reader) {
+        let owner = self.owner;
+        let Some(d) = self.entry_mut(fd) else { return -9; };
+        d.owners &= !owner;
+        d.cloexec &= !owner;
+        if d.owners != 0 { return 0; }
+        match d.object {
+            Object::Writer(reader) => {
+                if let Some(Descriptor { object: Object::Reader { eof, .. }, .. }) = self.objects.get_mut(reader.wrapping_sub(BASE) as usize).and_then(Option::as_mut) {
                     *eof = true;
                 }
             }
             _ => {}
         }
-        self.0[(fd - BASE) as usize] = None;
+        self.objects[(fd - BASE) as usize] = None;
         // Disassociate a surviving writer before the reader number can be reused.
-        for d in self.0.iter_mut().flatten() {
+        for d in self.objects.iter_mut().flatten() {
             if let Object::Writer(r) = &mut d.object {
                 if *r == fd {
                     *r = u64::MAX;
@@ -108,7 +138,7 @@ impl Events {
         0
     }
     pub fn forget(&mut self, fd: u64) {
-        for d in self.0.iter_mut().flatten() {
+        for d in self.objects.iter_mut().flatten() {
             if let Object::Epoll(w) = &mut d.object {
                 for slot in w {
                     if slot.is_some_and(|v| v.fd == fd) {
@@ -119,13 +149,12 @@ impl Events {
         }
     }
     pub fn fcntl(&mut self, fd: u64, op: u64, value: u64) -> i64 {
-        let Some(d) = self.entry_mut(fd) else {
-            return -9;
-        };
+        let owner = self.owner;
+        let Some(d) = self.entry_mut(fd) else { return -9; };
         match op {
-            1 => i64::from(d.flags & CLOEXEC != 0),
+            1 => i64::from(d.cloexec & owner != 0),
             2 => {
-                d.flags = (d.flags & !CLOEXEC) | ((value & 1) * CLOEXEC);
+                d.cloexec = (d.cloexec & !owner) | if value & 1 != 0 { owner } else { 0 };
                 0
             }
             3 => {
@@ -195,7 +224,7 @@ impl Events {
                 let Some(Descriptor {
                     object: Object::Reader { buf, len, .. },
                     ..
-                }) = self.entry_mut(r)
+                }) = self.objects.get_mut(r.wrapping_sub(BASE) as usize).and_then(Option::as_mut)
                 else {
                     return -32;
                 };
@@ -263,7 +292,7 @@ impl Events {
     }
     // An edge becomes eligible again when the underlying queue drains.
     pub fn drained(&mut self, fd: u64, bits: u32) {
-        for descriptor in self.0.iter_mut().flatten() {
+        for descriptor in self.objects.iter_mut().flatten() {
             if let Object::Epoll(watches) = &mut descriptor.object {
                 for watch in watches.iter_mut().flatten().filter(|w| w.fd == fd) {
                     watch.delivered &= !bits;
@@ -337,4 +366,25 @@ fn capture_pipe_drains_bytes_before_eof_and_reports_hangup() {
     assert_eq!(&buf, b"ok");
     assert_eq!(events.readiness(r), Some(16));
     assert_eq!(events.read(r, &mut buf), 0);
+}
+
+#[test]
+fn captured_output_survives_parent_close_until_child_closes_writer() {
+    let mut events = Events::new();
+    let [reader, writer] = events.pipe(CLOEXEC).unwrap().map(|v| v as u64);
+    events.inherit(0, 1).unwrap();
+    assert_eq!(events.close(writer), 0);
+    assert_eq!(events.write(writer, b"x"), -9);
+    assert_eq!(events.read(reader, &mut [0]), -11);
+    events.select_process(1).unwrap();
+    assert_eq!(events.fcntl(reader, 2, 0), 0);
+    assert_eq!(events.close(reader), 0);
+    assert_eq!(events.write(writer, b"x"), 1);
+    assert_eq!(events.close(writer), 0);
+    events.select_process(0).unwrap();
+    assert_eq!(events.fcntl(reader, 1, 0), 1);
+    let mut byte = [0];
+    assert_eq!(events.read(reader, &mut byte), 1);
+    assert_eq!(&byte, b"x");
+    assert_eq!(events.read(reader, &mut byte), 0);
 }
