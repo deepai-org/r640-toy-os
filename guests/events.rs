@@ -26,6 +26,7 @@ enum Object {
 }
 #[derive(Clone, Copy)]
 struct Descriptor {
+    address: Option<UnixAddress>,
     object: Object,
     flags: u64,
     pipe_inode: Option<u64>,
@@ -33,9 +34,13 @@ struct Descriptor {
     cloexec: u64,
 }
 #[derive(Clone, Copy)]
-struct UnixName {
+struct UnixAddress {
     path: [u8; 108],
     len: usize,
+}
+#[derive(Clone, Copy)]
+struct UnixName {
+    address: UnixAddress,
     socket: Option<usize>,
     mode: u32,
 }
@@ -125,7 +130,7 @@ impl Events {
     }
     fn add(&mut self, object: Object, flags: u64) -> Result<u64, i64> {
         let i = self.objects.iter().position(Option::is_none).ok_or(-24i64)?;
-        self.objects[i] = Some(Descriptor { object, flags: flags & !CLOEXEC, pipe_inode: None, owners: self.owner,
+        self.objects[i] = Some(Descriptor { address: None, object, flags: flags & !CLOEXEC, pipe_inode: None, owners: self.owner,
             cloexec: if flags & CLOEXEC != 0 { self.owner } else { 0 } });
         Ok(BASE + i as u64)
     }
@@ -177,7 +182,21 @@ impl Events {
         matches!(self.entry(fd).map(|d| &d.object), Some(Object::UnixSocket { .. } | Object::UnixStream { .. }))
     }
     fn name_index(&self, path: &[u8]) -> Option<usize> {
-        self.names.iter().position(|entry| entry.is_some_and(|name| &name.path[..name.len] == path))
+        self.names.iter().position(|entry| entry.is_some_and(|name| &name.address.path[..name.address.len] == path))
+    }
+    pub fn unix_address(&self, fd: u64, peer_name: bool, out: &mut [u8]) -> Result<usize, i64> {
+        let descriptor = self.entry(fd).ok_or(-9i64)?;
+        let address = if peer_name {
+            let Object::UnixStream { peer: Some(i), .. } = descriptor.object else { return Err(-107); };
+            self.objects[i].as_ref().ok_or(-107i64)?.address
+        } else { descriptor.address };
+        out.get_mut(..2).ok_or(-22i64)?.copy_from_slice(&[1, 0]);
+        let Some(address) = address else { return Ok(2); };
+        let len = address.len;
+        out.get_mut(2..2+len).ok_or(-22i64)?.copy_from_slice(&address.path[..len]);
+        if len == address.path.len() { return Ok(2+len); }
+        *out.get_mut(2+len).ok_or(-22i64)? = 0;
+        Ok(3+len)
     }
     pub fn unix_bind(&mut self, fd: u64, path: &[u8], mode: u32) -> i64 {
         let Some(i) = self.index(fd) else { return -9; };
@@ -186,9 +205,10 @@ impl Events {
         if self.name_index(path).is_some() { return -98; }
         if path.is_empty() || path.len() > 108 { return -22; }
         let Some(slot) = self.names.iter_mut().find(|n| n.is_none()) else { return -28; };
-        let mut name = UnixName { path: [0; 108], len: path.len(), socket: Some(i), mode };
-        name.path[..path.len()].copy_from_slice(path);
-        *slot = Some(name);
+        let mut address = UnixAddress { path: [0; 108], len: path.len() };
+        address.path[..path.len()].copy_from_slice(path);
+        *slot = Some(UnixName { address, socket: Some(i), mode });
+        self.objects[i].as_mut().unwrap().address = Some(address);
         0
     }
     pub fn unix_unlink(&mut self, path: &[u8]) -> Option<i64> {
@@ -227,6 +247,7 @@ impl Events {
         let stream = |i| Object::UnixStream { peer: Some(i), buf: [0; 256], len: 0 };
         let accepted = match self.add(stream(client), 0) { Ok(fd) => (fd - BASE) as usize, Err(e) => return e };
         self.objects[accepted].as_mut().unwrap().owners = 0;
+        self.objects[accepted].as_mut().unwrap().address = Some(name.address);
         self.objects[client].as_mut().unwrap().object = stream(accepted);
         self.objects[server].as_mut().unwrap().object = Object::UnixSocket { listening: true, pending: Some(accepted) };
         0
@@ -659,6 +680,10 @@ fn pathname_connection_moves_accepted_descriptor_to_server() {
     let mut bytes = [0; 7];
     assert_eq!(events.read(accepted, &mut bytes), 7);
     assert_eq!(&bytes, b"request");
+    let mut address = [0; 110];
+    assert_eq!(events.unix_address(accepted, false, &mut address), Ok(3 + path.len()));
+    assert_eq!(&address[2..2+path.len()], path);
+    assert_eq!(events.unix_address(accepted, true, &mut address), Ok(2));
     assert_eq!(events.close(server), 0);
     assert!(events.unix_mode(path).is_some());
     assert_eq!(events.unix_unlink(path), Some(0));

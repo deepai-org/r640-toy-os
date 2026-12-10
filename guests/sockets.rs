@@ -385,6 +385,11 @@ impl Sockets {
                     },
                 }
             }
+            GETSOCKNAME | GETPEERNAME if self.events.is_unix(fd) =>
+                match self.events.unix_address(fd, nr == GETPEERNAME, &mut self.reply[8..]) {
+                    Ok(n) => { copied = n; 0 }
+                    Err(e) => e,
+                },
             LISTEN if self.events.is_unix(fd) => self.events.unix_listen(fd),
             ACCEPT if self.events.is_unix(fd) => {
                 let accepted = self.events.unix_accept(fd, c);
