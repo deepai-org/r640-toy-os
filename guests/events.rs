@@ -21,6 +21,7 @@ enum Object {
     Counter(u64),
     Reader { buf: [u8; 64], len: usize, eof: bool },
     Writer(u64),
+    UnixSocket { listening: bool, pending: Option<usize> },
     UnixStream { peer: Option<usize>, buf: [u8; 256], len: usize },
 }
 #[derive(Clone, Copy)]
@@ -31,14 +32,22 @@ struct Descriptor {
     owners: u64,
     cloexec: u64,
 }
+#[derive(Clone, Copy)]
+struct UnixName {
+    path: [u8; 108],
+    len: usize,
+    socket: Option<usize>,
+    mode: u32,
+}
 pub struct Events {
     objects: [Option<Descriptor>; N],
+    names: [Option<UnixName>; 4],
     next_inode: u64,
     owner: u64,
 }
 impl Events {
     pub const fn new() -> Self {
-        Self { objects: [None; N], next_inode: 1, owner: 1 }
+        Self { objects: [None; N], names: [None; 4], next_inode: 1, owner: 1 }
     }
     pub fn select_process(&mut self, process: usize) -> Option<()> {
         self.owner = Self::process_bit(process)?;
@@ -160,6 +169,78 @@ impl Events {
         self.next_inode = next;
         Ok([r as i32, w as i32])
     }
+    pub fn unix_socket(&mut self, flags: u64) -> i64 {
+        self.add(Object::UnixSocket { listening: false, pending: None }, flags)
+            .map_or_else(|e| e, |fd| fd as i64)
+    }
+    pub fn is_unix(&self, fd: u64) -> bool {
+        matches!(self.entry(fd).map(|d| &d.object), Some(Object::UnixSocket { .. } | Object::UnixStream { .. }))
+    }
+    fn name_index(&self, path: &[u8]) -> Option<usize> {
+        self.names.iter().position(|entry| entry.is_some_and(|name| &name.path[..name.len] == path))
+    }
+    pub fn unix_bind(&mut self, fd: u64, path: &[u8], mode: u32) -> i64 {
+        let Some(i) = self.index(fd) else { return -9; };
+        if !matches!(self.objects[i].as_ref().map(|d| &d.object), Some(Object::UnixSocket { .. })) ||
+            self.names.iter().flatten().any(|n| n.socket == Some(i)) { return -22; }
+        if self.name_index(path).is_some() { return -98; }
+        if path.is_empty() || path.len() > 108 { return -22; }
+        let Some(slot) = self.names.iter_mut().find(|n| n.is_none()) else { return -28; };
+        let mut name = UnixName { path: [0; 108], len: path.len(), socket: Some(i), mode };
+        name.path[..path.len()].copy_from_slice(path);
+        *slot = Some(name);
+        0
+    }
+    pub fn unix_unlink(&mut self, path: &[u8]) -> Option<i64> {
+        let index = self.name_index(path)?;
+        self.names[index] = None;
+        Some(0)
+    }
+    pub fn unix_mode(&self, path: &[u8]) -> Option<(usize, u32)> {
+        let i = self.name_index(path)?;
+        Some((i, self.names[i]?.mode))
+    }
+    pub fn unix_chmod(&mut self, path: &[u8], mode: u32) -> i64 {
+        let Some(i) = self.name_index(path) else { return -2; };
+        self.names[i].as_mut().unwrap().mode = mode & 0o777;
+        0
+    }
+    pub fn unix_listen(&mut self, fd: u64) -> i64 {
+        let Some(i) = self.index(fd) else { return -9; };
+        if !self.names.iter().flatten().any(|n| n.socket == Some(i)) { return -22; }
+        match &mut self.objects[i].as_mut().unwrap().object {
+            Object::UnixSocket { listening, .. } => { *listening = true; 0 }
+            _ => -22,
+        }
+    }
+    pub fn unix_connect(&mut self, fd: u64, path: &[u8]) -> i64 {
+        let Some(client) = self.index(fd) else { return -9; };
+        if !matches!(self.objects[client].as_ref().map(|d| &d.object), Some(Object::UnixSocket { listening: false, .. })) { return -106; }
+        let Some(name) = self.name_index(path).and_then(|i| self.names[i]) else { return -2; };
+        if name.mode & 0o200 == 0 { return -13; }
+        let Some(server) = name.socket else { return -111; };
+        match self.objects[server].as_ref().map(|d| &d.object) {
+            Some(Object::UnixSocket { listening: true, pending: None }) => (),
+            Some(Object::UnixSocket { listening: true, .. }) => return -11,
+            _ => return -111,
+        }
+        let stream = |i| Object::UnixStream { peer: Some(i), buf: [0; 256], len: 0 };
+        let accepted = match self.add(stream(client), 0) { Ok(fd) => (fd - BASE) as usize, Err(e) => return e };
+        self.objects[accepted].as_mut().unwrap().owners = 0;
+        self.objects[client].as_mut().unwrap().object = stream(accepted);
+        self.objects[server].as_mut().unwrap().object = Object::UnixSocket { listening: true, pending: Some(accepted) };
+        0
+    }
+    pub fn unix_accept(&mut self, fd: u64, flags: u64) -> i64 {
+        let Some(Object::UnixSocket { listening: true, pending }) = self.entry_mut(fd).map(|d| &mut d.object) else { return -22; };
+        let Some(i) = pending.take() else { return -11; };
+        let d = self.objects[i].as_mut().unwrap();
+        d.owners = self.owner;
+        d.flags = flags & NONBLOCK;
+        d.cloexec = if flags & CLOEXEC != 0 { self.owner } else { 0 };
+        self.drained(fd, 1);
+        (BASE + i as u64) as i64
+    }
     pub fn socket_pair(&mut self, flags: u64) -> Result<[i32; 2], i64> {
         if flags & !(CLOEXEC | NONBLOCK) != 0 { return Err(-22); }
         let endpoint = |peer| Object::UnixStream { peer, buf: [0; 256], len: 0 };
@@ -182,7 +263,15 @@ impl Events {
         d.owners &= !owner;
         d.cloexec &= !owner;
         if d.owners != 0 { return 0; }
-        match d.object {
+        let object = d.object;
+        for n in self.names.iter_mut().flatten() {
+            if n.socket == Some(index) { n.socket = None; }
+        }
+        match object {
+            Object::UnixSocket { pending: Some(i), .. } => {
+                self.objects[i].as_mut().unwrap().owners = self.owner;
+                self.close(BASE + i as u64);
+            }
             Object::UnixStream { peer: Some(i), .. } => {
                 if let Some(Object::UnixStream { peer, .. }) = self.objects[i].as_mut().map(|d| &mut d.object) {
                     *peer = None;
@@ -333,6 +422,7 @@ impl Events {
     }
     pub fn readiness(&self, fd: u64) -> Option<u32> {
         Some(match &self.entry(fd)?.object {
+            Object::UnixSocket { pending, .. } => u32::from(pending.is_some()),
             Object::Counter(v) => u32::from(*v != 0) | 4,
             Object::Reader { len, eof, .. } => u32::from(*len != 0) | (u32::from(*eof) << 4),
             Object::UnixStream { peer, len, .. } => {
@@ -550,4 +640,26 @@ fn unix_stream_pair_keeps_peer_identity_until_last_close() {
     assert_eq!(&buf[..4], b"left");
     assert_eq!(events.read(b, &mut buf), 0);
     assert_eq!(events.write(b, b"x"), -32);
+}
+
+#[test]
+fn pathname_connection_moves_accepted_descriptor_to_server() {
+    let mut events = Events::new();
+    let path = b"/tmp/service";
+    let server = events.unix_socket(0) as u64;
+    assert_eq!(events.unix_bind(server, path, 0o600), 0);
+    assert_eq!(events.unix_listen(server), 0);
+    events.select_process(1).unwrap();
+    let client = events.unix_socket(0) as u64;
+    assert_eq!(events.unix_connect(client, path), 0);
+    assert_eq!(events.write(client, b"request"), 7);
+    assert_eq!(events.unix_accept(server, 0), -22);
+    events.select_process(0).unwrap();
+    let accepted = events.unix_accept(server, 0) as u64;
+    let mut bytes = [0; 7];
+    assert_eq!(events.read(accepted, &mut bytes), 7);
+    assert_eq!(&bytes, b"request");
+    assert_eq!(events.close(server), 0);
+    assert!(events.unix_mode(path).is_some());
+    assert_eq!(events.unix_unlink(path), Some(0));
 }

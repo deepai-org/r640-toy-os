@@ -305,7 +305,7 @@ impl Process {
         let (nr, a, b, c, stat_flags) = match nr {
             22 => (PIPE2, a, 0, 0, 0),
             2 => (OPENAT, -100i64 as u64, a, b, c),
-            MKDIR => (nr, 0, a, 0, b),
+            MKDIR | CHMOD => (nr, 0, a, 0, b),
             READLINK | UNLINK | CHDIR => (nr, 0, a, 0, 0),
             4 | 6 => (NEWFSTATAT, -100i64 as u64, a, b, 0),
             _ => (nr, a, b, c, gpr[9]),
@@ -529,7 +529,7 @@ impl Process {
                 } else { Some(14) }
             }
             UMASK | FSYNC | FDATASYNC | FTRUNCATE | LSEEK => None,
-            OPENAT | NEWFSTATAT | READLINK | MKDIR | UNLINK | CHDIR => {
+            OPENAT | NEWFSTATAT | READLINK | MKDIR | CHMOD | UNLINK | CHDIR => {
                 if nr == NEWFSTATAT && !ram.user_range(c as usize, STAT_BYTES, true) {
                     Some(14)
                 } else {
@@ -546,7 +546,7 @@ impl Process {
                         ram.read(addr, &mut packet[HEADER + i..HEADER + i + 1]);
                         if packet[HEADER + i] == 0 {
                             size = HEADER + i;
-                            args[2] = if matches!(nr, OPENAT | MKDIR) { stat_flags & 0o777 } else { 0 };
+                            args[2] = if matches!(nr, OPENAT | MKDIR | CHMOD) { stat_flags & 0o777 } else { 0 };
                             if nr == NEWFSTATAT {
                                 args[3] = stat_flags;
                                 expected = Reply::Fixed {
@@ -1155,7 +1155,7 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 6 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 83 | 87 | 89 | 257 | 262 | 293 => {
+                        2 | 4 | 5 | 6 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 83 | 87 | 89 | 90 | 257 | 262 | 293 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
                         16 => assert!(alive && regs[0] as i64 == -25),

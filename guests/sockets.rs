@@ -333,7 +333,7 @@ impl Sockets {
         self.events.select_process(process)?;
         let directory = self.files.directory();
         let mut absolute = [0; LIMIT];
-        let relative = !body.is_empty() && !body.starts_with(b"/") && (matches!(nr, READLINK | MKDIR | UNLINK)
+        let relative = !body.is_empty() && !body.starts_with(b"/") && (matches!(nr, READLINK | MKDIR | CHMOD | UNLINK)
             || matches!(nr, OPENAT | NEWFSTATAT) && fd as i32 == -100);
         let prefix = if directory == b"/" { 0 } else { directory.len() };
         let too_long = relative && prefix + 1 + body.len() > LIMIT;
@@ -369,6 +369,37 @@ impl Sockets {
         let owns_listener = self.listener_owners & (1 << process) != 0;
         let result: i64 = match nr {
             _ if too_long => -36,
+            SOCKET if crate::link::channel::PREFORK && fd == 1 && c == 0 && b & !(SOCK_CLOEXEC | SOCK_NONBLOCK) == 1 =>
+                self.events.unix_socket(b & !1),
+            BIND | CONNECT if self.events.is_unix(fd) => {
+                let path = body.strip_prefix(&[1, 0]).and_then(|p| {
+                    let p = p.strip_suffix(&[0]).unwrap_or(p);
+                    (p.starts_with(b"/") && !p.contains(&0)).then_some(p)
+                });
+                match path {
+                    None => -22,
+                    Some(p) if nr == CONNECT => self.events.unix_connect(fd, p),
+                    Some(p) => match self.files.unix_socket_mode(p) {
+                        Ok(mode) => self.events.unix_bind(fd, p, mode),
+                        Err(e) => e,
+                    },
+                }
+            }
+            LISTEN if self.events.is_unix(fd) => self.events.unix_listen(fd),
+            ACCEPT if self.events.is_unix(fd) => {
+                let accepted = self.events.unix_accept(fd, c);
+                if accepted >= 0 && b != 0 {
+                    self.reply[8..10].copy_from_slice(&[1, 0]);
+                    copied = 2;
+                }
+                accepted
+            }
+            NEWFSTATAT if fd as i32 == -100 && matches!(c, 0 | 0x100) && self.events.unix_mode(body).is_some() => {
+                let (index, mode) = self.events.unix_mode(body)?;
+                copied = STAT_BYTES;
+                crate::files::Files::write_stat(&mut self.reply[8..8+copied], 0, 0x800 + index as u64, 0o140000 | mode, 0)
+            }
+            CHMOD => self.events.unix_chmod(body, b as u32),
             BIND | LISTEN | ACCEPT | CLOSE | FCNTL | GETSOCKNAME | SETSOCKOPT
                 if crate::link::channel::PREFORK && fd == LISTENER && !owns_listener => -9,
             CLOSE | READ | WRITE | FCNTL | DUP | LSEEK if closed => -9,
@@ -836,7 +867,7 @@ impl Sockets {
             }
             FSYNC | FDATASYNC => self.files.sync(fd),
             FTRUNCATE => self.files.truncate(fd, b),
-            UNLINK => self.files.unlink(body),
+            UNLINK => self.events.unix_unlink(body).unwrap_or_else(|| self.files.unlink(body)),
             CHDIR => self.files.change_directory(body),
             MKDIR => self.files.mkdir(body, b as u32),
             PREAD => match self

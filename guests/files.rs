@@ -498,6 +498,16 @@ impl Files {
         self.pid_len = self.pid_len.max(end);
         Ok(data.len())
     }
+    pub fn unix_socket_mode(&self, path: &[u8]) -> Result<u32, i64> {
+        let (parent, name) = path.iter().rposition(|&b| b == b'/')
+            .map(|i| (&path[..i], &path[i+1..])).ok_or(-2i64)?;
+        if matches!(name, b"" | b"." | b"..") { return Err(-22); }
+        if parent != b"/tmp" && !parent.strip_prefix(b"/tmp/").is_some_and(|p|
+            self.temporary_directories.iter().any(|d| d.matches(p))) { return Err(-2); }
+        if Node::lookup(path).is_some() || parent == b"/tmp" && (self.temporary_index(name).is_some()
+            || self.temporary_directories.iter().any(|d| d.matches(name))) { return Err(-98); }
+        Ok(0o777 & !self.masks[self.process])
+    }
     pub fn mkdir(&mut self, path: &[u8], mode: u32) -> i64 {
         if Node::lookup(path).is_some() || Self::packaged_child(path).is_some() { return -17; }
         let Some(name) = path.strip_prefix(b"/tmp/") else { return -30; };
@@ -865,7 +875,7 @@ impl Files {
         Self::write_stat(out, 2, index + 1, 0o100444, len)
     }
 
-    fn write_stat(out: &mut [u8], device: u64, inode: u64, mode: u32, len: u64) -> i64 {
+    pub fn write_stat(out: &mut [u8], device: u64, inode: u64, mode: u32, len: u64) -> i64 {
         out.fill(0);
         out[..8].copy_from_slice(&device.to_ne_bytes());
         out[8..16].copy_from_slice(&inode.to_ne_bytes());
