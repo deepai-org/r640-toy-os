@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
 
-// A child retains its PID and its execution slot until the parent reaps it.
+// An exited child retains its PID and wait status until the parent reaps it.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum State {
     Running,
@@ -27,6 +27,12 @@ impl<const N: usize> Children<N> {
         if entry.is_some() { return None; }
         *entry = Some(Child { pid, state: State::Running });
         Some(())
+    }
+
+    pub fn start_available(&mut self, pid: i32) -> Option<usize> {
+        let slot = self.slots.iter().position(Option::is_none)?;
+        self.start(slot, pid)?;
+        Some(slot)
     }
 
     pub fn exited(&mut self, slot: usize, status: u8) -> Option<()> {

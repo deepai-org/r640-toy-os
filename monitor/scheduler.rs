@@ -833,7 +833,7 @@ fn step(
                 Some(alive)
             })?;
             if DIAGNOSTIC && matches!(role, Role::ForkChild | Role::ExecChild)
-                && matches!(nr, 33 | 56 | 58 | 59 | 60 | 61 | 80 | 231 | 293 | 435) {
+                && matches!(nr, 33 | 56 | 58 | 59 | 60 | 61 | 80 | 231 | 247 | 293 | 435) {
                 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
                 let sequence = SEQUENCE.fetch_add(1, Relaxed);
                 let start = channel::TEST_REPORT + channel::REPORT_PROCESS + (sequence as usize % 16) * 16;
