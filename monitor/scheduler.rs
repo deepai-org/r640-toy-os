@@ -227,8 +227,9 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
             cpu.set_quantum(QUANTA[id.min(LINUX_ID)].load(core::sync::atomic::Ordering::Acquire));
             let result = step(cpu, id, device, previous, core, &mut ept_seen[id.min(LINUX_ID)]);
             if ROLES[id.min(LINUX_ID)] == Role::ExecChild && (!cpu.alive || result.is_none()) {
-                // A fault must release the suspended caller as well as a clean exit.
-                let _ = EXIT_CODES[0].compare_exchange(u32::MAX, 128, core::sync::atomic::Ordering::Release, Relaxed);
+                // The worker may already be reading the pipes or waiting for this PID.
+                let status = EXIT_CODES[0].load(core::sync::atomic::Ordering::Acquire);
+                FORK_THREADS.wait(|g| g.finish_exec(if status == u32::MAX { 128 } else { status as u8 }))?;
             }
             if migrates {
                 cpu.detach()?;
@@ -604,11 +605,6 @@ fn step(
     // Recheck under the same gate that serializes suspension with guest entry.
     if !ADMISSION[id].runnable() { return Some(()); }
     cpu.select()?;
-    if role == Role::ForkChild && started && threads.wait(|g| g.executing_child()) {
-        let status = EXIT_CODES[0].load(core::sync::atomic::Ordering::Acquire);
-        if status == u32::MAX { return Some(()); }
-        threads.wait(|g| g.finish_exec(ram, &mut cpu.regs, status as u8))?;
-    }
     if role.linux_abi() {
         if !threads.wait(|g| {
             let ready = g.prepare(slot, &mut cpu.generation, ram, &mut cpu.regs)?;
@@ -779,7 +775,7 @@ fn step(
                         };
                         if let Err(errno) = result { cpu.regs.gpr[0] = (-i64::from(errno)) as u64; }
                         else {
-                            group.begin_exec()?;
+                            group.begin_exec(ram, &mut cpu.regs)?;
                             EXEC_STARTED.store(true, core::sync::atomic::Ordering::Release);
                             BELLS.tick();
                         }

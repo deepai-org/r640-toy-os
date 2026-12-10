@@ -48,7 +48,6 @@ struct SuspendedParent {
 
 pub struct Threads {
     parent: Option<SuspendedParent>,
-    exec_pending: bool,
     slots: [Thread; MAX_THREADS],
     active: usize,
     next_id: u32,
@@ -68,7 +67,6 @@ impl Threads {
         while i < slot_limit { admitted[i] = true; i += 1; }
         Self {
             parent: None,
-            exec_pending: false,
             slots,
             active: 0,
             next_id: 2,
@@ -154,32 +152,34 @@ impl Threads {
     }
 
     pub fn vfork_active(&self) -> bool { self.parent.is_some() }
-    pub fn executing_child(&self) -> bool { self.exec_pending }
-    pub fn begin_exec(&mut self) -> Option<()> {
-        let pid = self.parent.as_ref()?.pid;
+    pub fn begin_exec(&mut self, ram: &Ram, regs: &mut Registers) -> Option<()> {
+        let pid = self.restore_parent(ram, regs)?;
         let mailbox = super::memory::socket_endpoint(self.slots[0].syscall.endpoint_slot())?;
         mailbox.own.fork_generation.store(pid | super::channel::EXEC_GENERATION,
             core::sync::atomic::Ordering::Release);
-        self.exec_pending = true;
         Some(())
     }
-    pub fn finish_exec(&mut self, ram: &Ram, regs: &mut Registers, status: u8) -> Option<()> {
-        self.exec_pending = false;
-        self.exit_vfork(ram, regs, status)?.then_some(())
+    pub fn finish_exec(&mut self, status: u8) -> Option<()> {
+        let mailbox = super::memory::socket_endpoint(self.slots[0].syscall.endpoint_slot())?;
+        mailbox.own.fork_generation.store(0, core::sync::atomic::Ordering::Release);
+        self.children.exited(0, status)
     }
     pub fn exit_vfork(&mut self, ram: &Ram, regs: &mut Registers, status: u8) -> Option<bool> {
-        let Some(parent) = self.parent.take() else { return Some(false); };
+        if self.parent.is_none() { return Some(false); }
+        self.restore_parent(ram, regs)?;
+        self.finish_exec(status)?;
+        Some(true)
+    }
+    fn restore_parent(&mut self, ram: &Ram, regs: &mut Registers) -> Option<u32> {
+        let parent = self.parent.take()?;
         let endpoint = self.slots[0].syscall.endpoint_slot();
         self.slots[0].syscall.select_file_table(endpoint)?;
-        let mailbox = super::memory::socket_endpoint(endpoint)?;
-        mailbox.own.fork_generation.store(0, core::sync::atomic::Ordering::Release);
         ram.write(super::memory::shim_context(0), &parent.context).then_some(())?;
         ram.write(super::memory::SIGNAL_ACTIONS, &parent.actions).then_some(())?;
         parent.state.restore()?;
         *regs = parent.regs;
         regs.gpr[0] = u64::from(parent.pid);
-        self.children.exited(0, status)?;
-        Some(true)
+        Some(parent.pid)
     }
 
     pub fn child_exited(&mut self, status: u8) {
@@ -476,4 +476,18 @@ fn vfork_child_shares_bytes_but_exit_restores_parent_state() {
     assert_eq!(read64(&RAM, super::memory::SIGNAL_ACTIONS), 0);
     assert_eq!(read64(&RAM, shared), 7);
     assert_eq!(worker.children.try_wait(child as i32, |status| status == 7 << 8), child as i32 as i64);
+}
+
+#[test]
+fn exec_releases_vfork_parent_before_the_child_exits() {
+    static RAM: Ram = Ram::new();
+    let mut worker = Threads::with_endpoint(1, 1);
+    let mut regs = Registers::new();
+    assert_eq!(worker.vfork(&RAM, &mut regs, 0), Some(0));
+    worker.begin_exec(&RAM, &mut regs).unwrap();
+    let pid = regs.gpr[0] as i32;
+    assert!(!worker.vfork_active());
+    assert_eq!(worker.children.try_wait(pid, |_| unreachable!()), 0);
+    worker.finish_exec(7).unwrap();
+    assert_eq!(worker.children.try_wait(pid, |status| status == 7 << 8), i64::from(pid));
 }
