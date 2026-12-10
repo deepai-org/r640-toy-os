@@ -22,6 +22,7 @@ struct Wait {
 struct Thread {
     id: u32,
     wait: Option<Wait>,
+    wait_child: Option<(i32, usize)>,
     regs: Registers,
     state: UserState,
     syscall: super::linux_syscalls::Process,
@@ -30,7 +31,7 @@ impl Thread {
     const fn empty() -> Self {
         Self {
             id: 0,
-            wait: None,
+            wait: None, wait_child: None,
             regs: Registers::new(),
             state: UserState::new(),
             syscall: super::linux_syscalls::Process::new(0),
@@ -98,7 +99,7 @@ impl Threads {
         let endpoint = child.slots[0].syscall.endpoint_slot();
         let mut child_regs = regs.clone();
         child_regs.gpr[0] = 0;
-        child.slots[0] = Thread { id: pid, wait: None, regs: child_regs, state,
+        child.slots[0] = Thread { id: pid, wait: None, wait_child: None, regs: child_regs, state,
             syscall: super::linux_syscalls::Process::new(endpoint) };
         mailbox.own.fork_generation.store(pid, core::sync::atomic::Ordering::Release);
         self.next_id = next;
@@ -173,6 +174,12 @@ impl Threads {
             t.wait = None;
             regs.gpr[0] = w.timeout_result as u64;
         }
+        if let Some((pid, dst)) = t.wait_child {
+            let result = reap(&mut self.children, ram, pid, dst);
+            if result == 0 { return Some(false); }
+            regs.gpr[0] = result as u64;
+            t.wait_child = None;
+        }
         Some(t.syscall.ready(ram, &mut regs.gpr[0]))
     }
     pub fn timed_futex(&self, slot: usize) -> bool {
@@ -205,11 +212,12 @@ impl Threads {
         let g = &regs.gpr;
         let (a, b, c, d, e, f) = (g[5], g[4], g[3], g[9], g[7], g[8]);
         Some(match g[0] {
-            61 if c == 1 && d == 0 && (a as i32 == -1 || a as i32 > 0) => {
-                self.children.try_wait(a as i32, |status| {
-                    b == 0 || (ram.user_range(b as usize, 4, true)
-                        && ram.write(b as usize, &status.to_le_bytes()))
-                }) as u64
+            61 if c <= 1 && d == 0 && (a as i32 == -1 || a as i32 > 0) => {
+                let result = reap(&mut self.children, ram, a as i32, b as usize);
+                if result == 0 && c == 0 {
+                    self.slots[self.active].wait_child = Some((a as i32, b as usize));
+                }
+                result as u64
             }
             56 => {
                 // Linux pthread clone shares address space and descriptors; TLS and both
@@ -243,7 +251,7 @@ impl Threads {
                 ram.write(super::memory::signal_mask_slot(i), &mask.to_ne_bytes()).then_some(())?;
                 self.slots[i] = Thread {
                     id,
-                    wait: None,
+                    wait: None, wait_child: None,
                     regs: child,
                     state,
                     syscall: self.slots[self.active].syscall.child(i),
@@ -336,6 +344,10 @@ impl Threads {
         })
     }
 }
+fn reap(children: &mut child_processes::Children<MAX_THREADS>, ram: &Ram, pid: i32, dst: usize) -> i64 {
+    children.try_wait(pid, |status| dst == 0 ||
+        (ram.user_range(dst, 4, true) && ram.write(dst, &status.to_le_bytes())))
+}
 fn read64(ram: &Ram, addr: usize) -> u64 {
     let mut v = [0; 8];
     ram.read(addr, &mut v);
@@ -344,4 +356,22 @@ fn read64(ram: &Ram, addr: usize) -> u64 {
 fn millis(id: u64) -> Option<u64> {
     let (s, n) = crate::ticks::clock(id)?;
     Some(s.saturating_mul(1000) + n / 1_000_000)
+}
+
+#[test]
+fn blocking_wait_resumes_only_when_a_matching_child_is_reapable() {
+    static RAM: Ram = Ram::new();
+    let mut threads = Threads::new();
+    let mut regs = Registers::new();
+    let mut generation = 1;
+    threads.children.start(0, 2).unwrap();
+    regs.gpr[0] = 61;
+    regs.gpr[5] = 2;
+    assert_eq!(threads.call(&RAM, &mut regs), Some(0));
+    assert_eq!(threads.prepare(0, &mut generation, &RAM, &mut regs), Some(false));
+    threads.child_exited(7);
+    assert_eq!(threads.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
+    assert_eq!(regs.gpr[0], 2);
+    regs.gpr[0] = 61;
+    assert_eq!(threads.call(&RAM, &mut regs), Some((-10i64) as u64));
 }
