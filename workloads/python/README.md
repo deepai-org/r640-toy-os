@@ -145,13 +145,21 @@ The one-boot PXE configuration on wagmi was restored after image transfer.
 Build with `LINUX_EXECUTABLE=python` and `LINUX_MODE=python-prefork` to
 reserve a 128 MiB address space for the master and a separate one for a worker.
 Provide the amd64 interpreter, its original shared libraries, and the workload
-through the existing `linux-payload` build context. The workload's `python.argv`
-selects the entry point.
+through the existing `linux-payload` build context. Put one argument per line in
+`python.argv` and one `NAME=value` entry per line in the optional `python.env`.
 
-The supported fork is the glibc child-TID form used by CPython's `os.fork()`.
-The parent must be single-threaded and have closed its packaged-file descriptors.
-The child inherits private memory contents, the signal mask, the listening
-socket, and temporary file handles. The parent can poll with
-`waitpid(-1, WNOHANG)` and reuse the worker slot after reaping it.
+The single-threaded master can fork one worker using the glibc child-TID form.
+The worker gets a private memory copy and inherits the working directory, signal
+mask, listening socket, pipes and open files. Inherited packaged-file descriptors
+share their read offsets. The master can wait for the worker or poll with
+`waitpid(-1, WNOHANG)`.
+
+To let the worker run a packaged executable, set `LINUX_EXEC_CHILD` to its
+absolute guest path, such as `/bin/sh`, and include its ELF interpreter and
+libraries in the payload. The worker can use `vfork`, redirect pipes and call
+`execve` with arguments and an environment. A successful exec starts the image
+in a separate VM and releases the worker to read the pipes and wait for the
+exit status. This build reserves one successful subprocess exec per boot.
+
 [The fork probe](probes/fork.py) checks identities, exit status, parent memory
 and slot reuse.
