@@ -75,6 +75,7 @@ const IPPROTO_TCP: u64 = 6;
 const SO_REUSEADDR: u64 = 2;
 const SO_TYPE: u64 = 3;
 const SO_ERROR: u64 = 4;
+const SO_ACCEPTCONN: u64 = 30;
 const TCP_NODELAY: u64 = 1;
 const DIAL_FD: u64 = CLIENT + DIAL_SLOT as u64;
 const SHELL_FD: u64 = 7;
@@ -521,20 +522,21 @@ impl Sockets {
                 _ => -22,
             },
             GETSOCKOPT => {
-                let socket = (fd == LISTENER && self.listener != Listener::Closed)
+                let socket = self.events.is_unix(fd) || (fd == LISTENER && self.listener != Listener::Closed && owns_listener)
                     || (fd == SHELL_FD && self.shell_fd)
                     || self.streams.get(index).is_some_and(|stream| stream.client.is_some());
                 match (b, c) {
-                    (SOL_SOCKET, SO_TYPE | SO_ERROR) if !socket => -9,
-                    (SOL_SOCKET, SO_TYPE | SO_ERROR) if body.is_empty() => {
+                    (SOL_SOCKET, SO_TYPE | SO_ERROR | SO_ACCEPTCONN) if !socket => -9,
+                    (SOL_SOCKET, SO_TYPE | SO_ERROR | SO_ACCEPTCONN) if body.is_empty() => {
                         let value: i32 = if c == SO_TYPE { 1 } // SOCK_STREAM
+                            else if c == SO_ACCEPTCONN { i32::from(self.events.unix_listening(fd) || (fd == LISTENER && self.listener == Listener::Listening)) }
                             else if outbound && self.streams[DIAL_SLOT].tcp.reusable() { 111 }
                             else { 0 }; // SO_ERROR
                         self.reply[8..12].copy_from_slice(&value.to_le_bytes());
                         copied = 4;
                         0
                     }
-                    (SOL_SOCKET, SO_TYPE | SO_ERROR) => -22,
+                    (SOL_SOCKET, SO_TYPE | SO_ERROR | SO_ACCEPTCONN) => -22,
                     _ => -92,
                 }
             }

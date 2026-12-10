@@ -178,6 +178,9 @@ impl Events {
         self.add(Object::UnixSocket { listening: false, pending: None }, flags)
             .map_or_else(|e| e, |fd| fd as i64)
     }
+    pub fn unix_listening(&self, fd: u64) -> bool {
+        matches!(self.entry(fd).map(|d| &d.object), Some(Object::UnixSocket { listening: true, .. }))
+    }
     pub fn is_unix(&self, fd: u64) -> bool {
         matches!(self.entry(fd).map(|d| &d.object), Some(Object::UnixSocket { .. } | Object::UnixStream { .. }))
     }
@@ -669,8 +672,11 @@ fn pathname_connection_moves_accepted_descriptor_to_server() {
     let path = b"/tmp/service";
     let server = events.unix_socket(0) as u64;
     assert_eq!(events.unix_bind(server, path, 0o600), 0);
+    assert!(!events.unix_listening(server));
     assert_eq!(events.unix_listen(server), 0);
+    assert!(events.unix_listening(server));
     events.select_process(1).unwrap();
+    assert!(!events.unix_listening(server));
     let client = events.unix_socket(0) as u64;
     assert_eq!(events.unix_connect(client, path), 0);
     assert_eq!(events.write(client, b"request"), 7);
