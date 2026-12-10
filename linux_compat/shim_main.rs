@@ -46,13 +46,15 @@ pub extern "C" fn dispatch_shim_syscall(arg: u64, second: u64, third: u64, nr: u
         let (seconds, _) = clock_sample(0);
         return shim_syscalls::time(arg, seconds, |dst, value| copy_to_user(dst, &value.to_le_bytes()));
     }
-    if nr == shim_syscalls::CLOCK_GETTIME {
-        return shim_syscalls::clock_gettime(arg, second, clock_sample, |dst, first, second| {
+    if matches!(nr, shim_syscalls::CLOCK_GETTIME | shim_syscalls::CLOCK_GETRES) {
+        let write = |dst, first: u64, second: u64| {
             let mut bytes = [0; 16];
             bytes[..8].copy_from_slice(&first.to_le_bytes());
             bytes[8..].copy_from_slice(&second.to_le_bytes());
             copy_to_user(dst, &bytes)
-        });
+        };
+        return if nr == shim_syscalls::CLOCK_GETRES { shim_syscalls::clock_getres(arg, second, write) }
+            else { shim_syscalls::clock_gettime(arg, second, clock_sample, write) };
     }
     shim_syscalls::process_identity(arg, second as u32, third as u32, nr, thread)
 }

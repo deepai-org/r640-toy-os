@@ -40,6 +40,24 @@ pub const COPY_OUT: u32 = 0x4000_a400;
 // nanoseconds from the same sample. All-ones seconds indicates no sample.
 pub const CLOCK_SAMPLE: u32 = 0x4000_a300;
 pub const CLOCK_GETTIME: u64 = 228;
+pub const CLOCK_GETRES: u64 = 229;
+
+// The monitor quantizes all guest clock samples to whole milliseconds.
+pub fn clock_getres(id: u64, dst: u64, write: impl FnOnce(u64, u64, u64) -> bool) -> i64 {
+    if !matches!(id, 0 | 1 | 6) { return -22; }
+    if dst == 0 || write(dst, 0, 1_000_000) { 0 } else { -14 }
+}
+
+#[test]
+fn clock_resolution_uses_guest_precision_and_allows_a_null_result() {
+    assert!(handles_syscall(CLOCK_GETRES));
+    for id in [0, 1, 6] {
+        assert_eq!(clock_getres(id, 42, |d, s, ns| (d,s,ns) == (42,0,1_000_000)), 0);
+        assert_eq!(clock_getres(id, 0, |_,_,_| panic!()), 0);
+    }
+    assert_eq!(clock_getres(9, 0, |_,_,_| panic!()), -22);
+    assert_eq!(clock_getres(1, 42, |_,_,_| false), -14);
+}
 pub const TIME: u64 = 201;
 pub fn clock_gettime(id: u64, dst: u64, sample: impl FnOnce(u32) -> (u64, u32),
     write: impl FnOnce(u64, u64, u64) -> bool) -> i64 {
@@ -109,7 +127,7 @@ const SET_TID_ADDRESS: u64 = 218;
 pub const USER_ID: u32 = 65534;
 pub fn handles_syscall(nr: u64) -> bool {
     matches!(nr,
-        TIME | CLOCK_GETTIME | RT_SIGACTION | RT_SIGPROCMASK
+        TIME | CLOCK_GETTIME | CLOCK_GETRES | RT_SIGACTION | RT_SIGPROCMASK
         | GETPID | GETPPID | GETTID | SET_TID_ADDRESS
         | GETUID | GETGID | GETEUID | GETEGID | SETRESUID | SETRESGID
     )
