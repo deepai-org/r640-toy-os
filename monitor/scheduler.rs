@@ -7,6 +7,9 @@ use core::sync::atomic::Ordering::Relaxed;
 use memory::{Ept, Ram, Table};
 use super::exec_arguments;
 static EXEC_STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+const RESTART_ON_TEMPFAIL: bool = matches!(option_env!("LINUX_RESTART_ON_TEMPFAIL"), Some(v) if matches!(v.as_bytes(), b"1"));
+const _: () = assert!(!RESTART_ON_TEMPFAIL || PREFORK);
+static RESTART_REQUESTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti");
 const ROLES: [Role; 5] = [
     if channel::EXEC_CHILD { Role::ExecChild } else if SQL_RECOVERY_TEST { Role::SqlRecovery } else { Role::App },
@@ -251,6 +254,28 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                     if clean_exit { EXEC_STARTED.store(false, core::sync::atomic::Ordering::Release); }
                     Some(())
                 })?;
+            }
+            if id == LINUX_ID && result.is_some() && !cpu.alive &&
+                RESTART_REQUESTED.swap(false, core::sync::atomic::Ordering::AcqRel) {
+                let _stopped = TRANSLATIONS[LINUX_ID].stop(crate::smp::kick);
+                let pid = THREADS.wait(|group| group.relaunch())?;
+                let (_, pointer) = initialize_image(id, memory::boot::MAIN, true)?;
+                RAM[id].write(memory::BOOT_INFO + core::mem::offset_of!(memory::boot::Boot, exec_pid),
+                    &u64::from(pid).to_le_bytes()).then_some(())?;
+                let primary = memory::socket_endpoint(0)?;
+                for table in 0..channel::THREAD_SLOTS {
+                    let packages = primary.peer.packages.table(table)?;
+                    for fd in channel::PACKAGE_FD..channel::PACKAGE_FD + 8 { packages.close(fd); }
+                    memory::socket_endpoint(table)?.own.fork_generation.store(0, Relaxed);
+                }
+                primary.own.service_generation.store(pid, core::sync::atomic::Ordering::Release);
+                cpu.init(hw, pointer, Some(0), vmx::Entry::Supervisor(
+                    (memory::SHIM_ENTRY as u64, memory::SHIM_STACK_TOP as u64)), QUANTA[id].load(Relaxed))?;
+                cpu.regs.gpr[5] = memory::shim_context(0) as u64;
+                cpu.generation = pid;
+                cpu.needs_attach = true;
+                EXIT_CODES[id].store(u32::MAX, Relaxed);
+                THREADS.wait(|group| publish_thread_contexts(group));
             }
             if migrates {
                 cpu.detach()?;
@@ -840,6 +865,11 @@ fn step(
                 let alive = group.syscall().call(ram, &mut cpu.regs.gpr)?;
                 cpu.spin_reply = group.syscall().waiting_slot();
                 if !alive {
+                    if RESTART_ON_TEMPFAIL && id == LINUX_ID && nr == 231 && arg == 75 && group.live_mask() == 1
+                        && !EXEC_STARTED.load(core::sync::atomic::Ordering::Acquire)
+                        && FORK_THREADS.wait(|worker| worker.live_mask() == 0) {
+                        RESTART_REQUESTED.store(true, core::sync::atomic::Ordering::Release);
+                    }
                     for peer in 0..channel::THREAD_SLOTS {
                         if group.live_mask() & (1 << peer) == 0 { continue; }
                         let endpoint = if shell { group.syscall().endpoint_slot() } else { peer };

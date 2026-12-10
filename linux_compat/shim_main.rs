@@ -22,7 +22,7 @@ pub extern "C" fn startup_stack_writable(table: &paging::LeafTable) -> bool {
 
 #[no_mangle]
 pub extern "C" fn initial_stack(out: &mut launch::InitialStack, boot: &boot::Boot, dispositions: &mut shim_syscalls::Dispositions, first: &mut shim_syscalls::ThreadContext) -> u64 {
-    let ids = if boot.variant == boot::EXEC { boot.exec_pid } else { 1 };
+    let ids = if boot.exec_pid != 0 { boot.exec_pid } else { 1 };
     *first = shim_syscalls::ThreadContext { tid: u64::from(ids as u32), pid: ids as u32,
         parent_pid: (ids >> 32) as u32, ..Default::default() };
     dispositions.fill(shim_syscalls::SignalAction::default());

@@ -159,7 +159,15 @@ absolute guest path, such as `/bin/sh`, and include its ELF interpreter and
 libraries in the payload. The worker can use `vfork`, redirect pipes and call
 `execve` with arguments and an environment. A successful exec starts the image
 in a separate VM and releases the worker to read the pipes and wait for the
-exit status. This build reserves one successful subprocess exec per boot.
+exit status. After a normal process exit, the same VM can run a fresh copy of
+the packaged executable.
+
+Set `LINUX_RESTART_ON_TEMPFAIL=1` to supervise the prefork service. When the
+master is down to its main thread, its worker and subprocess have exited, and
+it calls `exit_group(75)`, the supervisor launches the original command with
+a fresh PID and address space. The kernel guest retains its filesystem,
+including any socket paths the previous service left behind. Each process
+starts with fresh descriptors. Supervision is off by default.
 
 [The fork probe](probes/fork.py) checks identities, exit status, parent memory
 and slot reuse.

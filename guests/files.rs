@@ -594,6 +594,13 @@ impl Files {
         self.handles[self.process].fill(None);
         self.release_database_locks(self.process);
     }
+    pub fn reset_process(&mut self, process: usize) -> Option<()> {
+        self.select_process(process)?;
+        self.drop_process_files();
+        self.masks[process] = 0o022;
+        self.directories[process] = b"/";
+        Some(())
+    }
     fn release_database_locks(&mut self, process: usize) {
         let keep = !(1u8 << process);
         for (reader, writer) in self.db_readers.iter_mut().zip(&mut self.db_writers) {

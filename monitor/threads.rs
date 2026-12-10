@@ -213,6 +213,18 @@ impl Threads {
             .enumerate()
             .fold(0, |mask, (slot, t)| mask | (usize::from(t.id != 0) << slot))
     }
+    pub fn relaunch(&mut self) -> Option<u32> {
+        if self.live_mask() != 0 { return None; }
+        let pid = self.next_id;
+        let next = pid.checked_add(1).filter(|&n| n <= i32::MAX as u32)?;
+        let admitted = self.admitted;
+        *self = Self::new();
+        self.admitted = admitted;
+        self.slots[0].id = pid;
+        self.next_id = next;
+        Some(pid)
+    }
+
     pub fn retire_group(&mut self) {
         for t in &mut self.slots {
             t.id = 0;
@@ -506,4 +518,19 @@ fn exited_children_keep_their_status_without_occupying_the_execution_slot() {
     for (i, &pid) in pids.iter().enumerate().rev() {
         assert_eq!(worker.children.try_wait(pid, |s| s == (i as i32) << 8), i64::from(pid));
     }
+}
+
+#[test]
+fn supervised_relaunch_uses_a_fresh_tid_and_preserves_cpu_admission() {
+    let mut group = Threads::with_endpoint(0, 2);
+    assert_eq!(group.relaunch(), None);
+    let admitted = group.admitted;
+    group.next_id = 9;
+    group.retire_group();
+    assert_eq!(group.relaunch(), Some(9));
+    assert_eq!(group.live_mask(), 1);
+    assert_eq!(group.admitted, admitted);
+    assert!(group.select_live(0, 9));
+    assert!(!group.select_live(0, 1));
+    assert_eq!(group.next_id, 10);
 }

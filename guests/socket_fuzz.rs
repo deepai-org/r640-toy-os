@@ -111,6 +111,17 @@ fn unix_listener_round_trip(service: &mut sockets::Sockets) {
         assert_eq!(request(service, slot, [CLOSE, fd, 0, 0], &[]).0, 0);
     }
     assert_eq!(request(service, 0, [UNLINK, 0, 0, 0], &address[2..address.len()-1]).0, 0);
+    let old = request(service, 0, [SOCKET, 1, 1, 0], &[]).0 as u64;
+    assert_eq!(request(service, 0, [BIND, old, 0, address.len() as u64], &address).0, 0);
+    assert_eq!(request(service, 0, [MKDIR, 0, 0o700, 0], b"/tmp/before-restart").0, 0);
+    link::SOCKET_CALL[0].service_generation.store(7, std::sync::atomic::Ordering::Release);
+    assert_eq!(request(service, 0, [CLOSE, old, 0, 0], &[]).0, -9);
+    assert_eq!(request(service, 0, [MKDIR, 0, 0o700, 0], b"/tmp/before-restart").0, -17);
+    let fresh = request(service, 0, [SOCKET, 1, 1, 0], &[]).0 as u64;
+    assert_eq!(request(service, 0, [CONNECT, fresh, 0, address.len() as u64], &address).0, -111);
+    assert_eq!(request(service, 0, [UNLINK, 0, 0, 0], &address[2..address.len()-1]).0, 0);
+    assert_eq!(request(service, 0, [BIND, fresh, 0, address.len() as u64], &address).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, fresh, 0, 0], &[]).0, 0);
 }
 
 fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {

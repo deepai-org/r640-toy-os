@@ -28,6 +28,7 @@ pub struct Sockets {
     console_aliases: [Option<(u64, bool)>; 8],
     closed_stdio: [u8; THREAD_SLOTS],
     package_cloexec: [u8; THREAD_SLOTS],
+    service_generation: u32,
     fork_generation: u32,
     subprocess_generation: u32,
     stdio_flags: [u64; 3],
@@ -105,6 +106,7 @@ impl Sockets {
             console_aliases: [None; 8],
             closed_stdio: [0; THREAD_SLOTS],
             package_cloexec: [0; THREAD_SLOTS],
+            service_generation: 0,
             fork_generation: 0,
             subprocess_generation: 0,
             stdio_flags: [0; 3],
@@ -213,6 +215,32 @@ impl Sockets {
         self.call_len = 0;
         None
     }
+    // Only a quiescent prefork service can start a new generation. Drop the
+    // exited processes' handles while retaining this kernel's filesystem.
+    fn reset_service(&mut self, generation: u32) -> Option<()> {
+        for process in 0..THREAD_SLOTS {
+            self.events.close_all(process)?;
+            self.files.reset_process(process)?;
+        }
+        self.closed_stdio.fill(0);
+        self.package_cloexec.fill(0);
+        self.console_aliases.fill(None);
+        self.stdio_flags.fill(0);
+        self.listener = Listener::Closed;
+        self.listener_owners = 0;
+        self.listener_nonblocking = false;
+        self.listener_cloexec = false;
+        for stream in &mut self.streams {
+            *stream = Stream { client: None, cloexec: false, nonblocking: false, tcp: Server::new(8080) };
+        }
+        self.waiting.fill(None);
+        self.notified.fill(true);
+        self.fork_generation = 0;
+        self.subprocess_generation = 0;
+        self.service_generation = generation;
+        Some(())
+    }
+
     pub fn poll(&mut self, out: &mut [u8]) -> Option<usize> {
         if SSH && !self.shell_io.output_closed() && Link::socket_endpoint(THREAD_SLOTS - 1).peer.writer_closed.load(core::sync::atomic::Ordering::Acquire) != 0 {
             self.shell_io.half_close(true);
@@ -268,6 +296,10 @@ impl Sockets {
                 return None;
             };
             self.call_len = n;
+        }
+        if crate::link::channel::PREFORK {
+            let generation = Link::socket_endpoint(0).peer.service_generation.load(core::sync::atomic::Ordering::Acquire);
+            if generation != self.service_generation { self.reset_service(generation)?; }
         }
         let p = &self.call[..self.call_len];
         let (nr, fd, b, c) = (word(p, 0)?, word(p, 1)?, word(p, 2)?, word(p, 3)?);
