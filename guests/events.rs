@@ -19,7 +19,7 @@ struct Watch {
 enum Object {
     Epoll([Option<Watch>; WATCHES]),
     Counter(u64),
-    Reader { buf: [u8; 64], len: usize },
+    Reader { buf: [u8; 64], len: usize, eof: bool },
     Writer(u64),
 }
 #[derive(Clone, Copy)]
@@ -68,6 +68,7 @@ impl Events {
             Object::Reader {
                 buf: [0; 64],
                 len: 0,
+                eof: false,
             },
             flags,
         )?;
@@ -85,8 +86,14 @@ impl Events {
     }
     pub fn pipe_inode(&self, fd: u64) -> Option<u64> { self.entry(fd)?.pipe_inode }
     pub fn close(&mut self, fd: u64) -> i64 {
-        if self.entry(fd).is_none() {
-            return -9;
+        match self.entry(fd).map(|d| d.object) {
+            None => return -9,
+            Some(Object::Writer(reader)) => {
+                if let Some(Descriptor { object: Object::Reader { eof, .. }, .. }) = self.entry_mut(reader) {
+                    *eof = true;
+                }
+            }
+            _ => {}
         }
         self.0[(fd - BASE) as usize] = None;
         // Disassociate a surviving writer before the reader number can be reused.
@@ -147,8 +154,8 @@ impl Events {
                 self.drained(fd, 1);
                 8
             }
-            Some(Object::Reader { buf, len }) => {
-                if *len == 0 && !out.is_empty() {
+            Some(Object::Reader { buf, len, eof }) => {
+                if *len == 0 && !*eof && !out.is_empty() {
                     return -11;
                 };
                 let n = (*len).min(out.len());
@@ -186,7 +193,7 @@ impl Events {
             Object::Writer(r) => {
                 let r = *r;
                 let Some(Descriptor {
-                    object: Object::Reader { buf, len },
+                    object: Object::Reader { buf, len, .. },
                     ..
                 }) = self.entry_mut(r)
                 else {
@@ -205,7 +212,7 @@ impl Events {
     pub fn readiness(&self, fd: u64) -> Option<u32> {
         Some(match &self.entry(fd)?.object {
             Object::Counter(v) => u32::from(*v != 0) | 4,
-            Object::Reader { len, .. } => u32::from(*len != 0),
+            Object::Reader { len, eof, .. } => u32::from(*len != 0) | (u32::from(*eof) << 4),
             Object::Writer(_) => 4,
             Object::Epoll(_) => 0,
         })
@@ -276,12 +283,7 @@ impl Events {
         let mut n = 0;
         let mut watches = *w;
         for watch in watches.iter_mut().flatten() {
-            let ready = match self.entry(watch.fd).map(|d| &d.object) {
-                Some(Object::Counter(v)) => u32::from(*v != 0) | 4,
-                Some(Object::Reader { len, .. }) => u32::from(*len != 0),
-                Some(Object::Writer(_)) => 4,
-                _ => socket(watch.fd),
-            } & (watch.mask | 8 | 16);
+            let ready = self.readiness(watch.fd).unwrap_or_else(|| socket(watch.fd)) & (watch.mask | 8 | 16);
             watch.delivered &= ready;
             let pending = if watch.mask & EDGE != 0 {
                 ready & !watch.delivered
@@ -319,4 +321,20 @@ fn both_pipe_ends_identify_the_same_inode_across_descriptor_reuse() {
     assert_eq!(next as u64, r);
     assert_ne!(events.pipe_inode(r), Some(inode));
     assert_eq!(events.pipe_inode(w), Some(inode));
+}
+
+
+#[test]
+fn capture_pipe_drains_bytes_before_eof_and_reports_hangup() {
+    let mut events = Events::new();
+    let [r, w] = events.pipe(CLOEXEC).unwrap().map(|fd| fd as u64);
+    let mut buf = [0; 2];
+    assert_eq!(events.read(r, &mut buf), -11);
+    assert_eq!(events.write(w, b"ok"), 2);
+    assert_eq!(events.close(w), 0);
+    assert_eq!(events.readiness(r), Some(17));
+    assert_eq!(events.read(r, &mut buf), 2);
+    assert_eq!(&buf, b"ok");
+    assert_eq!(events.readiness(r), Some(16));
+    assert_eq!(events.read(r, &mut buf), 0);
 }
