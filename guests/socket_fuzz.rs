@@ -221,10 +221,13 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
     assert_eq!(&out[54..57], b"xyz");
     let dial = request(service, 0, [abi::SOCKET, 2, 0x801, 6], &[]).0 as u64;
     assert_eq!(dial, 6);
+    let poll = |fd: u64, events: u64| [abi::POLL, fd | (events << 32), u64::MAX, 0];
+    assert_eq!(request(service, 0, poll(stream, 1), &[]), (0, 0u16.to_le_bytes().to_vec()));
     assert_eq!(
         request(service, 0, [abi::CONNECT, dial, 0, 0], &address).0,
         -115
     );
+    assert_eq!(request(service, 0, poll(dial, 4), &[]), (0, 0u16.to_le_bytes().to_vec()));
 }
 
 // Keep sockets and TCP state between inputs. Cross the same bounded IPC pages

@@ -649,6 +649,8 @@ impl Sockets {
                         } else {
                             0
                         }
+                    } else if let Some(stream) = self.streams.get((target as u64).wrapping_sub(CLIENT) as usize).filter(|s| s.client.is_some()) {
+                        stream.tcp.readiness()
                     } else {
                         self.events.readiness(target as u64).unwrap_or(32)
                     };

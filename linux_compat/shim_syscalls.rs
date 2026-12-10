@@ -58,7 +58,43 @@ fn clock_resolution_uses_guest_precision_and_allows_a_null_result() {
     assert_eq!(clock_getres(9, 0, |_,_,_| panic!()), -22);
     assert_eq!(clock_getres(1, 42, |_,_,_| false), -14);
 }
+pub const GETTIMEOFDAY: u64 = 96;
 pub const TIME: u64 = 201;
+
+pub fn gettimeofday(tv: u64, tz: u64, sample: impl FnOnce(u32) -> (u64, u32),
+    mut copy: impl FnMut(u64, &[u8]) -> bool) -> i64 {
+    if tv != 0 {
+        let (seconds, nanos) = sample(0);
+        if seconds == u64::MAX { return -22; }
+        let mut timeval = [0; 16];
+        timeval[..8].copy_from_slice(&seconds.to_le_bytes());
+        timeval[8..].copy_from_slice(&u64::from(nanos / 1000).to_le_bytes());
+        if !copy(tv, &timeval) { return -14; }
+    }
+    // Linux struct timezone is two signed 32-bit fields. The guest uses UTC.
+    if tz != 0 {
+        // The checked copy accepts sources on the current shim stack.
+        let mut timezone = [0; 8];
+        if !copy(tz, core::hint::black_box(&mut timezone)) { return -14; }
+    }
+    0
+}
+
+#[test]
+fn timeval_uses_realtime_microseconds_and_checked_optional_outputs() {
+    assert!(handles_syscall(GETTIMEOFDAY));
+    assert_eq!(gettimeofday(1, 2, |clock| { assert_eq!(clock, 0); (19, 250_999) }, |dst, data| {
+        match dst {
+            1 => data[..8] == 19u64.to_le_bytes() && data[8..] == 250u64.to_le_bytes(),
+            2 => data == [0; 8],
+            _ => false,
+        }
+    }), 0);
+    assert_eq!(gettimeofday(0, 0, |_| panic!(), |_, _| panic!()), 0);
+    assert_eq!(gettimeofday(0, 1, |_| panic!(), |_, _| false), -14);
+    assert_eq!(gettimeofday(1, 0, |_| (19, 0), |_, _| false), -14);
+}
+
 pub fn clock_gettime(id: u64, dst: u64, sample: impl FnOnce(u32) -> (u64, u32),
     write: impl FnOnce(u64, u64, u64) -> bool) -> i64 {
     let source = match id { 0 => 0, 1 | 6 => 1, _ => return -22 };
@@ -127,7 +163,7 @@ const SET_TID_ADDRESS: u64 = 218;
 pub const USER_ID: u32 = 65534;
 pub fn handles_syscall(nr: u64) -> bool {
     matches!(nr,
-        TIME | CLOCK_GETTIME | CLOCK_GETRES | RT_SIGACTION | RT_SIGPROCMASK
+        TIME | GETTIMEOFDAY | CLOCK_GETTIME | CLOCK_GETRES | RT_SIGACTION | RT_SIGPROCMASK
         | GETPID | GETPPID | GETTID | SET_TID_ADDRESS
         | GETUID | GETGID | GETEUID | GETEGID | SETRESUID | SETRESGID
     )

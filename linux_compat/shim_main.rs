@@ -42,6 +42,9 @@ pub extern "C" fn dispatch_shim_syscall(arg: u64, second: u64, third: u64, nr: u
     if nr == shim_syscalls::RT_SIGPROCMASK {
         return shim_syscalls::signal_mask(arg, second, third, fourth, thread, exchange_user_word);
     }
+    if nr == shim_syscalls::GETTIMEOFDAY {
+        return shim_syscalls::gettimeofday(arg, second, clock_sample, copy_to_user);
+    }
     if nr == shim_syscalls::TIME {
         let (seconds, _) = clock_sample(0);
         return shim_syscalls::time(arg, seconds, |dst, value| copy_to_user(dst, &value.to_le_bytes()));
