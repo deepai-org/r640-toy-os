@@ -74,6 +74,45 @@ fn checksums(frame: &mut [u8]) {
     frame[50..52].copy_from_slice(&net::checksum(&pseudo).to_be_bytes());
 }
 
+// Exercise separate server and client file tables over the actual kernel ABI.
+fn unix_listener_round_trip(service: &mut sockets::Sockets) {
+    use abi::*;
+    let mut address = vec![1, 0];
+    address.extend_from_slice(b"/tmp/local-service");
+    address.push(0);
+    let server = request(service, 0, [SOCKET, 1, 1, 0], &[]).0 as u64;
+    let client = request(service, 2, [SOCKET, 1, 1, 0], &[]).0 as u64;
+    assert_eq!(request(service, 0, [BIND, server, 0, address.len() as u64], &address).0, 0);
+    assert_eq!(request(service, 0, [LISTEN, server, 1, 0], &[]).0, 0);
+    let ep = request(service, 0, [EPOLL_CREATE1, 0, 0, 0], &[]).0 as u64;
+    let mut event = [0; 12];
+    event[..4].copy_from_slice(&1u32.to_le_bytes());
+    event[4..].copy_from_slice(&server.to_le_bytes());
+    assert_eq!(request(service, 0, [EPOLL_CTL, ep, 1, server], &event).0, 0);
+
+    let waiter = Endpoint { outbound: Direction::SocketCall, own: &link::SOCKET_CALL[1], peer: &link::SOCKET_RETURN[1] };
+    let wait = [EPOLL_PWAIT, ep, 1, u64::MAX].map(u64::to_le_bytes).concat();
+    assert!(waiter.send(&wait));
+    let mut frame = [0; link::channel::FRAME_CAPACITY];
+    for _ in 0..8 { service.poll(&mut frame); }
+    let mut reply = [0; 20];
+    assert_eq!(waiter.receive(&mut reply), Received::Empty);
+    assert_eq!(request(service, 2, [CONNECT, client, 0, address.len() as u64], &address).0, 0);
+    for _ in 0..8 { service.poll(&mut frame); }
+    assert_eq!(waiter.receive(&mut reply), Received::Message(20));
+    assert_eq!(&reply[8..], &event);
+    let (accepted, peer) = request(service, 0, [ACCEPT, server, 1, SOCK_CLOEXEC], &[]);
+    assert!(accepted >= 0);
+    assert_eq!(peer, [1, 0]);
+    assert_eq!(request(service, 2, [WRITE, client, 0, 3], b"abc").0, 3);
+    assert_eq!(request(service, 0, [READ, accepted as u64, 0, 3], &[]), (3, b"abc".to_vec()));
+    assert_eq!(request(service, 2, [CLOSE, server, 0, 0], &[]).0, -9);
+    for (slot, fd) in [(0, ep), (0, accepted as u64), (2, client), (0, server)] {
+        assert_eq!(request(service, slot, [CLOSE, fd, 0, 0], &[]).0, 0);
+    }
+    assert_eq!(request(service, 0, [UNLINK, 0, 0, 0], &address[2..address.len()-1]).0, 0);
+}
+
 fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
     let address = [2, 0, 0x1f, 0x90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let fd = request(service, 0, [abi::SOCKET, 2, 0x801, 6], &[]).0 as u64;
@@ -172,6 +211,7 @@ fn socket_packets_and_ethernet_frames() {
     let mac = [2, 1, 2, 3, 4, 5];
     for page in &link::SOCKET_CALL { page.file_table.store(0, Relaxed); }
     link::SOCKET_CALL[2].file_table.store(2, Relaxed);
+    if link::channel::PREFORK { unix_listener_round_trip(&mut service); }
     if env!("LINUX_EXECUTABLE") == "dropbearmulti" {
         link::SOCKET_CALL[THREAD_SLOTS - 1].file_table.store((THREAD_SLOTS - 1) as u8, Relaxed);
     }
