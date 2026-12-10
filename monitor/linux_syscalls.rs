@@ -779,15 +779,15 @@ impl Process {
                 ram.read(gpr[9] as usize, &mut packet[HEADER..size]);
                 None
             }
-            EPOLL_PWAIT if c as i32 <= 0 || gpr[7] != 0 => Some(22),
-            EPOLL_PWAIT => {
+            EPOLL_WAIT | EPOLL_PWAIT if c as i32 <= 0 || (nr == EPOLL_PWAIT && gpr[7] != 0) => Some(22),
+            EPOLL_WAIT | EPOLL_PWAIT => {
                 let capacity = (c as usize).min(LIMIT / EPOLL_EVENT_BYTES);
                 if !ram.user_range(b as usize, capacity * EPOLL_EVENT_BYTES, true) {
                     Some(14)
                 } else {
                     let timeout = gpr[9] as i32;
                     args = [
-                        nr,
+                        EPOLL_PWAIT,
                         a,
                         capacity as u64,
                         if timeout < 0 {
@@ -1160,7 +1160,7 @@ mod tests {
                         }
                         16 => assert!(alive && regs[0] as i64 == -25),
                         54 => assert!(alive && regs[0] as i64 == -92),
-                        7 | 9 | 10 | 11 | 42 | 233 | 281 => assert!(alive && regs[0] as i64 == -22),
+                        7 | 9 | 10 | 11 | 42 | 232 | 233 | 281 => assert!(alive && regs[0] as i64 == -22),
                         12 => assert!(alive && regs[0] >= (4 << 20)),
                         158 => assert!(alive && regs[0] == 0),
                         318 => assert!(alive && regs[0] == 0),

@@ -378,7 +378,11 @@ impl Sockets {
                 });
                 match path {
                     None => -22,
-                    Some(p) if nr == CONNECT => self.events.unix_connect(fd, p),
+                    Some(p) if nr == CONNECT => {
+                        let result = self.events.unix_connect(fd, p);
+                        if result == 0 { self.notified.fill(true); }
+                        result
+                    },
                     Some(p) => match self.files.unix_socket_mode(p) {
                         Ok(mode) => self.events.unix_bind(fd, p, mode),
                         Err(e) => e,
